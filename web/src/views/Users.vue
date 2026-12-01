@@ -1,0 +1,146 @@
+<script setup lang="ts">
+import { ElMessage } from 'element-plus'
+import { onMounted, reactive, ref } from 'vue'
+import { confirm, formatTime, request } from '../api'
+import UiIcon from '../components/UiIcon.vue'
+
+interface User { username: string; createdAt: string; updatedAt: string; lastLoginAt: string | null }
+interface AuditRecord { id: number; at: string; username: string; action: string; target: string | null; method: string; path: string; status: number; ok: boolean; error: string | null; client: string | null; requestId: string }
+
+const props = defineProps<{ username: string }>()
+const tab = ref<'users' | 'records'>('users')
+const users = ref<User[]>([])
+const loadingUsers = ref(false)
+const editor = reactive({ open: false, reset: undefined as User | undefined, username: '', password: '', confirm: '', saving: false })
+
+async function loadUsers() {
+  loadingUsers.value = true
+  try { users.value = await request<User[]>('/admin/users') } finally { loadingUsers.value = false }
+}
+
+function openEditor(reset?: User) {
+  Object.assign(editor, { open: true, reset, username: '', password: '', confirm: '' })
+}
+
+async function save() {
+  if (editor.saving) return
+  if (!editor.reset && !editor.username.trim()) return ElMessage.warning('请填写用户名')
+  if (editor.password.length < 12) return ElMessage.warning('密码至少 12 位')
+  if (editor.password !== editor.confirm) return ElMessage.warning('两次输入的密码不一致')
+  editor.saving = true
+  try {
+    if (editor.reset) {
+      await request(`/admin/users/${encodeURIComponent(editor.reset.username)}/password`, { method: 'PUT', body: { password: editor.password } })
+      ElMessage.success(`已重置 ${editor.reset.username} 的密码，其登录状态已失效`)
+    } else {
+      await request('/admin/users', { method: 'POST', body: { username: editor.username.trim(), password: editor.password } })
+      ElMessage.success('用户已创建')
+    }
+    editor.open = false
+    await loadUsers()
+  } finally { editor.saving = false }
+}
+
+async function remove(user: User) {
+  if (!await confirm(`删除用户「${user.username}」？该用户将立即退出登录，已有的操作记录会保留。`, '确认删除')) return
+  await request(`/admin/users/${encodeURIComponent(user.username)}`, { method: 'DELETE' })
+  await loadUsers()
+}
+
+const records = ref<AuditRecord[]>([])
+const recordUser = ref<string>()
+const nextBefore = ref<number | null>(null)
+const loadingRecords = ref(false)
+let sequence = 0
+
+async function loadRecords(more = false) {
+  const current = ++sequence
+  loadingRecords.value = true
+  try {
+    const params = new URLSearchParams()
+    if (recordUser.value) params.set('username', recordUser.value)
+    if (more && nextBefore.value) params.set('before', String(nextBefore.value))
+    const page = await request<{ items: AuditRecord[]; nextBefore: number | null }>(`/admin/audit?${params}`)
+    if (current !== sequence) return
+    records.value = more ? [...records.value, ...page.items] : page.items
+    nextBefore.value = page.nextBefore
+  } finally { if (current === sequence) loadingRecords.value = false }
+}
+
+function showRecords(user?: User) {
+  recordUser.value = user?.username
+  tab.value = 'records'
+  loadRecords()
+}
+
+onMounted(() => Promise.all([loadUsers(), loadRecords()]))
+</script>
+
+<template>
+  <div class="page-head">
+    <h2>用户</h2>
+    <el-button v-if="tab === 'users'" type="primary" :disabled="loadingUsers" @click="openEditor()">新增用户</el-button>
+  </div>
+  <el-tabs v-model="tab">
+    <el-tab-pane label="用户列表" name="users">
+      <el-card v-loading="loadingUsers" shadow="never">
+        <el-table :data="users">
+          <el-table-column label="用户名" min-width="150"><template #default="{ row }">{{ row.username }}<el-tag v-if="row.username === props.username" size="small" class="self-tag">当前登录</el-tag></template></el-table-column>
+          <el-table-column label="创建时间" min-width="165"><template #default="{ row }">{{ formatTime(row.createdAt) }}</template></el-table-column>
+          <el-table-column label="最近登录" min-width="165"><template #default="{ row }">{{ formatTime(row.lastLoginAt) || '从未登录' }}</template></el-table-column>
+          <el-table-column label="密码修改时间" min-width="165"><template #default="{ row }">{{ formatTime(row.updatedAt) }}</template></el-table-column>
+          <el-table-column label="操作" width="220" fixed="right">
+            <template #default="{ row }">
+              <el-button link type="primary" @click="showRecords(row)">操作记录</el-button>
+              <template v-if="row.username !== props.username">
+                <el-button link type="primary" @click="openEditor(row)">重置密码</el-button>
+                <el-button link type="danger" @click="remove(row)">删除</el-button>
+              </template>
+            </template>
+          </el-table-column>
+        </el-table>
+      </el-card>
+      <p class="muted">所有用户权限相同，都可以管理全部配置和其他用户；每个用户的修改、测试、同步、导出下载和登录都会记录在「操作记录」中。</p>
+    </el-tab-pane>
+    <el-tab-pane label="操作记录" name="records">
+      <div class="toolbar">
+        <el-select v-model="recordUser" clearable placeholder="全部用户" style="width: 200px" @change="loadRecords()">
+          <el-option v-for="user in users" :key="user.username" :label="user.username" :value="user.username" />
+        </el-select>
+        <el-button :loading="loadingRecords" @click="loadRecords()"><UiIcon v-if="!loadingRecords" name="refresh" />刷新</el-button>
+      </div>
+      <el-card v-loading="loadingRecords" shadow="never">
+        <el-table :data="records" empty-text="暂无操作记录">
+          <el-table-column label="时间" min-width="165"><template #default="{ row }">{{ formatTime(row.at) }}</template></el-table-column>
+          <el-table-column prop="username" label="用户" min-width="110" />
+          <el-table-column prop="action" label="操作" min-width="120" />
+          <el-table-column label="对象" min-width="200" show-overflow-tooltip><template #default="{ row }">{{ row.target || '—' }}</template></el-table-column>
+          <el-table-column label="结果" min-width="150">
+            <template #default="{ row }">
+              <el-tag :type="row.ok ? 'success' : 'danger'">{{ row.ok ? '成功' : '失败' }}</el-tag>
+              <div v-if="row.error" class="muted record-error">{{ row.error }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="来源 IP" min-width="120"><template #default="{ row }">{{ row.client && row.client !== 'unknown' ? row.client : '—' }}</template></el-table-column>
+          <el-table-column label="请求" min-width="220" show-overflow-tooltip><template #default="{ row }"><span class="method-badge">{{ row.method }}</span>{{ row.path }}</template></el-table-column>
+        </el-table>
+        <div v-if="nextBefore" style="text-align: center; margin-top: 12px"><el-button :loading="loadingRecords" @click="loadRecords(true)">加载更多</el-button></div>
+      </el-card>
+    </el-tab-pane>
+  </el-tabs>
+
+  <el-dialog v-model="editor.open" :title="editor.reset ? `重置 ${editor.reset.username} 的密码` : '新增用户'" width="440px" :close-on-click-modal="!editor.saving" :close-on-press-escape="!editor.saving" :show-close="!editor.saving">
+    <el-form label-width="96px" @submit.prevent="save">
+      <el-form-item v-if="!editor.reset" label="用户名" required><el-input v-model="editor.username" maxlength="50" autocomplete="off" placeholder="字母、数字、中文或 _ . @ -" /></el-form-item>
+      <el-form-item :label="editor.reset ? '新密码' : '初始密码'" required><el-input v-model="editor.password" type="password" show-password autocomplete="new-password" placeholder="至少 12 位" /></el-form-item>
+      <el-form-item label="确认密码" required><el-input v-model="editor.confirm" type="password" show-password autocomplete="new-password" /></el-form-item>
+      <el-alert v-if="editor.reset" type="info" :closable="false" title="重置后该用户的登录状态立即失效，需要用新密码重新登录。" />
+    </el-form>
+    <template #footer><el-button :disabled="editor.saving" @click="editor.open = false">取消</el-button><el-button type="primary" :loading="editor.saving" @click="save">{{ editor.reset ? '重置密码' : '创建' }}</el-button></template>
+  </el-dialog>
+</template>
+
+<style scoped>
+.self-tag { margin-left: 8px; }
+.record-error { overflow-wrap: anywhere; }
+</style>

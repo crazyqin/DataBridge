@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { getConnInfo } from '@hono/node-server/conninfo'
 import { serveStatic } from '@hono/node-server/serve-static'
-import { Hono, type Context } from 'hono'
+import { Hono, type Context, type MiddlewareHandler } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import type { Api, Apis, Row } from './apis.ts'
 import { userAgentAllowed } from './apis.ts'
 import { Exports } from './exports.ts'
 import type { Auth } from './auth.ts'
+import { Audit, type AuditResource } from './audit.ts'
 import type { Config } from './config.ts'
 import { now, type Db } from './db.ts'
 import { bad, forbidden, HttpError, notFound, unauthorized } from './errors.ts'
@@ -27,11 +28,11 @@ import type { OpenResult } from './row-worker.ts'
 import { validatePolicy, type AccessDecision } from './access.ts'
 
 type Env = { Variables: { requestId: string; user: string; externalAuthTrace: ExternalAuthTrace | undefined;
-  authorization: AccessDecision | undefined;
+  authorization: AccessDecision | undefined; audit: { action: string; target: string | null } | undefined;
   callDiagnostic: ReturnType<typeof callDiagnostics> | undefined; completeCall: ((response: Response) => void) | undefined } }
 type Ctx = Context<Env>
 
-export interface Services { config: Config; db: Db; auth: Auth; sources: Sources; apis: Apis; logs: Logs; exports?: Exports }
+export interface Services { config: Config; db: Db; auth: Auth; sources: Sources; apis: Apis; logs: Logs; audit?: Audit; exports?: Exports }
 
 const COOKIE = 'databridge_session'
 
@@ -79,7 +80,7 @@ function withDetail(error: unknown): never {
   throw error
 }
 
-export function createApp({ config, db, auth, sources, apis, logs, exports = new Exports(config) }: Services) {
+export function createApp({ config, db, auth, sources, apis, logs, audit = new Audit(db), exports = new Exports(config) }: Services) {
   const app = new Hono<Env>()
   const externalAuth = new ExternalAuth(config.maxConcurrentQueries)
   const dataskill = new DataSkill(config, apis.connections, externalAuth, apis.directory)
@@ -103,6 +104,26 @@ export function createApp({ config, db, auth, sources, apis, logs, exports = new
     }
   }
   const admin = (c: Ctx, data: unknown, status = 200) => send(c, data, status, true)
+
+  // ---- operation records ----
+
+  const failure = (error: unknown) => error instanceof HttpError ? error.message : '服务器内部错误'
+  const record = (c: Ctx, username: string, action: string, target: string | null, status: number, error: string | null) => audit.write({
+    at: now(), username, action, target, method: c.req.method, path: c.req.path, status, ok: error === null, error,
+    client: clientAddress(c), requestId: c.get('requestId'),
+  })
+  /** Names the operation of an admin route for the operation record; the /admin middleware writes it. */
+  const audited = (action: string, resource?: AuditResource): MiddlewareHandler<Env> => async (c, next) => {
+    const params = c.req.param() as Record<string, string | undefined>
+    const note = { action, target: resource ? audit.describe(resource, params.id ?? params.username, params.key) : null }
+    c.set('audit', note)
+    await next()
+    if (resource && note.target === null && (c.res.status === 201 || c.res.status === 202)) {
+      const created = await c.res.clone().json().catch(() => null) as { id?: number | string; username?: string } | null
+      const key = created?.id ?? created?.username
+      if (key !== undefined) note.target = audit.describe(resource, String(key))
+    }
+  }
 
   app.use(async (c, next) => {
     c.set('requestId', randomUUID())
@@ -153,14 +174,21 @@ export function createApp({ config, db, auth, sources, apis, logs, exports = new
     const input = await readJson(c)
     const username = typeof input.username === 'string' ? input.username : ''
     const password = typeof input.password === 'string' ? input.password : ''
-    const token = await auth.login(username, password, clientAddress(c))
+    const token = await auth.login(username, password, clientAddress(c)).catch(error => {
+      // Throttled attempts never reach the password check and are not recorded, so they cannot flood the records.
+      if (!(error instanceof HttpError && error.status === 429)) record(c, username || '（未填写）', '登录', null, error.status ?? 500, failure(error))
+      throw error
+    })
+    record(c, username, '登录', null, 200, null)
     setCookie(c, COOKIE, token, { httpOnly: true, sameSite: 'Strict', path: '/', secure: isHttps(c) })
     return admin(c, { username })
   })
 
   app.post('/auth/logout', c => {
     requireCsrfHeader(c)
+    const user = auth.session(getCookie(c, COOKIE))
     auth.logout(getCookie(c, COOKIE))
+    if (user) record(c, user, '退出登录', null, 204, null)
     deleteCookie(c, COOKIE, { path: '/' })
     return c.body(null, 204)
   })
@@ -172,26 +200,43 @@ export function createApp({ config, db, auth, sources, apis, logs, exports = new
     c.set('user', user)
     c.header('Cache-Control', 'no-store')
     await next()
+    // Every change is recorded; reads only when the route asks for it (downloads).
+    const note = c.get('audit') ?? (c.req.method === 'GET' ? undefined : { action: `${c.req.method} ${c.req.path}`, target: null })
+    if (note) record(c, user, note.action, note.target, c.res.status, c.error ? failure(c.error) : c.res.ok ? null : `HTTP ${c.res.status}`)
   })
 
-  app.post('/admin/password', async c => {
+  app.post('/admin/password', audited('修改密码'), async c => {
     const input = await readJson(c)
     await auth.changePassword(c.get('user'), input.currentPassword, input.newPassword)
     deleteCookie(c, COOKIE, { path: '/' })
     return c.body(null, 204)
   })
 
+  // ---- users and operation records ----
+
+  app.get('/admin/users', c => admin(c, auth.listUsers()))
+  app.post('/admin/users', audited('新增用户', 'user'), async c => admin(c, await auth.createUser(await readJson(c)), 201))
+  app.put('/admin/users/:username/password', audited('重置用户密码', 'user'), async c => {
+    await auth.resetPassword(c.get('user'), c.req.param('username'), (await readJson(c)).password)
+    return c.body(null, 204)
+  })
+  app.delete('/admin/users/:username', audited('删除用户', 'user'), c => {
+    auth.deleteUser(c.get('user'), c.req.param('username'))
+    return c.body(null, 204)
+  })
+  app.get('/admin/audit', c => admin(c, audit.list(c.req.query())))
+
   // ---- complete exports ----
 
   app.get('/admin/exports', c => admin(c, exports.list()))
-  app.post('/admin/exports', async c => admin(c, await exports.start(), 202))
+  app.post('/admin/exports', audited('生成完整导出', 'export'), async c => admin(c, await exports.start(), 202))
   app.get('/admin/exports/:id', c => admin(c, exports.get(c.req.param('id'))))
-  app.get('/admin/exports/:id/download', async c => {
+  app.get('/admin/exports/:id/download', audited('下载完整导出', 'export'), async c => {
     const { job, stream } = await exports.download(c.req.param('id'))
     return c.body(stream, 200, { 'Content-Type': 'application/gzip', 'Content-Length': String(job.bytes),
       'Content-Disposition': `attachment; filename="${job.filename}"`, 'Cache-Control': 'private, no-store' })
   })
-  app.delete('/admin/exports/:id', async c => {
+  app.delete('/admin/exports/:id', audited('删除完整导出', 'export'), async c => {
     await exports.remove(c.req.param('id'))
     return c.body(null, 204)
   })
@@ -199,9 +244,9 @@ export function createApp({ config, db, auth, sources, apis, logs, exports = new
   // ---- API keys ----
 
   app.get('/admin/keys', c => admin(c, auth.listKeys()))
-  app.post('/admin/keys', async c => admin(c, auth.createKey(await readJson(c)), 201))
-  app.put('/admin/keys/:id', async c => admin(c, auth.updateKey(id(c.req.param('id')), await readJson(c))))
-  app.delete('/admin/keys/:id', c => {
+  app.post('/admin/keys', audited('创建调用密钥', 'key'), async c => admin(c, auth.createKey(await readJson(c)), 201))
+  app.put('/admin/keys/:id', audited('修改密钥授权', 'key'), async c => admin(c, auth.updateKey(id(c.req.param('id')), await readJson(c))))
+  app.delete('/admin/keys/:id', audited('吊销调用密钥', 'key'), c => {
     auth.deleteKey(id(c.req.param('id')))
     return c.body(null, 204)
   })
@@ -209,27 +254,27 @@ export function createApp({ config, db, auth, sources, apis, logs, exports = new
   // ---- data sources ----
 
   app.get('/admin/datasources', c => admin(c, sources.list()))
-  app.post('/admin/datasources', async c => admin(c, sources.save(undefined, await readJson(c)), 201))
-  app.put('/admin/datasources/:id', async c => admin(c, sources.save(id(c.req.param('id')), await readJson(c))))
-  app.delete('/admin/datasources/:id', c => {
+  app.post('/admin/datasources', audited('新增数据源', 'datasource'), async c => admin(c, sources.save(undefined, await readJson(c)), 201))
+  app.put('/admin/datasources/:id', audited('修改数据源', 'datasource'), async c => admin(c, sources.save(id(c.req.param('id')), await readJson(c))))
+  app.delete('/admin/datasources/:id', audited('删除数据源', 'datasource'), c => {
     sources.remove(id(c.req.param('id')))
     return c.body(null, 204)
   })
-  app.post('/admin/datasources/:id/test', async c => admin(c, await sources.test(id(c.req.param('id'))).catch(withDetail)))
+  app.post('/admin/datasources/:id/test', audited('测试数据源', 'datasource'), async c => admin(c, await sources.test(id(c.req.param('id'))).catch(withDetail)))
 
   // ---- shared connections ----
 
   app.get('/admin/directory', c => admin(c, apis.directory.get()))
-  app.put('/admin/directory', async c => admin(c, apis.directory.save(await readJson(c))))
-  app.post('/admin/directory/preview', async c => admin(c, await apis.directory.preview(await readJson(c)).catch(withDetail)))
-  app.post('/admin/directory/sync', async c => admin(c, await apis.directory.sync().catch(withDetail)))
+  app.put('/admin/directory', audited('修改人员目录配置'), async c => admin(c, apis.directory.save(await readJson(c))))
+  app.post('/admin/directory/preview', audited('预览人员目录'), async c => admin(c, await apis.directory.preview(await readJson(c)).catch(withDetail)))
+  app.post('/admin/directory/sync', audited('同步人员目录'), async c => admin(c, await apis.directory.sync().catch(withDetail)))
   app.get('/admin/directory/history', c => admin(c, apis.directory.history(c.req.query('before') === undefined ? undefined : id(c.req.query('before')))))
   const directoryPage = (c: Ctx) => integer({ page: Number(c.req.query('page') ?? 1) }, 'page', '页码', 1, 1_000_000)
   app.get('/admin/directory/members', c => admin(c, apis.directory.members((c.req.query('search') ?? '').slice(0, 200), directoryPage(c))))
   app.get('/admin/directory/options', c => admin(c, apis.directory.options()))
   app.get('/admin/directory/history/:id/candidate', c => admin(c, apis.directory.candidate(id(c.req.param('id')), directoryPage(c))))
-  app.post('/admin/directory/history/:id/force', c => admin(c, apis.directory.force(id(c.req.param('id')))))
-  app.post('/admin/access/preview', async c => {
+  app.post('/admin/directory/history/:id/force', audited('强制覆盖人员目录'), c => admin(c, apis.directory.force(id(c.req.param('id')))))
+  app.post('/admin/access/preview', audited('预览人员授权'), async c => {
     const input = await readJson(c)
     if (typeof input.staffNo !== 'string' || !input.staffNo.trim() || input.staffNo.length > 300) throw bad('请填写工号')
     return admin(c, apis.directory.decide(validatePolicy(input.policy), input.staffNo.trim()))
@@ -237,9 +282,9 @@ export function createApp({ config, db, auth, sources, apis, logs, exports = new
 
   app.get('/admin/connections', c => admin(c, apis.connections.list()))
   app.get('/admin/connections/:id', c => admin(c, apis.connections.publicView(apis.connections.get(id(c.req.param('id'))))))
-  app.post('/admin/connections', async c => admin(c, apis.connections.publicView(apis.connections.save(undefined, await readJson(c))), 201))
-  app.put('/admin/connections/:id', async c => admin(c, apis.connections.publicView(apis.connections.save(id(c.req.param('id')), await readJson(c)))))
-  app.delete('/admin/connections/:id', c => {
+  app.post('/admin/connections', audited('新建连接', 'connection'), async c => admin(c, apis.connections.publicView(apis.connections.save(undefined, await readJson(c))), 201))
+  app.put('/admin/connections/:id', audited('修改连接', 'connection'), async c => admin(c, apis.connections.publicView(apis.connections.save(id(c.req.param('id')), await readJson(c)))))
+  app.delete('/admin/connections/:id', audited('删除连接', 'connection'), c => {
     apis.connections.remove(id(c.req.param('id')))
     return c.body(null, 204)
   })
@@ -247,18 +292,18 @@ export function createApp({ config, db, auth, sources, apis, logs, exports = new
   // ---- APIs ----
 
   app.get('/admin/projects', c => admin(c, apis.projects.list()))
-  app.post('/admin/projects', async c => admin(c, apis.projects.save(undefined, await readJson(c)), 201))
-  app.put('/admin/projects/:id', async c => admin(c, apis.projects.save(id(c.req.param('id')), await readJson(c))))
-  app.delete('/admin/projects/:id', c => {
+  app.post('/admin/projects', audited('新建项目', 'project'), async c => admin(c, apis.projects.save(undefined, await readJson(c)), 201))
+  app.put('/admin/projects/:id', audited('修改项目', 'project'), async c => admin(c, apis.projects.save(id(c.req.param('id')), await readJson(c))))
+  app.delete('/admin/projects/:id', audited('删除项目', 'project'), c => {
     apis.projects.remove(id(c.req.param('id')))
     return c.body(null, 204)
   })
-  app.patch('/admin/projects/:id/apis', async c => admin(c, apis.projects.changeMembers(id(c.req.param('id')), await readJson(c))))
+  app.patch('/admin/projects/:id/apis', audited('调整项目接口', 'project'), async c => admin(c, apis.projects.changeMembers(id(c.req.param('id')), await readJson(c))))
 
   app.get('/admin/apis', c => admin(c, apis.list().map(api => ({ ...api, externalAuth: null, xingchen: null }))))
-  app.post('/admin/apis', async c => admin(c, apis.save(undefined, await readJson(c)), 201))
+  app.post('/admin/apis', audited('新建接口', 'api'), async c => admin(c, apis.save(undefined, await readJson(c)), 201))
   /** Verify the edited identity configuration without requiring a data source or SQL. */
-  app.post('/admin/external-auth/test', async c => {
+  app.post('/admin/external-auth/test', audited('测试身份验证'), async c => {
     const input = await readJson(c)
     const settings = input.connectionId != null
       ? apis.connections.auth(integer(input, 'connectionId', '身份服务连接', 1, Number.MAX_SAFE_INTEGER))
@@ -270,7 +315,7 @@ export function createApp({ config, db, auth, sources, apis, logs, exports = new
     return admin(c, { externalAuthTrace: c.get('externalAuthTrace') })
   })
   /** Tests the configuration as currently edited, saved or not. */
-  app.post('/admin/apis/test', async c => {
+  app.post('/admin/apis/test', audited('测试接口'), async c => {
     const input = await readJson(c)
     const api = body(input.api ?? null)
     const local = api.mode === 'MANUAL'
@@ -299,15 +344,15 @@ export function createApp({ config, db, auth, sources, apis, logs, exports = new
       authorization: c.get('authorization'), ...(c.get('externalAuthTrace') ? { externalAuthTrace: c.get('externalAuthTrace') } : {}) })
   })
   app.get('/admin/apis/:id', c => admin(c, apis.get(id(c.req.param('id')))))
-  app.put('/admin/apis/:id', async c => admin(c, apis.save(id(c.req.param('id')), await readJson(c))))
-  app.delete('/admin/apis/:id', c => {
+  app.put('/admin/apis/:id', audited('修改接口', 'api'), async c => admin(c, apis.save(id(c.req.param('id')), await readJson(c))))
+  app.delete('/admin/apis/:id', audited('删除接口', 'api'), c => {
     apis.remove(id(c.req.param('id')))
     return c.body(null, 204)
   })
-  app.post('/admin/apis/:id/enable', c => admin(c, apis.setEnabled(id(c.req.param('id')), true)))
-  app.post('/admin/apis/:id/disable', c => admin(c, apis.setEnabled(id(c.req.param('id')), false)))
-  app.post('/admin/apis/:id/copy', c => admin(c, apis.copy(id(c.req.param('id'))), 201))
-  app.post('/admin/apis/:id/sync', async c => admin(c, await apis.sync(id(c.req.param('id'))).catch(withDetail)))
+  app.post('/admin/apis/:id/enable', audited('启用接口', 'api'), c => admin(c, apis.setEnabled(id(c.req.param('id')), true)))
+  app.post('/admin/apis/:id/disable', audited('停用接口', 'api'), c => admin(c, apis.setEnabled(id(c.req.param('id')), false)))
+  app.post('/admin/apis/:id/copy', audited('复制接口', 'api'), c => admin(c, apis.copy(id(c.req.param('id'))), 201))
+  app.post('/admin/apis/:id/sync', audited('立即同步', 'api'), async c => admin(c, await apis.sync(id(c.req.param('id'))).catch(withDetail)))
   app.get('/admin/apis/:id/sync-history', c => {
     const before = c.req.query('before')
     if (before !== undefined && (!/^\d+$/.test(before) || !Number.isSafeInteger(Number(before)) || Number(before) < 1)) {
@@ -324,28 +369,28 @@ export function createApp({ config, db, auth, sources, apis, logs, exports = new
     const pageSize = integer(query, 'pageSize', '每页条数', 1, 200)
     return admin(c, await apis.rows(id(c.req.param('id')), page, pageSize, c.req.query('search') ?? ''))
   })
-  app.post('/admin/apis/:id/rows', async c => admin(c, apis.createRow(id(c.req.param('id')), await readJson(c)), 201))
-  app.put('/admin/apis/:id/rows/:key', async c => {
+  app.post('/admin/apis/:id/rows', audited('新增数据行', 'api'), async c => admin(c, apis.createRow(id(c.req.param('id')), await readJson(c)), 201))
+  app.put('/admin/apis/:id/rows/:key', audited('修改数据行', 'api'), async c => {
     const input = await readJson(c)
     const version = integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
     return admin(c, apis.updateRow(id(c.req.param('id')), c.req.param('key'), version, body(input.data ?? null)))
   })
-  app.delete('/admin/apis/:id/rows/:key', c => {
+  app.delete('/admin/apis/:id/rows/:key', audited('删除数据行', 'api'), c => {
     const version = integer({ version: Number(c.req.query('version')) }, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
     apis.deleteRow(id(c.req.param('id')), c.req.param('key'), version)
     return c.body(null, 204)
   })
-  app.patch('/admin/apis/:id/rows/:key/remark', async c => {
+  app.patch('/admin/apis/:id/rows/:key/remark', audited('修改行备注', 'api'), async c => {
     const input = await readJson(c)
     const version = integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
     return admin(c, apis.updateRemark(id(c.req.param('id')), c.req.param('key'), version, input.remark))
   })
-  app.post('/admin/apis/:id/rows/:key/move', async c => {
+  app.post('/admin/apis/:id/rows/:key/move', audited('调整行顺序', 'api'), async c => {
     const position = integer(await readJson(c), 'position', '位置', 1, Number.MAX_SAFE_INTEGER)
     apis.moveRow(id(c.req.param('id')), c.req.param('key'), position)
     return c.body(null, 204)
   })
-  app.delete('/admin/apis/:id/sort', c => {
+  app.delete('/admin/apis/:id/sort', audited('恢复默认排序', 'api'), c => {
     apis.resetSort(id(c.req.param('id')))
     return c.body(null, 204)
   })

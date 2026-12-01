@@ -12,12 +12,13 @@ import UiIcon from './components/UiIcon.vue'
 import UserMenu from './components/UserMenu.vue'
 import Exports from './views/Exports.vue'
 import Directory from './views/Directory.vue'
+import Users from './views/Users.vue'
 
-const pages = { overview: '工作台', apis: '接口管理', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', exports: '完整导出' } as const
+const pages = { overview: '工作台', apis: '接口管理', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', users: '用户', exports: '完整导出' } as const
 type Page = keyof typeof pages
 const workspace = ['overview', 'apis', 'rows', 'logs'] as const
-const settings = ['connections', 'directory', 'keys'] as const
-const icons = { overview: 'overview', apis: 'apis', rows: 'rows', logs: 'logs', connections: 'connections', directory: 'user', keys: 'keys', exports: 'exports' } as const
+const settings = ['connections', 'directory', 'keys', 'users'] as const
+const icons = { overview: 'overview', apis: 'apis', rows: 'rows', logs: 'logs', connections: 'connections', directory: 'user', keys: 'keys', users: 'users', exports: 'exports' } as const
 
 const username = ref<string>()
 const checking = ref(true)
@@ -86,7 +87,7 @@ onMounted(async () => {
     <el-card class="login-card">
       <template #header><div class="brand"><span class="brand-symbol"><UiIcon name="bridge" /></span><div>数桥 <small>DataBridge</small></div></div></template>
       <h1>欢迎回来</h1><p class="login-intro">统一连接数据与智能体服务</p><el-form @submit.prevent="signIn">
-        <el-form-item><el-input v-model="login.username" aria-label="管理员账号" placeholder="管理员账号" autocomplete="username"><template #prefix><UiIcon name="user" /></template></el-input></el-form-item>
+        <el-form-item><el-input v-model="login.username" aria-label="账号" placeholder="账号" autocomplete="username"><template #prefix><UiIcon name="user" /></template></el-input></el-form-item>
         <el-form-item><el-input v-model="login.password" aria-label="密码" type="password" show-password placeholder="密码" autocomplete="current-password"><template #prefix><UiIcon name="keys" /></template></el-input></el-form-item>
         <el-button type="primary" native-type="submit" :loading="login.busy" style="width: 100%">登录<UiIcon name="arrow" class="trailing-icon" /></el-button>
       </el-form>
@@ -120,12 +121,13 @@ onMounted(async () => {
         <Rows v-else-if="page === 'rows'" />
         <Logs v-else-if="page === 'logs'" :failed-window="failedWindow" />
         <Exports v-else-if="page === 'exports'" />
+        <Users v-else-if="page === 'users'" :username="username" />
         <Keys v-else />
       </el-main>
     </el-container>
   </el-container>
 
-  <el-dialog v-model="password.open" title="修改管理员密码" width="440px" :close-on-click-modal="!password.busy">
+  <el-dialog v-model="password.open" title="修改密码" width="440px" :close-on-click-modal="!password.busy">
     <el-form label-width="96px" @submit.prevent="changePassword">
       <el-form-item label="当前密码"><el-input v-model="password.current" type="password" show-password autocomplete="current-password" /></el-form-item>
       <el-form-item label="新密码"><el-input v-model="password.next" type="password" show-password autocomplete="new-password" placeholder="至少 12 位" /></el-form-item>

@@ -7,6 +7,7 @@ import { openDb } from './db.ts'
 import { Logs } from './logs.ts'
 import { Sources } from './sources.ts'
 import { Exports } from './exports.ts'
+import { Audit } from './audit.ts'
 
 process.umask(0o077) // the data directory holds keys and password hashes
 const config = loadConfig()
@@ -15,6 +16,7 @@ const auth = new Auth(db, config)
 const sources = new Sources(db, config)
 const apis = new Apis(db, sources, config)
 const logs = new Logs(db)
+const audit = new Audit(db)
 const exports = new Exports(config)
 await exports.initialize()
 
@@ -26,13 +28,15 @@ apis.directory.start()
 const housekeeping = setInterval(() => {
   logs.prune(config.logRetentionDays)
   apis.pruneSyncHistory(config.logRetentionDays)
+  audit.prune(config.auditRetentionDays)
   auth.prune()
 }, 60 * 60 * 1000)
 housekeeping.unref()
 logs.prune(config.logRetentionDays)
 apis.pruneSyncHistory(config.logRetentionDays)
+audit.prune(config.auditRetentionDays)
 
-const app = createApp({ config, db, auth, sources, apis, logs, exports })
+const app = createApp({ config, db, auth, sources, apis, logs, audit, exports })
 const server = serve({ fetch: app.fetch, port: config.port }, info => {
   console.log(`DataBridge listening on port ${info.port} (time zone ${config.timezone})`)
 })

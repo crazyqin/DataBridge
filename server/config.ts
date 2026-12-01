@@ -15,6 +15,7 @@ export interface Config {
   /** Number of reverse proxies in front of the service; 0 ignores forwarding headers. */
   trustProxy: number
   logRetentionDays: number
+  auditRetentionDays: number
   maxConcurrentQueries: number
 }
 
@@ -59,6 +60,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     secureCookies: cookie === 'auto' ? 'auto' : cookie === 'true',
     trustProxy: env.TRUST_PROXY === 'true' ? 1 : env.TRUST_PROXY === 'false' || env.TRUST_PROXY === '0' ? 0 : integer(env.TRUST_PROXY, 0, 'TRUST_PROXY'),
     logRetentionDays: integer(env.LOG_RETENTION_DAYS, 30, 'LOG_RETENTION_DAYS'),
+    auditRetentionDays: integer(env.AUDIT_RETENTION_DAYS, 365, 'AUDIT_RETENTION_DAYS'),
     maxConcurrentQueries: integer(env.MAX_CONCURRENT_QUERIES, 20, 'MAX_CONCURRENT_QUERIES'),
   }
 }

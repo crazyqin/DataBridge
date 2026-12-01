@@ -35,6 +35,15 @@ const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 
 interface Session { username: string; expires: number }
 
+export interface User { username: string; createdAt: string; updatedAt: string; lastLoginAt: string | null }
+const userSummary = 'SELECT username, created_at AS createdAt, updated_at AS updatedAt, last_login_at AS lastLoginAt FROM admin'
+const USERNAME = /^[\p{L}\p{N}_.@-]+$/u
+
+function newPassword(value: unknown): string {
+  if (typeof value !== 'string' || value.length < 12 || value.length > 200) throw bad('密码长度需在 12 到 200 个字符之间')
+  return value
+}
+
 interface ApiKey {
   id: number; name: string; prefix: string; createdAt: string; lastUsedAt: string | null; version: number; apiIds: number[]
 }
@@ -59,8 +68,9 @@ export class Auth {
     this.dummyHash = await hashPassword(randomBytes(16).toString('hex'))
     if (this.db.prepare('SELECT 1 FROM admin').get()) return undefined
     const password = this.config.adminPassword ?? randomBytes(12).toString('base64url')
-    this.db.prepare('INSERT INTO admin (username, password_hash, updated_at) VALUES (?, ?, ?)')
-      .run(this.config.adminUsername, await hashPassword(password), now())
+    const time = now()
+    this.db.prepare('INSERT INTO admin (username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)')
+      .run(this.config.adminUsername, await hashPassword(password), time, time)
     if (this.config.adminPassword) return undefined
     writeFileSync(this.initialPasswordFile, password + '\n', { mode: 0o600 })
     return this.initialPasswordFile
@@ -77,6 +87,7 @@ export class Auth {
     const valid = await verifyPassword(password, row?.password_hash ?? this.dummyHash) && row !== undefined
     if (!valid) throw unauthorized('账号或密码错误')
     this.failures.delete(client)
+    this.db.prepare('UPDATE admin SET last_login_at = ? WHERE username = ?').run(now(), username)
     const token = randomBytes(32).toString('base64url')
     this.sessions.set(token, { username, expires: Date.now() + SESSION_IDLE_MS })
     return token
@@ -106,7 +117,7 @@ export class Auth {
 
   async changePassword(username: string, current: unknown, next: unknown) {
     if (typeof current !== 'string' || typeof next !== 'string') throw bad('请输入当前密码和新密码')
-    if (next.length < 12 || next.length > 200) throw bad('新密码长度需在 12 到 200 个字符之间')
+    newPassword(next)
     const row = this.db.prepare('SELECT password_hash FROM admin WHERE username = ?').get(username) as { password_hash: string } | undefined
     if (!row) throw unauthorized()
     if (!await verifyPassword(current, row.password_hash)) throw bad('当前密码不正确')
@@ -115,8 +126,43 @@ export class Auth {
     const changed = this.db.prepare('UPDATE admin SET password_hash = ?, updated_at = ? WHERE username = ? AND password_hash = ?')
       .run(hash, now(), username, row.password_hash)
     if (changed.changes !== 1) throw conflict('密码已被同时修改，请重试')
+    this.signOutUser(username)
+  }
+
+  /** Ends the user's sessions; the initial password file is stale once its account changes. */
+  private signOutUser(username: string) {
     for (const [token, session] of this.sessions) if (session.username === username) this.sessions.delete(token)
-    if (existsSync(this.initialPasswordFile)) unlinkSync(this.initialPasswordFile)
+    if (username === this.config.adminUsername && existsSync(this.initialPasswordFile)) unlinkSync(this.initialPasswordFile)
+  }
+
+  listUsers(): User[] {
+    return this.db.prepare(userSummary + ' ORDER BY created_at, username').all() as unknown as User[]
+  }
+
+  async createUser(input: JsonObject): Promise<User> {
+    const username = text(input, 'username', '用户名', { max: 50, pattern: USERNAME })
+    const hash = await hashPassword(newPassword(input.password))
+    if (this.db.prepare('SELECT 1 FROM admin WHERE username = ? COLLATE NOCASE').get(username)) throw conflict('用户名已存在')
+    const time = now()
+    this.db.prepare('INSERT INTO admin (username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)').run(username, hash, time, time)
+    return this.db.prepare(userSummary + ' WHERE username = ?').get(username) as unknown as User
+  }
+
+  /** Sets another user's password, e.g. when they forgot it; your own goes through changePassword. */
+  async resetPassword(actor: string, username: string, password: unknown) {
+    if (actor === username) throw bad('请在账号菜单中修改自己的密码')
+    const hash = await hashPassword(newPassword(password))
+    const changed = this.db.prepare('UPDATE admin SET password_hash = ?, updated_at = ? WHERE username = ?').run(hash, now(), username)
+    if (changed.changes === 0) throw notFound('用户不存在，请刷新列表')
+    this.signOutUser(username)
+  }
+
+  deleteUser(actor: string, username: string) {
+    if (actor === username) throw bad('不能删除当前登录的用户')
+    // Two users deleting each other at once must not leave nobody able to sign in.
+    if (!this.db.prepare('SELECT 1 FROM admin WHERE username = ?').get(actor)) throw unauthorized()
+    if (this.db.prepare('DELETE FROM admin WHERE username = ?').run(username).changes === 0) throw notFound('用户不存在，请刷新列表')
+    this.signOutUser(username)
   }
 
   listKeys(): ApiKey[] {

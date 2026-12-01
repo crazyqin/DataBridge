@@ -198,6 +198,27 @@ const MIGRATIONS = [
   ) WITHOUT ROWID;
   ALTER TABLE api ADD COLUMN row_generation INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE api ADD COLUMN row_filters TEXT;`,
+  // Every account in admin has the same rights; audit_log records who did what. Usernames are kept as plain
+  // text, so the history survives deleting the account.
+  `ALTER TABLE admin ADD COLUMN created_at TEXT NOT NULL DEFAULT '';
+  ALTER TABLE admin ADD COLUMN last_login_at TEXT;
+  UPDATE admin SET created_at = updated_at;
+  CREATE TABLE audit_log (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    username TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    ok INTEGER NOT NULL,
+    error TEXT,
+    client TEXT,
+    request_id TEXT NOT NULL
+  );
+  CREATE INDEX audit_log_at ON audit_log (at);
+  CREATE INDEX audit_log_user ON audit_log (username, id);`,
 ]
 
 export type Db = DatabaseSync
