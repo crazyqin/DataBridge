@@ -49,13 +49,31 @@ cat /data/initial-admin-password
 
 登录后在左下角账号菜单中修改密码，修改后这个文件会自动删除。也可以在首次启动前设置 `ADMIN_USERNAME`、`ADMIN_PASSWORD` 环境变量来指定初始账号。
 
-### 用户与操作记录
+### 租户、账号与操作记录
 
-在「用户」页可以新增用户、重置其他用户的密码或删除用户。所有用户权限相同，都能管理全部配置和其他用户；自己的密码在账号菜单中修改，不能删除当前登录的自己。重置密码或删除用户后，该用户的登录状态立即失效。用户名不区分大小写地唯一，可用字母、数字、中文和 `_ . @ -`，最长 50 个字符；密码 12 到 200 个字符。
+多个团队可以共用一套 DataBridge：每个**租户**独立管理自己的接口、数据、项目、数据源、连接、调用密钥和人员目录，彼此不可见。访问其他租户的资源时，返回与资源不存在相同的 404。
 
-「操作记录」标签页按时间倒序列出每个用户的操作，可按用户筛选：时间、用户、操作（如「修改接口」「删除数据行」）、对象（如 `接口 #12「订单查询」`）、结果与错误原因、来源 IP 和请求路径。记录范围是管理端的全部写操作（包括测试、同步和预览）、完整导出的下载，以及登录（含密码错误）和退出登录；查看页面和列表不记录，请求正文（可能含密码）也不保存。删除用户后其历史记录保留。记录按 `AUDIT_RETENTION_DAYS` 保留。
+- **默认空间**：升级前的全部数据都归入默认空间，接口路径、ID、调用密钥保持不变，调用方无需任何改动。
+- **接口路径**：开放接口的路径全局唯一，按路径就能确定所属租户，调用方**不需要额外的请求头**。其他租户的路径固定以 `/open/{租户编码}/` 开头，编辑页把这段前缀显示为不可修改；默认空间的路径不加前缀，但第一段不能使用其他租户的编码。租户编码创建后不能修改，也不能与已有路径的第一段相同。
+- **角色**：平台管理员管理所有租户、账号和完整导出，可以进入任何租户。租户管理员管理租户内的全部配置和成员。租户成员维护接口、数据和项目，查看调用日志；可以选择但不能查看或修改数据源和连接，不能管理调用密钥、人员目录和成员。
+- **停用与删除**：平台管理员可以停用租户，停用后其开放接口返回 404，定时同步暂停，管理端只能查看；可以重新启用。只有已停用的租户才能删除，删除后其数据在后台分批清理，账号保留。
+- **并发**：可以为租户单独设置实时查询并发上限，避免一个租户占满全局的 `MAX_CONCURRENT_QUERIES`。
+- **共享连接**：平台管理员可以把身份服务（如 UAP）或星辰平台设为「共享给所有租户」。各租户可以在接口中直接选用，但看不到地址、请求头和凭据，也不能修改；共享期间只有平台管理员能修改或删除，所属租户的管理员也不行。其他租户仍在使用时不能取消共享、删除连接或删除其所属租户。人员授权仍按调用接口所属租户的人员目录判断。
+- **DataSkill Studio**：`/open/dataskill/*` 是平台唯一的入口，只能在默认空间配置，不能共享。
 
-管理 API：`GET /admin/users` 列出用户；`POST /admin/users` 接收 `{"username":"zhangsan","password":"..."}`；`PUT /admin/users/:username/password` 接收 `{"password":"..."}`；`DELETE /admin/users/:username`；`GET /admin/audit?username=&before=&limit=` 返回 `{items, nextBefore}`，`before` 传上一页的 `nextBefore`，`limit` 最大 500。
+**升级后所有已有用户都是平台管理员**，也是默认空间的管理员，与升级前「所有用户权限相同」一致。需要收紧权限时，在「账号」页取消其平台管理员身份，再由租户管理员在「成员」页按需添加。
+
+「账号」页（平台管理员）可以新增账号、设置或取消平台管理员、重置其他账号的密码或删除账号；不能取消自己的平台管理员身份，也不能删除自己。重置密码或删除账号后，该账号的登录状态立即失效。用户名不区分大小写地唯一，可用字母、数字、中文和 `_ . @ -`，最长 50 个字符；密码 12 到 200 个字符。新账号由租户管理员在「成员」页按用户名加入租户；成员变动和角色调整立即生效，每个租户至少保留一名管理员。
+
+操作记录按时间倒序列出：时间、用户、操作（如「修改接口」「删除数据行」）、对象（如 `接口 #12「订单查询」`）、结果与错误原因、来源 IP 和请求路径。记录范围是管理端的全部写操作（包括测试、同步和预览）、完整导出的下载，以及登录（含密码错误）和退出登录；查看页面和列表不记录，请求正文（可能含密码）也不保存。租户管理员在「成员 → 操作记录」中查看本租户的记录；平台管理员在「账号 → 操作记录」中查看全部记录，包括登录、账号和租户等平台操作。删除账号后其历史记录保留。记录按 `AUDIT_RETENTION_DAYS` 保留。
+
+管理端请求通过请求头 `X-DataBridge-Tenant: {租户编码}` 指定租户，页面会自动加上；不带时为默认空间。管理 API：
+
+- 平台管理员：`GET/POST /admin/tenants`；`PUT /admin/tenants/:id` 接收 `{"name","maxConcurrentQueries","version"}`；`POST /admin/tenants/:id/enable`、`/disable`；`DELETE /admin/tenants/:id`。新建时提交 `{"code":"sales","name":"销售部","adminUsername":"zhangsan"}`。`GET /admin/users`；`POST /admin/users` 接收 `{"username","password","platformAdmin"}`；`PUT /admin/users/:username/password`、`PUT /admin/users/:username/platform-admin`；`DELETE /admin/users/:username`。
+- 连接：保存连接时提交 `"shared": true` 共享给所有租户（仅平台管理员，DataSkill Studio 连接除外）。`GET /admin/connections` 同时列出其他租户共享的连接，`owned: false` 表示只能选用；连接所属租户看到的 `usedByOtherTenants` 是其他租户的使用数量，不含接口名称。
+- 租户管理员：`GET/POST /admin/members`（`{"username","role":"ADMIN|MEMBER"}`）、`PUT/DELETE /admin/members/:username`。
+- 操作记录：`GET /admin/audit?username=&before=&limit=` 返回当前租户的 `{items, nextBefore}`；平台管理员加 `all=true` 查看全部。`before` 传上一页的 `nextBefore`，`limit` 最大 500。
+- `GET /auth/session` 返回当前账号、是否平台管理员，以及可进入的租户和角色。
 
 ## 环境变量
 
@@ -74,7 +92,7 @@ cat /data/initial-admin-password
 
 ## 连接与工作台
 
-登录后进入「工作台」，查看接口启用数量、共享连接及最近调用。失败统计按服务器当前时间统计近 24 小时全部已记录的调用，不受最近 8 条列表或分页限制，并显示总调用数和失败率；没有调用时显示「暂无调用」。可手动刷新，点击卡片会按同一时间范围筛选失败日志。统计包含鉴权失败、未匹配接口及 SSE 流内失败，以调用结果为准。左侧菜单上半部分是工作台、接口管理、数据维护和调用日志，下半部分是连接、人员目录、调用密钥和用户；修改密码、完整导出和退出登录在左下角的账号菜单中。手机上通过顶部下拉框切换页面。
+登录后进入「工作台」，查看接口启用数量、共享连接及最近调用。失败统计按服务器当前时间统计近 24 小时全部已记录的调用，不受最近 8 条列表或分页限制，并显示总调用数和失败率；没有调用时显示「暂无调用」。可手动刷新，点击卡片会按同一时间范围筛选失败日志。统计包含鉴权失败、未匹配接口及 SSE 流内失败，以调用结果为准。左侧菜单上半部分是工作台、接口管理、数据维护和调用日志，中间是租户管理员可见的连接、人员目录、调用密钥和成员，最下面是平台管理员可见的租户和账号；加入多个租户时，在左上角切换租户。修改密码、完整导出（平台管理员）和退出登录在左下角的账号菜单中。手机上通过顶部下拉框切换租户和页面。
 
 在「连接」中按类型切换标签页，创建一次配置：
 
@@ -100,7 +118,7 @@ cat /data/initial-admin-password
 1. 先创建 UAP 身份服务，设置验证地址、成功条件和调用者凭据 Header；将返回的工号映射为 **string**（例如 `data.staffCode → _auth_staff_code`），保留前导零。
 2. 新建 Studio 连接，填写 Studio 根地址（不含 `/api`）、服务凭据、UAP 连接、工号映射和身份服务标识（默认 `uap`）。页面可以生成随机服务凭据。
 3. 保存后重新打开连接，将「已保存服务凭据的 SHA-256」配置到 Studio 端的 `DATASKILL_DATABRIDGE_TOKEN_SHA256`；Studio 的 `DATASKILL_DATABRIDGE_IDENTITY_PROVIDER` 应与页面的身份服务标识一致。Studio 账号的**用户名就是工号**，须预先创建并启用。
-4. 打开「启用反馈入口」并保存。修改后后续请求立即生效，无需重启。每次只能启用一个 Studio 连接，可保存多个停用配置。删除前先停用；被 Studio 引用的 UAP 连接及其工号字段受引用保护。
+4. 打开「启用反馈入口」并保存。修改后后续请求立即生效，无需重启。Studio 连接只能在默认空间配置，每次只能启用一个，可保存多个停用配置。删除前先停用；被 Studio 引用的 UAP 连接及其工号字段受引用保护。
 
 地址、凭据和映射随其他连接一起加密保存在原 `/data` 卷。服务凭据不会从管理 API 返回；编辑时留空保留原值，填写新值则替换。替换服务凭据时同步更新 Studio 端的 SHA-256。
 
@@ -127,7 +145,7 @@ Skill 使用连接所选 UAP 的个人凭据 Header 调用上述入口。DataBri
 
 项目归类不改变接口地址、鉴权或启用状态，不影响定时同步任务。升级后已有接口自动显示为「未归类」。项目和归类变更分别有版本检查，防止旧编辑页覆盖更新。
 
-管理 API：`GET/POST /admin/projects` 列表/创建项目，`PUT/DELETE /admin/projects/:id` 更新/删除项目；`PATCH /admin/projects/:id/apis` 接收 `{"operation":"add","apiIds":[1,2]}` 或 `remove`，每批最多 500 个接口。保存接口时可提交 `projectIds`（最多 100 个项目），编辑已有接口同时提交读取时的 `projectVersion`；省略 `projectIds` 时保留原归类，提交空数组则清空。列表和接口详情均返回项目 ID 与归类版本，项目列表返回 `apiCount`。所有项目管理接口仅管理员可用。
+管理 API：`GET/POST /admin/projects` 列表/创建项目，`PUT/DELETE /admin/projects/:id` 更新/删除项目；`PATCH /admin/projects/:id/apis` 接收 `{"operation":"add","apiIds":[1,2]}` 或 `remove`，每批最多 500 个接口。保存接口时可提交 `projectIds`（最多 100 个项目），编辑已有接口同时提交读取时的 `projectVersion`；省略 `projectIds` 时保留原归类，提交空数组则清空。列表和接口详情均返回项目 ID 与归类版本，项目列表返回 `apiCount`。项目属于当前租户，租户成员即可管理。
 
 ## API Key 接口授权
 
@@ -142,7 +160,7 @@ Skill 使用连接所选 UAP 的个人凭据 Header 调用上述入口。DataBri
 - 缺少、错误或已吊销的 Key 返回 HTTP 401；有效但未获授权的 Key 返回 HTTP 403「API Key 无权访问此接口」。User-Agent 等接口限制继续生效。
 - 管理端「执行 SQL 测试」使用管理员会话；验证 Key 授权需通过 `/open/**` 实际调用。
 
-管理 API：`GET /admin/keys` 返回名称、前缀、时间、`apiIds` 和 `version`；`POST /admin/keys` 接收 `{"name":"CRM 系统","apiIds":[1,2]}`，仅创建响应包含明文 `key`；`PUT /admin/keys/:id` 接收名称、`apiIds` 和读取时的 `version`，过期编辑返回 409；`DELETE /admin/keys/:id` 吊销 Key。`apiIds` 必须显式提供，为空数组时拒绝所有接口，最多 1000 个接口。所有密钥管理操作仅管理员可用。
+管理 API：`GET /admin/keys` 返回名称、前缀、时间、`apiIds` 和 `version`；`POST /admin/keys` 接收 `{"name":"CRM 系统","apiIds":[1,2]}`，仅创建响应包含明文 `key`；`PUT /admin/keys/:id` 接收名称、`apiIds` 和读取时的 `version`，过期编辑返回 409；`DELETE /admin/keys/:id` 吊销 Key。`apiIds` 必须显式提供，为空数组时拒绝所有接口，最多 1000 个接口。调用密钥属于当前租户，只能授权本租户的接口；所有密钥管理操作仅租户管理员可用。
 
 ## 创建第一个接口
 
@@ -350,7 +368,7 @@ API 编辑页将诊断收在「身份服务诊断」和「测试请求详情」�
 
 DataSkill 在连接编辑器中为提交反馈、查询状态、撤回、检查 Skill、下载 Skill 分别配置规则，复用连接工号映射。旧连接缺少规则时兼容原行为，新建连接默认各动作开启授权；任务正文和服务凭据不写入新增授权诊断。
 
-管理 API（全部要求管理员会话；写操作要求 CSRF Header）：`GET/PUT /admin/directory`、`POST /admin/directory/preview`、`POST /admin/directory/sync`、`GET /admin/directory/members?search=&page=1`、`GET /admin/directory/options`、`GET /admin/directory/history?before=`、`GET /admin/directory/history/:id/candidate?page=1`、`POST /admin/directory/history/:id/force`、`POST /admin/access/preview`。配置保存需要 `version`，强制覆盖绑定候选批次与基线版本。API 配置新增 `accessPolicy`（`enabled`、`staffBinding`、`allow`、`deny`）；更新省略时保留已保存策略，新建 EXTERNAL 时需选择工号映射或明确提交 `enabled: false`。
+人员目录按租户分别配置和同步，接口只使用所属租户的目录。管理 API（读取要求租户成员会话，修改要求租户管理员；写操作要求 CSRF Header）：`GET/PUT /admin/directory`、`POST /admin/directory/preview`、`POST /admin/directory/sync`、`GET /admin/directory/members?search=&page=1`、`GET /admin/directory/options`、`GET /admin/directory/history?before=`、`GET /admin/directory/history/:id/candidate?page=1`、`POST /admin/directory/history/:id/force`、`POST /admin/access/preview`。配置保存需要 `version`，强制覆盖绑定候选批次与基线版本。API 配置新增 `accessPolicy`（`enabled`、`staffBinding`、`allow`、`deny`）；更新省略时保留已保存策略，新建 EXTERNAL 时需选择工号映射或明确提交 `enabled: false`。
 
 ## 接口规则
 
@@ -410,16 +428,16 @@ curl -H 'X-API-Key: dbk_…' 'http://localhost:8080/open/customer?cust_id=10001&
 ## 安全
 
 - 数据源密码用 AES-256-GCM 加密后存储。**`secret.key` 丢失后，已保存的数据源密码无法解密**；如果数据库还在而密钥缺失，服务会拒绝启动。
-- 用户密码用 scrypt 哈希存储。修改或被重置密码、被删除后，该账号的所有会话都会失效。登录失败次数有限制。每个用户的管理操作记录在「用户 → 操作记录」中。
+- 用户密码用 scrypt 哈希存储。修改或被重置密码、被删除后，该账号的所有会话都会失效。登录失败次数有限制。每个用户的管理操作记录在操作记录中；成员身份和角色每次请求都重新读取，移出租户后立即失效。
 - 管理端使用 `SameSite=Strict` 的会话 Cookie，写操作还要求带 `X-Requested-With` 请求头，用来防御 CSRF。
 - API Key 只保存 SHA-256 哈希，页面上只显示前缀；每次调用检查指定接口授权，未授权默认拒绝。
 - User-Agent 限制只能用于客户端兼容性控制，不能代替 API Key。
-- 调用日志记录请求方法、路径、HTTP 状态、耗时、行数和错误摘要；详情保存调用时的接口信息、完整请求地址、来源 IP、原始参数、请求与响应 Header、JSON 响应预览、处理阶段和外部身份验证记录，仅管理员可查看。数据库返回的错误详情不会出现在开放接口的响应或日志中，只在管理端的测试和同步状态里显示。
+- 调用日志记录请求方法、路径、HTTP 状态、耗时、行数和错误摘要；详情保存调用时的接口信息、完整请求地址、来源 IP、原始参数、请求与响应 Header、JSON 响应预览、处理阶段和外部身份验证记录，仅接口所属租户的成员可查看；未匹配任何接口的调用只有平台管理员在默认空间中可见。数据库返回的错误详情不会出现在开放接口的响应或日志中，只在管理端的测试和同步状态里显示。
 - 生产环境请通过 HTTPS 反向代理访问，并设置 `TRUST_PROXY=true`。
 
 ## 完整原始导出
 
-在左下角账号菜单中打开「完整导出」，点击「生成完整导出包」，后台生成完成后点击「下载导出包」。仅登录管理员可以创建、查看、下载和删除导出；不受日志页面筛选或分页限制。导出期间服务继续接受调用，各文件来自同一份 SQLite 读取快照。
+在左下角账号菜单中打开「完整导出」，点击「生成完整导出包」，后台生成完成后点击「下载导出包」。导出包含所有租户的数据，仅平台管理员可以创建、查看、下载和删除导出；不受日志页面筛选或分页限制。导出期间服务继续接受调用，各文件来自同一份 SQLite 读取快照。
 
 压缩包为 `.tar.gz`，解压后包含：
 
@@ -446,7 +464,7 @@ curl -H 'X-API-Key: dbk_…' 'http://localhost:8080/open/customer?cust_id=10001&
 
 ## 调用日志详情
 
-`GET /admin/logs/stats` 返回近 24 小时的统计起止时间（`from` / `to`）、调用总数（`total`）及失败数（`failed`），仅管理员可访问。
+`GET /admin/logs/stats` 返回近 24 小时的统计起止时间（`from` / `to`）、调用总数（`total`）及失败数（`failed`），只统计当前租户的调用。
 
 调用日志列表的「请求」列只显示 GET、POST 等方法，不再单独设置错误列；悬停「失败」可预览错误原因，点击「失败」或「查看详情」可打开完整调用详情。「查看详情」保留服务端收到的完整 URL（协议、主机、端口、路径和查询字符串），并展示 Request ID、调用时间、来源 IP、调用时的接口名称、编码、版本、访问方式、数据模式和处理阶段耗时。「请求与结果」展示 URL 查询参数、JSON 请求体、业务参数与分页、请求与响应 Header、HTTP 状态、响应字节数、JSON 响应正文预览及返回行数；「身份验证」展示原有验证服务诊断。接口被修改或删除后，已记录的接口快照仍然保留。来源 IP 沿用 `TRUST_PROXY` 配置，未信任代理时不采用转发头中的地址。调用失败时也记录已经读取的入参。未匹配到启用接口的开放请求记录为 404，只保留 URL，不读取或保存 Header、查询参数和请求体，避免匿名请求占满日志。请求超过全局 2 MiB 限制时会在进入接口处理前被拒绝，不保存请求详情。
 

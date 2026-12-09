@@ -12,13 +12,15 @@ import { HttpError } from '../server/errors.ts'
 import type { JsonObject } from '../server/json.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
+import { DEFAULT_TENANT } from '../server/tenants.ts'
+import { undoTenants } from './legacy.ts'
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-key-access-'))
   const config = loadConfig({ DATA_DIR: dir, ADMIN_PASSWORD: 'synthetic-key-password', WEB_DIR: join(dir, 'none') })
   const db = openDb(config.dbFile), auth = new Auth(db, config), sources = new Sources(db, config), apis = new Apis(db, sources, config)
   const logs = new Logs(db), app = createApp({ config, db, auth, sources, apis, logs })
-  const api = (code: string, extra: JsonObject = {}) => apis.save(undefined, {
+  const api = (code: string, extra: JsonObject = {}) => apis.save(DEFAULT_TENANT, undefined, {
     name: code, code, path: '/open/' + code, method: 'GET', mode: 'MANUAL', auth: 'API_KEY', enabled: true,
     fields: [{ name: 'id', type: 'string' }], ...extra,
   })
@@ -41,27 +43,27 @@ test('keys authorize exact APIs and HTTP methods, deny missing grants before que
   const f = fixture()
   try {
     const a = f.api('a'), b = f.api('b'), post = f.api('a_post', { path: a.path, method: 'POST' })
-    f.apis.createRow(a.id, { id: 'allowed-row' })
-    const key = f.auth.createKey({ name: 'caller', apiIds: [a.id] })
+    f.apis.createRow(DEFAULT_TENANT, a.id, { id: 'allowed-row' })
+    const key = f.auth.createKey(DEFAULT_TENANT, { name: 'caller', apiIds: [a.id] })
     for (const credential of [undefined, 'invalid-synthetic-key']) assert.equal((await f.call(a.path, credential)).status, 401)
     assert.equal((await f.call(b.path, key.key)).status, 403)
-    assert.equal(f.auth.listKeys()[0].lastUsedAt, null)
-    const log = f.logs.list({}).items[0]
+    assert.equal(f.auth.listKeys(DEFAULT_TENANT)[0].lastUsedAt, null)
+    const log = f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0]
     assert.equal(log.status, 403)
-    assert.equal(f.logs.detail(log.id).request!.errorStage, 'access')
+    assert.equal(f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, log.id).request!.errorStage, 'access')
     assert.equal((await f.call(post.path, key.key, 'POST')).status, 403)
     const response = await f.call(a.path, key.key)
     assert.equal(response.status, 200)
     assert.deepEqual((await response.json()).data, [{ id: 'allowed-row' }])
-    assert.ok(f.auth.listKeys()[0].lastUsedAt)
+    assert.ok(f.auth.listKeys(DEFAULT_TENANT)[0].lastUsedAt)
     const next = f.api('new_api')
-    const copy = f.apis.copy(a.id)
-    f.apis.setEnabled(copy.id, true)
+    const copy = f.apis.copy(DEFAULT_TENANT, a.id)
+    f.apis.setEnabled(DEFAULT_TENANT, copy.id, true)
     assert.equal((await f.call(next.path, key.key)).status, 403)
     assert.equal((await f.call(copy.path, key.key)).status, 403)
     const publicApi = f.api('public_api', { auth: 'PUBLIC' })
     assert.equal((await f.call(publicApi.path)).status, 200)
-    f.apis.setEnabled(a.id, false)
+    f.apis.setEnabled(DEFAULT_TENANT, a.id, false)
     assert.equal((await f.call(a.path, key.key)).status, 404)
   } finally { await f.close() }
 })
@@ -70,23 +72,23 @@ test('grant replacement, clearing and revocation apply immediately without repla
   const f = fixture()
   try {
     const a = f.api('a'), b = f.api('b')
-    const key = f.auth.createKey({ name: 'caller', apiIds: [a.id] })
-    const updated = f.auth.updateKey(key.id, { name: 'renamed', version: key.version, apiIds: [b.id, b.id] })
+    const key = f.auth.createKey(DEFAULT_TENANT, { name: 'caller', apiIds: [a.id] })
+    const updated = f.auth.updateKey(DEFAULT_TENANT, key.id, { name: 'renamed', version: key.version, apiIds: [b.id, b.id] })
     assert.deepEqual(updated.apiIds, [b.id])
     assert.equal((await f.call(a.path, key.key)).status, 403)
     assert.equal((await f.call(b.path, key.key)).status, 200)
-    assert.throws(() => f.auth.updateKey(key.id, { name: 'stale', version: key.version, apiIds: [a.id] }), status(409))
-    const cleared = f.auth.updateKey(key.id, { ...updated, apiIds: [] })
+    assert.throws(() => f.auth.updateKey(DEFAULT_TENANT, key.id, { name: 'stale', version: key.version, apiIds: [a.id] }), status(409))
+    const cleared = f.auth.updateKey(DEFAULT_TENANT, key.id, { ...updated, apiIds: [] })
     assert.equal((await f.call(b.path, key.key)).status, 403)
-    f.auth.updateKey(key.id, { ...cleared, apiIds: [a.id, b.id] })
+    f.auth.updateKey(DEFAULT_TENANT, key.id, { ...cleared, apiIds: [a.id, b.id] })
     assert.equal((await f.call(a.path, key.key)).status, 200)
     assert.equal((await f.call(b.path, key.key)).status, 200)
-    f.auth.deleteKey(key.id)
+    f.auth.deleteKey(DEFAULT_TENANT, key.id)
     assert.equal((await f.call(a.path, key.key)).status, 401)
     assert.equal(f.db.prepare('SELECT count(*) AS n FROM api_key_access').get()!.n, 0)
-    const replacement = f.auth.createKey({ name: 'replacement', apiIds: [a.id] })
+    const replacement = f.auth.createKey(DEFAULT_TENANT, { name: 'replacement', apiIds: [a.id] })
     assert.notEqual(replacement.id, key.id, 'revoked key IDs must not be reused by old editors')
-    assert.throws(() => f.auth.updateKey(key.id, { ...cleared, apiIds: [b.id] }), status(404))
+    assert.throws(() => f.auth.updateKey(DEFAULT_TENANT, key.id, { ...cleared, apiIds: [b.id] }), status(404))
   } finally { await f.close() }
 })
 
@@ -94,16 +96,16 @@ test('invalid grants roll back changes and never imply global access', async () 
   const f = fixture()
   try {
     const a = f.api('a'), publicApi = f.api('public_api', { auth: 'PUBLIC' })
-    const key = f.auth.createKey({ name: 'caller', apiIds: [a.id] })
+    const key = f.auth.createKey(DEFAULT_TENANT, { name: 'caller', apiIds: [a.id] })
     for (const apiIds of [undefined, null, 'all', [0], [-1], ['1'], [1.5], [Number.MAX_SAFE_INTEGER + 1], [9999], [publicApi.id], Array(1001).fill(a.id)]) {
-      assert.throws(() => f.auth.createKey(asJson({ name: 'invalid', apiIds })), status(400))
-      assert.throws(() => f.auth.updateKey(key.id, asJson({ name: 'invalid', version: key.version, apiIds })), status(400))
-      assert.deepEqual(f.auth.listKeys(), [{ id: key.id, name: key.name, prefix: key.prefix, createdAt: key.createdAt,
+      assert.throws(() => f.auth.createKey(DEFAULT_TENANT, asJson({ name: 'invalid', apiIds })), status(400))
+      assert.throws(() => f.auth.updateKey(DEFAULT_TENANT, key.id, asJson({ name: 'invalid', version: key.version, apiIds })), status(400))
+      assert.deepEqual(f.auth.listKeys(DEFAULT_TENANT), [{ id: key.id, name: key.name, prefix: key.prefix, createdAt: key.createdAt,
         lastUsedAt: null, version: key.version, apiIds: [a.id] }])
     }
-    const empty = f.auth.createKey({ name: 'pending', apiIds: [] })
+    const empty = f.auth.createKey(DEFAULT_TENANT, { name: 'pending', apiIds: [] })
     assert.equal((await f.call(a.path, empty.key)).status, 403)
-    assert.doesNotMatch(JSON.stringify(f.auth.listKeys()), new RegExp(key.key + '|hash'))
+    assert.doesNotMatch(JSON.stringify(f.auth.listKeys(DEFAULT_TENANT)), new RegExp(key.key + '|hash'))
   } finally { await f.close() }
 })
 
@@ -111,19 +113,19 @@ test('deletion and auth changes remove grants and invalidate stale permission ed
   const f = fixture()
   try {
     const a = f.api('a'), b = f.api('b')
-    const key = f.auth.createKey({ name: 'caller', apiIds: [a.id, b.id] })
-    f.apis.remove(b.id)
-    assert.deepEqual(f.auth.listKeys()[0].apiIds, [a.id])
+    const key = f.auth.createKey(DEFAULT_TENANT, { name: 'caller', apiIds: [a.id, b.id] })
+    f.apis.remove(DEFAULT_TENANT, b.id)
+    assert.deepEqual(f.auth.listKeys(DEFAULT_TENANT)[0].apiIds, [a.id])
     const replacement = f.api('replacement')
     assert.equal((await f.call(replacement.path, key.key)).status, 403)
-    assert.throws(() => f.auth.updateKey(key.id, { ...key, apiIds: [a.id, replacement.id] }), status(409))
-    const beforeChange = f.auth.listKeys()[0]
-    const changed = f.apis.save(a.id, asJson({ ...a, auth: 'PUBLIC' }))
-    assert.deepEqual(f.auth.listKeys()[0].apiIds, [])
+    assert.throws(() => f.auth.updateKey(DEFAULT_TENANT, key.id, { ...key, apiIds: [a.id, replacement.id] }), status(409))
+    const beforeChange = f.auth.listKeys(DEFAULT_TENANT)[0]
+    const changed = f.apis.save(DEFAULT_TENANT, a.id, asJson({ ...a, auth: 'PUBLIC' }))
+    assert.deepEqual(f.auth.listKeys(DEFAULT_TENANT)[0].apiIds, [])
     assert.equal((await f.call(a.path)).status, 200)
-    f.apis.save(a.id, asJson({ ...changed, auth: 'API_KEY' }))
+    f.apis.save(DEFAULT_TENANT, a.id, asJson({ ...changed, auth: 'API_KEY' }))
     assert.equal((await f.call(a.path, key.key)).status, 403)
-    assert.throws(() => f.auth.updateKey(key.id, { ...beforeChange, apiIds: [a.id] }), status(409))
+    assert.throws(() => f.auth.updateKey(DEFAULT_TENANT, key.id, { ...beforeChange, apiIds: [a.id] }), status(409))
   } finally { await f.close() }
 })
 
@@ -131,24 +133,25 @@ test('old keys retain their hashes but are denied until explicitly authorized, i
   const f = fixture()
   try {
     const a = f.api('a')
-    const key = f.auth.createKey({ name: 'legacy', apiIds: [a.id] })
-    f.apis.createRow(a.id, { id: 'legacy-data' })
+    const key = f.auth.createKey(DEFAULT_TENANT, { name: 'legacy', apiIds: [a.id] })
+    f.apis.createRow(DEFAULT_TENANT, a.id, { id: 'legacy-data' })
     const hash = f.db.prepare('SELECT hash FROM api_key WHERE id = ?').get(key.id)!.hash
+    undoTenants(f.db)
     f.db.exec(legacyKeys)
     let upgraded = openDb(f.config.dbFile)
     try {
       let auth = new Auth(upgraded, f.config)
       assert.equal(upgraded.prepare('SELECT hash FROM api_key WHERE id = ?').get(key.id)!.hash, hash)
-      const current = auth.listKeys()[0]
+      const current = auth.listKeys(DEFAULT_TENANT)[0]
       assert.deepEqual(current.apiIds, [])
       assert.equal(current.prefix, key.prefix)
       assert.throws(() => auth.authorizeKey(key.key, a.id), status(403))
-      auth.updateKey(key.id, { ...current, apiIds: [a.id] })
+      auth.updateKey(DEFAULT_TENANT, key.id, { ...current, apiIds: [a.id] })
       auth.authorizeKey(key.key, a.id)
       upgraded.close(); upgraded = openDb(f.config.dbFile); auth = new Auth(upgraded, f.config)
       auth.authorizeKey(key.key, a.id)
-      assert.deepEqual(auth.listKeys()[0].apiIds, [a.id])
-      assert.deepEqual((await f.apis.rows(a.id, 1, 10)).items[0].data, { id: 'legacy-data' })
+      assert.deepEqual(auth.listKeys(DEFAULT_TENANT)[0].apiIds, [a.id])
+      assert.deepEqual((await f.apis.rows(DEFAULT_TENANT, a.id, 1, 10)).items[0].data, { id: 'legacy-data' })
       assert.deepEqual(upgraded.prepare('PRAGMA foreign_key_check').all(), [])
     } finally { upgraded.close() }
   } finally { await f.close() }

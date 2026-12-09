@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { CONNECTION_LABELS, defaultExternalAuth, defaultAccessPolicy, STUDIO_ACTION_LABELS, request, RequestError, type Connection, type ConnectionKind, type ConnectionSummary, type DataSkillConfig, type ExternalAuthConfig, type ExternalAuthTrace as AuthTrace } from '../api'
+import { CONNECTION_LABELS, defaultExternalAuth, defaultAccessPolicy, STUDIO_ACTION_LABELS, request, RequestError, session, type Connection, type ConnectionKind, type ConnectionSummary, type DataSkillConfig, type ExternalAuthConfig, type ExternalAuthTrace as AuthTrace } from '../api'
 import ExternalAuthForm from './ExternalAuthForm.vue'
 import ExternalAuthTrace from './ExternalAuthTrace.vue'
 import AccessPolicyForm from './AccessPolicyForm.vue'
@@ -11,6 +11,8 @@ const name = ref('')
 const version = ref<number>()
 const usedBy = ref<Connection['usedBy']>([])
 const usedByConnections = ref<Connection['usedByConnections']>([])
+const shared = ref(false)
+const usedByOtherTenants = ref(0)
 const identities = ref<ConnectionSummary[]>([])
 const studio = ref<DataSkillConfig>({ baseUrl: '', serviceToken: '', authConnectionId: null, staffCodeBinding: '', identityProvider: 'uap', enabled: false, accessPolicies: Object.fromEntries(Object.keys(STUDIO_ACTION_LABELS).map(key => [key, defaultAccessPolicy()])) as NonNullable<DataSkillConfig['accessPolicies']> })
 const hasServiceToken = ref(false)
@@ -46,6 +48,7 @@ onMounted(async () => {
     const connection = await request<Connection>(`/admin/connections/${props.id}`)
     name.value = connection.name; version.value = connection.version; usedBy.value = connection.usedBy
     usedByConnections.value = connection.usedByConnections
+    shared.value = connection.shared; usedByOtherTenants.value = connection.usedByOtherTenants
     if (connection.kind === 'EXTERNAL_AUTH') auth.value = connection.config as ExternalAuthConfig
     else if (connection.kind === 'DATASKILL') {
       studio.value = connection.config as DataSkillConfig
@@ -62,7 +65,7 @@ async function save() {
   saving.value = true
   try {
     const connection = await request<Connection>(props.id ? `/admin/connections/${props.id}` : '/admin/connections', {
-      method: props.id ? 'PUT' : 'POST', body: { kind: props.kind, name: name.value, version: version.value, config },
+      method: props.id ? 'PUT' : 'POST', body: { kind: props.kind, name: name.value, version: version.value, config, shared: shared.value },
     })
     ElMessage.success('连接已保存')
     emit('saved', connection)
@@ -92,12 +95,19 @@ async function test() {
         <strong>保存后将立即应用到 {{ usedBy.length }} 个接口</strong>
         <div class="tag-list"><el-tag v-for="api in usedBy" :key="api.id" type="info">{{ api.name }}</el-tag></div>
       </div>
+      <div v-if="usedByOtherTenants" class="connection-impact">
+        <strong>另有 {{ usedByOtherTenants }} 处正在其他租户使用，保存后同样立即生效</strong>
+      </div>
       <div v-if="usedByConnections.length" class="connection-impact">
         <strong>以下 Studio 连接正在使用此身份服务</strong>
         <div class="tag-list"><el-tag v-for="connection in usedByConnections" :key="connection.id" type="info">{{ connection.name }}</el-tag></div>
       </div>
       <el-form label-position="top" @submit.prevent="save">
         <el-form-item label="连接名称" required><el-input v-model="name" :placeholder="kind === 'EXTERNAL_AUTH' ? '如：统一身份服务' : kind === 'DATASKILL' ? '如：团队 DataSkill Studio' : '如：生产星辰平台'" maxlength="100" /></el-form-item>
+        <el-form-item v-if="session.account?.platformAdmin && kind !== 'DATASKILL'" label="共享给所有租户">
+          <el-switch v-model="shared" :disabled="shared && usedByOtherTenants > 0" />
+          <div class="field-help">开启后各租户都能在接口中选用，但看不到地址和凭据，也不能修改；共享期间只有平台管理员可以修改或删除。其他租户仍在使用时不能取消共享。</div>
+        </el-form-item>
         <ExternalAuthForm v-if="kind === 'EXTERNAL_AUTH' && !loading" ref="externalForm" v-model="auth" mode="REALTIME" shared />
         <template v-else-if="kind === 'XINGCHEN'">
           <el-form-item label="平台基础地址" required><el-input v-model="baseUrl" placeholder="https://agent.example.com/v1" autocomplete="off" /></el-form-item>

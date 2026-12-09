@@ -16,6 +16,7 @@ import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
 import { ExternalAuth, validateExternalAuth, type ExternalAuthConfig } from '../server/external-auth.ts'
 import type { ExternalAuthTrace } from '../server/auth-diagnostics.ts'
+import { DEFAULT_TENANT } from '../server/tenants.ts'
 
 async function provider(handler: (req: IncomingMessage, res: ServerResponse) => void) {
   const server = createServer(handler)
@@ -163,16 +164,16 @@ test('admin identity tests and persisted call details are available without expo
     return { status: response.status, body: await response.json() }
   }
   try {
-    const api = f.apis.save(undefined, { name: 'diagnostics', code: 'diagnostics', path: '/open/diagnostics', mode: 'MANUAL',
+    const api = f.apis.save(DEFAULT_TENANT, undefined, { name: 'diagnostics', code: 'diagnostics', path: '/open/diagnostics', mode: 'MANUAL',
       auth: 'EXTERNAL', accessPolicy: { enabled: false }, externalAuth: definition, enabled: true, fields: [{ name: 'name', type: 'string' }] })
-    f.apis.createRow(api.id, { name: 'business data' })
+    f.apis.createRow(DEFAULT_TENANT, api.id, { name: 'business data' })
     await t.test('open errors stay generic and details require an admin session', async () => {
       const response = await f.app.request('/open/diagnostics', { headers: { 'X-Access-Token': 'private-user-token' } })
       const result = await response.json()
       assert.equal(response.status, 502)
       assert.equal(result.externalAuthTrace, undefined)
       assert.doesNotMatch(JSON.stringify(result), /upstream failure details|private-user-token/)
-      const list = logs.list({})
+      const list = logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {})
       assert.equal(list.items[0].hasExternalAuth, true)
       assert.equal(list.items[0].requestId, result.request_id)
       assert.doesNotMatch(JSON.stringify(list), /upstream failure details|private-user-token/)
@@ -206,7 +207,7 @@ test('admin identity tests and persisted call details are available without expo
       responseBody = '{"code":200,"data":{"state":"A","id":9007199254740993,"amount":1.10,"phone":"13800138000","tokenCount":1,"token":"1"}}'
       const response = await f.app.request('/open/diagnostics', { headers: { 'X-Access-Token': '1' } })
       assert.equal(response.status, 200)
-      const detail = await call(`/admin/logs/${logs.list({}).items[0].id}/details`)
+      const detail = await call(`/admin/logs/${logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].id}/details`)
       assert.equal(detail.status, 200)
       const trace = detail.body.externalAuth
       assert.equal(trace.redacted, false)
@@ -244,7 +245,7 @@ test('admin identity tests and persisted call details are available without expo
       assert.equal(calls, before)
     })
     await t.test('SQL tests retain traces on success and validation or query errors', async () => {
-      const source = f.sources.save(undefined, { name: 'unused', host: '127.0.0.1', port: 1, database: 'unused', username: 'unused', password: 'unused' })
+      const source = f.sources.save(DEFAULT_TENANT, undefined, { name: 'unused', host: '127.0.0.1', port: 1, database: 'unused', username: 'unused', password: 'unused' })
       const draft = { ...api, mode: 'REALTIME', datasourceId: source.id, sql: 'SELECT 1 AS id', fields: [] }
       const query = t.mock.method(f.apis, 'realtime', async () => [{ id: 1 }])
       let result = await call('/admin/apis/test', { api: draft }, 'private-user-token')
@@ -448,8 +449,8 @@ test('external verification checks every success condition before data access', 
       return [{ item: 'business data' }]
     })
     try {
-      const source = f.sources.save(undefined, { name: 'unused', host: '127.0.0.1', port: 1, database: 'unused', username: 'unused', password: 'unused' })
-      f.apis.save(undefined, {
+      const source = f.sources.save(DEFAULT_TENANT, undefined, { name: 'unused', host: '127.0.0.1', port: 1, database: 'unused', username: 'unused', password: 'unused' })
+      f.apis.save(DEFAULT_TENANT, undefined, {
         name: 'state-check', code: 'state_check', path: '/open/state-check', auth: 'EXTERNAL', accessPolicy: { enabled: false }, mode: 'REALTIME', enabled: true,
         sql: 'SELECT :_auth_subject AS subject', datasourceId: source.id, externalAuth: settings as unknown as JsonObject,
       })
@@ -686,41 +687,41 @@ test('external verification trusts only a valid active response and never follow
 test('identity-scoped APIs validate configuration and reject missing identity without querying data', async () => {
   const f = fixture()
   try {
-    const source = f.sources.save(undefined, { name: 'unused', host: '127.0.0.1', port: 1, database: 'unused', username: 'unused', password: 'unused' })
+    const source = f.sources.save(DEFAULT_TENANT, undefined, { name: 'unused', host: '127.0.0.1', port: 1, database: 'unused', username: 'unused', password: 'unused' })
     const base: JsonObject = {
       name: 'scoped', code: 'scoped', path: '/open/scoped', mode: 'REALTIME', auth: 'EXTERNAL', accessPolicy: { enabled: false },
       datasourceId: source.id, sql: 'SELECT :_auth_subject AS subject', enabled: true,
       externalAuth: authConfig('http://127.0.0.1:1/verify', { headers: { 'X-Service-Key': 'private-service-key' }, dynamicHeaders: signingHeaders }),
     }
-    assert.throws(() => f.apis.save(undefined, { ...base, sql: "SELECT ':_auth_subject' AS literal -- :_auth_subject" }), /没有在 SQL 中使用/)
-    assert.throws(() => f.apis.save(undefined, { ...base, params: [{ name: '_auth_subject', type: 'string' }] }), /不能声明/)
-    assert.throws(() => f.apis.save(undefined, { ...base, mode: 'MANUAL', fields: [{ name: 'id', type: 'string' }] }), /只支持实时/)
-    assert.throws(() => f.apis.save(undefined, { ...base, mode: 'SNAPSHOT', cron: '0 0 0 * * *', keyFields: ['id'] }), /只支持实时/)
-    const api = f.apis.save(undefined, base)
-    assert.equal(f.apis.get(api.id).auth, 'EXTERNAL')
-    assert.equal(f.apis.get(api.id).externalAuth!.headers['x-service-key'], 'private-service-key')
-    assert.ok(stringify(f.apis.get(api.id).externalAuth).includes('päss secret '))
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, sql: "SELECT ':_auth_subject' AS literal -- :_auth_subject" }), /没有在 SQL 中使用/)
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, params: [{ name: '_auth_subject', type: 'string' }] }), /不能声明/)
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, mode: 'MANUAL', fields: [{ name: 'id', type: 'string' }] }), /只支持实时/)
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, mode: 'SNAPSHOT', cron: '0 0 0 * * *', keyFields: ['id'] }), /只支持实时/)
+    const api = f.apis.save(DEFAULT_TENANT, undefined, base)
+    assert.equal(f.apis.get(DEFAULT_TENANT, api.id).auth, 'EXTERNAL')
+    assert.equal(f.apis.get(DEFAULT_TENANT, api.id).externalAuth!.headers['x-service-key'], 'private-service-key')
+    assert.ok(stringify(f.apis.get(DEFAULT_TENANT, api.id).externalAuth).includes('päss secret '))
     const stored = f.db.prepare('SELECT c.config AS external_auth FROM connection c JOIN api a ON a.auth_connection_id = c.id WHERE a.id = ?').get(api.id) as { external_auth: string }
     assert.doesNotMatch(stored.external_auth, /private-service-key|verify|_auth_subject/)
     assert.ok(!stored.external_auth.includes('päss secret '))
-    const edited = f.apis.save(api.id, { ...base, version: api.version })
+    const edited = f.apis.save(DEFAULT_TENANT, api.id, { ...base, version: api.version })
     assert.equal(edited.externalAuth!.bindings[0].name, '_auth_subject')
-    assert.throws(() => f.apis.save(api.id, { ...base, version: api.version }), status(409))
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, api.id, { ...base, version: api.version }), status(409))
     await assert.rejects(f.apis.query(api, {}), status(403))
     await assert.rejects(f.apis.queryPage(api, {}, 1, 10), status(403))
     assert.equal((await f.app.request('/open/scoped')).status, 401)
     assert.equal((await f.app.request('/open/scoped?X-Access-Token=fake&subject=someone')).status, 401)
     assert.equal((await f.app.request('/open/scoped', { headers: { 'X-Access-Token': 'test-token' } })).status, 502)
-    const key = f.auth.createKey({ name: 'legacy-client', apiIds: [] })
+    const key = f.auth.createKey(DEFAULT_TENANT, { name: 'legacy-client', apiIds: [] })
     assert.equal((await f.app.request('/open/scoped', { headers: { 'X-API-Key': key.key } })).status, 401)
-    const old = f.apis.save(undefined, {
+    const old = f.apis.save(DEFAULT_TENANT, undefined, {
       name: 'legacy', code: 'legacy', path: '/open/legacy', mode: 'MANUAL', auth: 'PUBLIC', enabled: true,
       fields: [{ name: 'name', type: 'string' }],
     })
-    f.apis.createRow(old.id, { name: 'public row' })
+    f.apis.createRow(DEFAULT_TENANT, old.id, { name: 'public row' })
     assert.equal((await f.app.request('/open/legacy')).status, 200)
-    f.apis.save(old.id, { ...old, auth: 'API_KEY' } as unknown as JsonObject)
-    f.auth.updateKey(key.id, { name: key.name, version: key.version, apiIds: [old.id] })
+    f.apis.save(DEFAULT_TENANT, old.id, { ...old, auth: 'API_KEY' } as unknown as JsonObject)
+    f.auth.updateKey(DEFAULT_TENANT, key.id, { name: key.name, version: key.version, apiIds: [old.id] })
     assert.equal((await f.app.request('/open/legacy')).status, 401)
     assert.equal((await f.app.request('/open/legacy', { headers: { 'X-API-Key': key.key } })).status, 200)
     f.db.prepare('UPDATE api SET auth = ? WHERE id = ?').run('UNSUPPORTED', old.id)
@@ -762,7 +763,7 @@ test('UAP GET query credentials and signed headers gate SQL by active staffCode'
     }
     try {
       const url = new URL(process.env.TEST_PG_URL!)
-      const source = f.sources.save(undefined, {
+      const source = f.sources.save(DEFAULT_TENANT, undefined, {
         name: 'uap-test', host: url.hostname, port: Number(url.port || 5432), database: url.pathname.slice(1),
         username: decodeURIComponent(url.username), password: decodeURIComponent(url.password) || 'unused',
       })
@@ -786,7 +787,7 @@ test('UAP GET query credentials and signed headers gate SQL by active staffCode'
         sql: `WITH staff_info(staff_no, display_name) AS (VALUES ('00103741', 'Test A'), ('00999999', 'Test B'))
           SELECT * FROM staff_info t WHERE t.staff_no = :_auth_staff_code`,
       }
-      f.apis.save(undefined, definition)
+      f.apis.save(DEFAULT_TENANT, undefined, definition)
       const pool = t.mock.method(f.sources, 'pool')
       await f.auth.bootstrap()
       assert.equal((await adminCall('/auth/login', { username: 'admin', password: 'test-admin-password' })).status, 200)
@@ -887,7 +888,7 @@ test('external identity reaches SQL, paging and admin previews without accepting
     }
     try {
       const url = new URL(process.env.TEST_PG_URL!)
-      const source = f.sources.save(undefined, {
+      const source = f.sources.save(DEFAULT_TENANT, undefined, {
         name: 'identity-test', host: url.hostname, port: Number(url.port || 5432), database: url.pathname.slice(1),
         username: decodeURIComponent(url.username), password: decodeURIComponent(url.password) || 'unused',
       })
@@ -913,22 +914,22 @@ test('external identity reaches SQL, paging and admin previews without accepting
           ],
         }), datasourceId: source.id, sql, params: [{ name: 'item', type: 'string' }], enabled: true,
       }
-      f.apis.save(undefined, definition)
-      f.apis.save(undefined, { ...definition, name: 'orders-post', code: 'orders_post', path: '/open/orders-post', method: 'POST' })
+      f.apis.save(DEFAULT_TENANT, undefined, definition)
+      f.apis.save(DEFAULT_TENANT, undefined, { ...definition, name: 'orders-post', code: 'orders_post', path: '/open/orders-post', method: 'POST' })
       await t.test('several verified response fields are independently available as SQL parameters', async () => {
         const externalAuth = { ...definition.externalAuth as JsonObject, bindings: [
           { name: '_auth_account', path: 'data.accountCode', type: 'string' },
           { name: '_auth_name', path: 'data.name', type: 'string' },
           { name: '_auth_user_id', path: 'data.userId', type: 'string' },
         ] }
-        f.apis.save(undefined, { ...definition, name: 'identity', code: 'identity', path: '/open/identity',
+        f.apis.save(DEFAULT_TENANT, undefined, { ...definition, name: 'identity', code: 'identity', path: '/open/identity',
           sql: 'SELECT :_auth_account AS account_code, :_auth_name AS display_name, :_auth_user_id AS user_id', params: [], externalAuth })
         const identity = await call('/open/identity', 'alice-token')
         assert.equal(identity.status, 200)
         assert.deepEqual(identity.body.data, [{ account_code: '00123', display_name: 'Test A', user_id: '9007199254740993' }])
         assert.equal((await call('/open/identity?_auth_name=Forged', 'alice-token')).status, 400)
         const badSignature = { ...externalAuth, dynamicHeaders: { 'X-Call-Time': { type: 'timestamp' }, 'X-Digest': { type: 'literal', value: 'wrong' } } }
-        f.apis.save(undefined, { ...definition, name: 'bad-signature', code: 'bad_signature', path: '/open/bad-signature',
+        f.apis.save(DEFAULT_TENANT, undefined, { ...definition, name: 'bad-signature', code: 'bad_signature', path: '/open/bad-signature',
           sql: 'SELECT :_auth_account AS account_code, :_auth_name AS display_name, :_auth_user_id AS user_id', params: [], externalAuth: badSignature })
         assert.equal((await call('/open/bad-signature', 'alice-token')).status, 401)
       })
@@ -989,12 +990,12 @@ test('external identity reaches SQL, paging and admin previews without accepting
         assert.doesNotMatch(JSON.stringify(logs.body), /alice-token|bob-token|private provider details/)
       })
       await t.test('external verification can gate stored APIs without SQL bindings', async () => {
-        const api = f.apis.save(undefined, {
+        const api = f.apis.save(DEFAULT_TENANT, undefined, {
           name: 'shared', code: 'shared', path: '/open/shared', mode: 'MANUAL', auth: 'EXTERNAL', accessPolicy: { enabled: false }, enabled: true,
           externalAuth: authConfig(upstream.url, { successPath: 'code', successValue: 0, bindings: [] }),
           fields: [{ name: 'name', type: 'string' }],
         })
-        f.apis.createRow(api.id, { name: 'shared data' })
+        f.apis.createRow(DEFAULT_TENANT, api.id, { name: 'shared data' })
         assert.equal((await call('/open/shared')).status, 401)
         assert.deepEqual((await call('/open/shared', 'alice-token')).body.data, [{ name: 'shared data' }])
       })

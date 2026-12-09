@@ -6,6 +6,8 @@ import type { CallRequestTrace } from './request-diagnostics.ts'
 
 export interface LogEntry {
   requestId: string
+  /** null for a call that matched no API. */
+  tenantId: number | null
   at: string
   apiId: number | null
   mode: string | null
@@ -16,6 +18,9 @@ export interface LogEntry {
   externalAuthTrace?: ExternalAuthTrace
   requestTrace?: CallRequestTrace
 }
+
+/** Whose calls an administrator sees; unrouted adds the calls that matched no API. */
+export interface LogView { tenantId: number; unrouted: boolean }
 
 export interface LogQuery { apiId?: string; ok?: string; from?: string; to?: string; before?: string; limit?: string }
 
@@ -32,19 +37,25 @@ export class Logs {
     this.db = db
   }
 
+  /** The logs a view covers: the tenant's calls, and for platform administrators also calls that matched no API. */
+  private scope(view: LogView, column = 'tenant_id'): { sql: string; args: number[] } {
+    return { sql: view.unrouted ? `(${column} = ? OR ${column} IS NULL)` : `${column} = ?`, args: [view.tenantId] }
+  }
+
   /** Aggregate all recorded calls in the last 24 hours, independent of list pagination. */
-  stats() {
+  stats(view: LogView) {
     const end = Date.now()
     const from = new Date(end - 86_400_000).toISOString(), to = new Date(end).toISOString()
+    const scope = this.scope(view)
     const counts = this.db.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failed
-      FROM request_log WHERE at >= ? AND at <= ?`).get(from, to) as { total: number; failed: number }
+      FROM request_log WHERE ${scope.sql} AND at >= ? AND at <= ?`).get(...scope.args, from, to) as { total: number; failed: number }
     return { from, to, ...counts }
   }
 
   write(entry: LogEntry) {
     transaction(this.db, () => {
-      const result = this.db.prepare(`INSERT INTO request_log (request_id, at, api_id, mode, elapsed_ms, row_count, ok, error, method, path, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(entry.requestId, entry.at, entry.apiId, entry.mode, Math.round(entry.elapsedMs),
+      const result = this.db.prepare(`INSERT INTO request_log (tenant_id, request_id, at, api_id, mode, elapsed_ms, row_count, ok, error, method, path, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(entry.tenantId, entry.requestId, entry.at, entry.apiId, entry.mode, Math.round(entry.elapsedMs),
         entry.rowCount, entry.ok ? 1 : 0, entry.error, entry.requestTrace?.method ?? null, entry.requestTrace?.path ?? null, entry.requestTrace?.status ?? null)
       if (entry.externalAuthTrace) this.db.prepare('INSERT INTO request_auth_log (log_id, detail) VALUES (?, ?)')
         .run(result.lastInsertRowid, stringify(entry.externalAuthTrace))
@@ -54,9 +65,10 @@ export class Logs {
   }
 
   /** Newest first; pass the last item's id as `before` to get the next page. */
-  list(query: LogQuery) {
-    const where: string[] = []
-    const args: (string | number)[] = []
+  list(view: LogView, query: LogQuery) {
+    const scope = this.scope(view)
+    const where: string[] = [scope.sql]
+    const args: (string | number)[] = [...scope.args]
     if (query.apiId) { where.push('api_id = ?'); args.push(Number(query.apiId)) }
     if (query.ok === 'true' || query.ok === 'false') { where.push('ok = ?'); args.push(query.ok === 'true' ? 1 : 0) }
     if (query.from) { where.push('at >= ?'); args.push(instant(query.from, '开始时间')) }
@@ -68,7 +80,7 @@ export class Logs {
       row_count AS rowCount, ok = 1 AS ok, error, method, path, status,
       EXISTS (SELECT 1 FROM request_auth_log WHERE log_id = request_log.id) AS hasExternalAuth,
       EXISTS (SELECT 1 FROM request_detail_log WHERE log_id = request_log.id) AS hasRequest
-      FROM request_log ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      FROM request_log WHERE ${where.join(' AND ')}
       ORDER BY id DESC LIMIT ?`).all(...args, limit) as (Omit<LogEntry, 'externalAuthTrace' | 'requestTrace' | 'ok'> & {
         id: number; ok: number; hasExternalAuth: number; hasRequest: number; method: string | null; path: string | null; status: number | null
       })[]
@@ -78,16 +90,20 @@ export class Logs {
     }
   }
 
-  externalAuthDetail(logId: number): ExternalAuthTrace {
-    const row = this.db.prepare('SELECT detail FROM request_auth_log WHERE log_id = ?').get(logId) as { detail: string } | undefined
+  externalAuthDetail(view: LogView, logId: number): ExternalAuthTrace {
+    const scope = this.scope(view, 'l.tenant_id')
+    const row = this.db.prepare(`SELECT a.detail FROM request_auth_log a JOIN request_log l ON l.id = a.log_id
+      WHERE a.log_id = ? AND ${scope.sql}`).get(logId, ...scope.args) as { detail: string } | undefined
     if (!row) throw notFound('该日志没有外部身份验证详情')
     return parse(row.detail) as unknown as ExternalAuthTrace
   }
 
-  detail(logId: number) {
+  detail(view: LogView, logId: number) {
+    const scope = this.scope(view, 'l.tenant_id')
     const row = this.db.prepare(`SELECT d.detail AS request, a.detail AS externalAuth FROM request_log l
-      LEFT JOIN request_detail_log d ON d.log_id = l.id LEFT JOIN request_auth_log a ON a.log_id = l.id WHERE l.id = ?`)
-      .get(logId) as { request: string | null; externalAuth: string | null } | undefined
+      LEFT JOIN request_detail_log d ON d.log_id = l.id LEFT JOIN request_auth_log a ON a.log_id = l.id
+      WHERE l.id = ? AND ${scope.sql}`)
+      .get(logId, ...scope.args) as { request: string | null; externalAuth: string | null } | undefined
     if (!row) throw notFound('调用日志不存在')
     return { request: row.request ? parse(row.request) as unknown as CallRequestTrace : null,
       externalAuth: row.externalAuth ? parse(row.externalAuth) as unknown as ExternalAuthTrace : null }

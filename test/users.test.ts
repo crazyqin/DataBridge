@@ -11,6 +11,7 @@ import { loadConfig } from '../server/config.ts'
 import { openDb } from '../server/db.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
+import { DEFAULT_TENANT } from '../server/tenants.ts'
 
 describe('users and operation records', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'databridge-users-'))
@@ -33,7 +34,7 @@ describe('users and operation records', async () => {
     return { status: response.status, json: text ? JSON.parse(text) : undefined, cookie: response.headers.get('set-cookie')?.split(';')[0] ?? '' }
   }
   const signIn = async (username: string, password: string) => (await call('', 'POST', '/auth/login', { username, password })).cookie
-  const records = () => audit.list({}).items.reverse().map(({ username, action, target, ok }) => ({ username, action, target, ok }))
+  const records = () => audit.list(null, {}).items.reverse().map(({ username, action, target, ok }) => ({ username, action, target, ok }))
 
   after(async () => {
     apis.stopSchedules()
@@ -42,11 +43,11 @@ describe('users and operation records', async () => {
     rmSync(dataDir, { recursive: true, force: true })
   })
 
-  test('users share the same rights and every operation names who did it', async () => {
+  test('platform administrators share the same rights and every operation names who did it', async () => {
     const admin = await signIn('admin', readFileSync(initialFile, 'utf8').trim())
     assert.ok(admin)
     assert.equal((await call(admin, 'POST', '/admin/users', { username: 'alice', password: 'short' })).status, 400)
-    assert.equal((await call(admin, 'POST', '/admin/users', { username: 'alice', password: 'alice-password-1' })).status, 201)
+    assert.equal((await call(admin, 'POST', '/admin/users', { username: 'alice', password: 'alice-password-1', platformAdmin: true })).status, 201)
     assert.equal((await call(admin, 'POST', '/admin/users', { username: 'ALICE', password: 'alice-password-1' })).status, 409)
     assert.deepEqual((await call(admin, 'GET', '/admin/users')).json.map((user: { username: string }) => user.username), ['admin', 'alice'])
 
@@ -55,7 +56,7 @@ describe('users and operation records', async () => {
     const key = (await call(alice, 'POST', '/admin/keys', { name: 'CRM', apiIds: [] })).json
     assert.equal((await call(alice, 'DELETE', `/admin/keys/${key.id}`)).status, 204)
     assert.equal((await call(alice, 'DELETE', '/admin/users/alice')).status, 400, 'nobody can delete themselves')
-    // Users are equal: alice can manage the account that created her.
+    // Platform administrators are equal: alice can manage the account that created her.
     assert.equal((await call(alice, 'PUT', '/admin/users/admin/password', { password: 'admin-password-2' })).status, 204)
     assert.equal(existsSync(initialFile), false, 'the initial password file is stale once the password is reset')
     assert.equal((await call(admin, 'GET', '/admin/users')).status, 401, 'a reset ends the user\'s sessions')
@@ -80,7 +81,7 @@ describe('users and operation records', async () => {
       { username: 'admin', action: '删除用户', target: '用户 alice', ok: true },
       { username: 'admin', action: '退出登录', target: null, ok: true },
     ])
-    const failed = audit.list({ username: 'alice' }).items.find(item => item.action === '删除用户')!
+    const failed = audit.list(null, { username: 'alice' }).items.find(item => item.action === '删除用户')!
     assert.equal(failed.error, '不能删除当前登录的用户')
     assert.equal(failed.status, 400)
   })

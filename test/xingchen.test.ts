@@ -18,6 +18,7 @@ import { parse, type JsonObject } from '../server/json.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
 import { encryptStaffCode, Xingchen } from '../server/xingchen.ts'
+import { DEFAULT_TENANT } from '../server/tenants.ts'
 
 const keys = sm2.generateKeyPairHex()
 const status = (expected: number) => (error: unknown) => error instanceof HttpError && error.status === expected
@@ -105,7 +106,7 @@ test('saved and draft forwarding authenticate first, encrypt trusted staff, and 
     })
   })
   const f = fixture()
-  const api = f.apis.save(undefined, definition(upstream.url))
+  const api = f.apis.save(DEFAULT_TENANT, undefined, definition(upstream.url))
   const call = (input: unknown, token = 'Bearer user-test-token') => f.app.request('/open/test-agent', {
     method: 'POST', headers: { Authorization: token, 'Content-Type': 'application/json' }, body: JSON.stringify(input),
   })
@@ -113,12 +114,12 @@ test('saved and draft forwarding authenticate first, encrypt trusted staff, and 
     await t.test('encrypted persistence, round trip, updates and stale versions', () => {
       const stored = f.db.prepare('SELECT xingchen FROM api WHERE id = ?').get(api.id) as { xingchen: string }
       for (const secret of [upstream.url, 'synthetic-platform-key', keys.publicKey, 'test-app']) assert.ok(!stored.xingchen.includes(secret))
-      assert.deepEqual(f.apis.get(api.id).xingchen, api.xingchen)
+      assert.deepEqual(f.apis.get(DEFAULT_TENANT, api.id).xingchen, api.xingchen)
       assert.equal(api.datasourceId, null)
       assert.equal(api.sql, null)
-      const updated = f.apis.save(api.id, { ...definition(upstream.url), version: api.version })
+      const updated = f.apis.save(DEFAULT_TENANT, api.id, { ...definition(upstream.url), version: api.version })
       assert.equal(updated.version, api.version + 1)
-      assert.throws(() => f.apis.save(api.id, { ...definition(upstream.url), version: api.version }), status(409))
+      assert.throws(() => f.apis.save(DEFAULT_TENANT, api.id, { ...definition(upstream.url), version: api.version }), status(409))
     })
     await t.test('blocking response and multi-turn conversation are preserved without platform headers', async () => {
       const response = await call({ q: '示例查询', conversation_id: 'previous-test' })
@@ -134,9 +135,9 @@ test('saved and draft forwarding authenticate first, encrypt trusted staff, and 
       const token = outgoing.headers['znt-staff-code'] as string
       assert.equal(JSON.parse(sm2.doDecrypt(Buffer.from(token.slice(3), 'base64url').toString('hex'), keys.privateKey, 1, { output: 'string' })).staff_code, '00042')
       assert.ok(!JSON.stringify(outgoing).includes('user-test-token'))
-      const logs = JSON.stringify(f.logs.list({}))
+      const logs = JSON.stringify(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}))
       assert.doesNotMatch(logs, /synthetic-platform-key|00042|示例查询|synthetic person/)
-      const detail = f.logs.detail(f.logs.list({}).items[0].id).request!
+      const detail = f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].id).request!
       assert.equal(detail.status, 200)
       assert.match(detail.responseBody!, /synthetic person/)
       assert.equal(JSON.parse(detail.responseHeaders!)['cache-control'], 'private, no-store')
@@ -179,7 +180,7 @@ test('saved and draft forwarding authenticate first, encrypt trusted staff, and 
     })
     await t.test('GET forwards query parameters and empty search results', async () => {
       const get = { ...definition(upstream.url), code: 'get_agent', path: '/open/get-agent', method: 'GET' }
-      f.apis.save(undefined, get)
+      f.apis.save(DEFAULT_TENANT, undefined, get)
       upstreamBody = '{"event":"message","answer":"[]"}'
       const response = await f.app.request('/open/get-agent?q=test', { headers: { Authorization: 'Bearer user-test-token' } })
       assert.equal(response.status, 200)
@@ -203,16 +204,16 @@ test('saved and draft forwarding authenticate first, encrypt trusted staff, and 
     await t.test('SSE bytes and error events are passed through and final logs reflect stream outcome', async () => {
       const draft = definition(upstream.url)
       ;(draft.xingchen as JsonObject).responseMode = 'streaming'
-      f.apis.save(api.id, { ...draft, version: f.apis.get(api.id).version })
+      f.apis.save(DEFAULT_TENANT, api.id, { ...draft, version: f.apis.get(DEFAULT_TENANT, api.id).version })
       upstreamType = 'text/event-stream'
       upstreamBody = 'data: {"event":"message","answer":"示例"}\n\ndata: {"event":"error","code":"inner_error"}\n\n'
       const response = await call({ q: 'test' })
       assert.equal(response.status, 200)
       assert.match(response.headers.get('content-type')!, /text\/event-stream/)
       assert.equal(await response.text(), upstreamBody)
-      assert.equal(f.logs.list({}).items[0].ok, false)
-      assert.match(f.logs.list({}).items[0].error!, /流内错误/)
-      const detail = f.logs.detail(f.logs.list({}).items[0].id).request!
+      assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].ok, false)
+      assert.match(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].error!, /流内错误/)
+      const detail = f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].id).request!
       assert.equal(detail.status, 200)
       assert.match(detail.responseType!, /text\/event-stream/)
       assert.equal(JSON.parse(detail.body!).q, 'test')
@@ -222,10 +223,10 @@ test('saved and draft forwarding authenticate first, encrypt trusted staff, and 
       assert.equal(detail.errorStage, 'stream')
       assert.match(detail.responseBodyNote!, /SSE/)
       assert.equal(JSON.parse(detail.responseHeaders!)['x-request-id'], response.headers.get('x-request-id'))
-      assert.equal(f.logs.list({}).items.filter(item => item.requestId === response.headers.get('x-request-id')).length, 1)
+      assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items.filter(item => item.requestId === response.headers.get('x-request-id')).length, 1)
       upstreamBody = 'data: {"event":"message_end","conversation_id":"next"}\n\n'
       assert.equal(await (await call({ q: 'test' })).text(), upstreamBody)
-      assert.equal(f.logs.list({}).items[0].ok, true)
+      assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].ok, true)
     })
   } finally { await f.close(); await upstream.close() }
 })
@@ -234,15 +235,15 @@ test('forwarding validates public keys, identity and parameter mappings without 
   const f = fixture()
   try {
     const draft = definition('http://127.0.0.1')
-    assert.throws(() => f.apis.validate({ ...draft, auth: 'PUBLIC' }), status(400))
+    assert.throws(() => f.apis.validate(DEFAULT_TENANT, { ...draft, auth: 'PUBLIC' }), status(400))
     const change = (value: JsonObject) => ({ ...draft, xingchen: { ...draft.xingchen as JsonObject, ...value } })
     for (const value of [
       { publicKey: '04' + '0'.repeat(128) }, { publicKey: keys.publicKey.slice(2) }, { baseUrl: 'https://user:pass@example.com/v1' },
       { baseUrl: 'file:///tmp/test' }, { appId: '../test' }, { apiKey: 'key\r\ninjected: yes' }, { staffCodeBinding: 'q' },
       { queryParam: 'unknown' }, { inputMappings: [{ parameter: 'unknown', variable: 'q' }] },
       { inputMappings: [{ parameter: 'q', variable: 'q' }, { parameter: 'q', variable: 'q' }] },
-    ] as JsonObject[]) assert.throws(() => f.apis.validate(change(value)), status(400))
-    assert.throws(() => f.apis.validate({ ...draft, params: [{ name: '_auth_fake', type: 'string' }] }), status(400))
+    ] as JsonObject[]) assert.throws(() => f.apis.validate(DEFAULT_TENANT, change(value)), status(400))
+    assert.throws(() => f.apis.validate(DEFAULT_TENANT, { ...draft, params: [{ name: '_auth_fake', type: 'string' }] }), status(400))
   } finally { await f.close() }
 })
 
@@ -256,7 +257,7 @@ test('timeouts, cancellation and response bounds release forwarding capacity', a
     res.setHeader('Content-Type', 'application/json'); res.end('{"event":"message","answer":"[]"}')
   })
   try {
-    const api = f.apis.validate(definition(upstream.url))
+    const api = f.apis.validate(DEFAULT_TENANT, definition(upstream.url))
     const forward = new Xingchen(1)
     const identity = { _auth_staff_code: '00042' }
     await t.test('timeout and abort during headers', async () => {

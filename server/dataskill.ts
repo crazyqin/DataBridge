@@ -7,6 +7,7 @@ import { isObject, parse, stringify, type JsonObject } from './json.ts'
 import { disabledPolicy, type AccessDecision } from './access.ts'
 import type { Directory } from './directory.ts'
 import type { StudioAction } from './dataskill-config.ts'
+import { DEFAULT_TENANT } from './tenants.ts'
 
 const UUID = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 const RESERVED = ['actor', 'staff_code', '_auth_staff_code', 'user_id', 'submitted_by_user_id', 'username', 'provider', 'request_id']
@@ -34,7 +35,8 @@ export class DataSkill {
     else if (request.method === 'GET' && new RegExp(`^skill-download/${UUID}$`).test(path)) target = path
     else throw new HttpError(404, '反馈接口不存在')
     if (url.search) throw bad('反馈接口不接受查询参数')
-    const auth = this.connections.auth(config.authConnectionId)
+    // Studio connections exist only in the default tenant.
+    const auth = this.connections.auth(DEFAULT_TENANT, config.authConnectionId)
     const binding = auth.bindings.find(b => b.name === config.staffCodeBinding && b.type === 'string')
     if (!binding) throw new HttpError(503, '反馈身份服务缺少 string 工号映射')
     const identity = await this.auth.verify({ ...auth, bindings: [binding] }, request.headers.get(auth.inputHeader) ?? undefined)
@@ -42,7 +44,7 @@ export class DataSkill {
     if (typeof staff !== 'string' || !staff.trim() || staff.length > 64) throw new HttpError(502, '身份服务返回无效工号')
     const action: StudioAction = target.endsWith('/status') ? 'status' : target.endsWith('/withdraw') ? 'withdraw'
       : target.startsWith('skill-download/') ? 'skill-download' : target as StudioAction
-    this.directory.authorize({ ...(config.accessPolicies?.[action] ?? disabledPolicy()), staffBinding: config.staffCodeBinding }, identity, config.version, diagnostic)
+    this.directory.authorize(DEFAULT_TENANT, { ...(config.accessPolicies?.[action] ?? disabledPolicy()), staffBinding: config.staffCodeBinding }, identity, config.version, diagnostic)
     let payload: JsonObject = {}
     if (request.method === 'POST') {
       const raw = await request.text()

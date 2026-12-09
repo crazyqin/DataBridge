@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 
-const MIGRATIONS = [
+const MIGRATIONS: Migration[] = [
   `
   CREATE TABLE admin (
     username TEXT PRIMARY KEY,
@@ -219,7 +219,183 @@ const MIGRATIONS = [
   );
   CREATE INDEX audit_log_at ON audit_log (at);
   CREATE INDEX audit_log_user ON audit_log (username, id);`,
+  // Tenants. Everything that existed belongs to the default tenant 1, and every existing user becomes a platform
+  // administrator and an administrator of it, so nobody loses access. Tables whose names were globally unique are
+  // rebuilt with the uniqueness per tenant; the others only gain a column. Child tables (rows, logs of an API,
+  // key grants) get their tenant through their parent. IDs stay global, so existing links and references keep working.
+  {
+    check: ['api', 'api_project', 'tenant_member', 'staff_member'],
+    sql: `
+  CREATE TABLE tenant (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    max_concurrent_queries INTEGER,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  INSERT INTO tenant (id, code, name, created_at, updated_at)
+    VALUES (1, 'default', '默认空间', strftime('%Y-%m-%dT%H:%M:%fZ'), strftime('%Y-%m-%dT%H:%M:%fZ'));
+
+  ALTER TABLE admin ADD COLUMN platform_admin INTEGER NOT NULL DEFAULT 0;
+  UPDATE admin SET platform_admin = 1;
+  CREATE TABLE tenant_member (
+    tenant_id INTEGER NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
+    username TEXT NOT NULL REFERENCES admin(username) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('ADMIN', 'MEMBER')),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, username)
+  );
+  CREATE INDEX tenant_member_user ON tenant_member (username);
+  INSERT INTO tenant_member (tenant_id, username, role, created_at) SELECT 1, username, 'ADMIN', created_at FROM admin;
+
+  CREATE TABLE datasource_tenant (
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+    name TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    database TEXT NOT NULL,
+    username TEXT NOT NULL,
+    password TEXT NOT NULL,
+    ssl TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (tenant_id, name)
+  );
+  INSERT INTO datasource_tenant (id, tenant_id, name, host, port, database, username, password, ssl, enabled, version, created_at, updated_at)
+    SELECT id, 1, name, host, port, database, username, password, ssl, enabled, version, created_at, updated_at FROM datasource;
+  DROP TABLE datasource;
+  ALTER TABLE datasource_tenant RENAME TO datasource;
+
+  CREATE TABLE connection_tenant (
+    id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL REFERENCES tenant(id), kind TEXT NOT NULL, name TEXT NOT NULL, config TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE (tenant_id, name)
+  );
+  INSERT INTO connection_tenant (id, tenant_id, kind, name, config, version, created_at, updated_at)
+    SELECT id, 1, kind, name, config, version, created_at, updated_at FROM connection;
+  DROP TABLE connection;
+  ALTER TABLE connection_tenant RENAME TO connection;
+
+  CREATE TABLE project_tenant (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+    name TEXT NOT NULL COLLATE NOCASE,
+    description TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE (tenant_id, name)
+  );
+  INSERT INTO project_tenant (id, tenant_id, name, description, version, created_at, updated_at)
+    SELECT id, 1, name, description, version, created_at, updated_at FROM project;
+  -- Keep AUTOINCREMENT's high-water mark, so the IDs of deleted projects are not handed out again.
+  DELETE FROM sqlite_sequence WHERE name = 'project_tenant';
+  INSERT INTO sqlite_sequence (name, seq) SELECT 'project_tenant', seq FROM sqlite_sequence WHERE name = 'project';
+  DROP TABLE project;
+  ALTER TABLE project_tenant RENAME TO project;
+  CREATE INDEX project_tenant ON project (tenant_id);
+
+  CREATE TABLE staff_directory_tenant (
+    tenant_id INTEGER PRIMARY KEY REFERENCES tenant(id), config TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1, snapshot_version INTEGER NOT NULL DEFAULT 0, synced_at TEXT
+  );
+  INSERT INTO staff_directory_tenant (tenant_id, config, version, snapshot_version, synced_at)
+    SELECT 1, config, version, snapshot_version, synced_at FROM staff_directory;
+  DROP TABLE staff_directory;
+  ALTER TABLE staff_directory_tenant RENAME TO staff_directory;
+
+  CREATE TABLE staff_member_tenant (
+    tenant_id INTEGER NOT NULL REFERENCES tenant(id), staff_no TEXT NOT NULL, data TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, staff_no)
+  );
+  INSERT INTO staff_member_tenant (tenant_id, staff_no, data) SELECT 1, staff_no, data FROM staff_member ORDER BY staff_no;
+  DROP TABLE staff_member;
+  ALTER TABLE staff_member_tenant RENAME TO staff_member;
+
+  -- A column with a constant default is added without rewriting the rows, so even the log tables change at once.
+  ALTER TABLE api ADD COLUMN tenant_id INTEGER NOT NULL DEFAULT 1;
+  CREATE INDEX api_tenant ON api (tenant_id);
+  ALTER TABLE api_key ADD COLUMN tenant_id INTEGER NOT NULL DEFAULT 1;
+  CREATE INDEX api_key_tenant ON api_key (tenant_id);
+  ALTER TABLE directory_sync ADD COLUMN tenant_id INTEGER NOT NULL DEFAULT 1;
+  CREATE INDEX directory_sync_tenant ON directory_sync (tenant_id, id);
+  -- NULL: a call that matched no API.
+  ALTER TABLE request_log ADD COLUMN tenant_id INTEGER DEFAULT 1;
+  UPDATE request_log SET tenant_id = NULL WHERE api_id IS NULL AND mode IS NOT 'DATASKILL';
+  CREATE INDEX request_log_tenant ON request_log (tenant_id, at);
+  -- NULL: sign-ins, accounts, tenants and complete exports, which belong to no tenant.
+  ALTER TABLE audit_log ADD COLUMN tenant_id INTEGER;
+  UPDATE audit_log SET tenant_id = 1 WHERE action NOT IN
+    ('登录', '退出登录', '修改密码', '新增用户', '重置用户密码', '删除用户', '生成完整导出', '下载完整导出', '删除完整导出');
+  CREATE INDEX audit_log_tenant ON audit_log (tenant_id, id);
+
+  -- The database refuses references across tenants even if a code path forgets to check.
+  CREATE TRIGGER api_tenant_insert BEFORE INSERT ON api
+  WHEN NOT EXISTS (SELECT 1 FROM tenant WHERE id = NEW.tenant_id)
+    OR (NEW.datasource_id IS NOT NULL AND (SELECT tenant_id FROM datasource WHERE id = NEW.datasource_id) IS NOT NEW.tenant_id)
+    OR (NEW.auth_connection_id IS NOT NULL AND (SELECT tenant_id FROM connection WHERE id = NEW.auth_connection_id) IS NOT NEW.tenant_id)
+    OR (NEW.xingchen_connection_id IS NOT NULL AND (SELECT tenant_id FROM connection WHERE id = NEW.xingchen_connection_id) IS NOT NEW.tenant_id)
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER api_tenant_update BEFORE UPDATE OF tenant_id, datasource_id, auth_connection_id, xingchen_connection_id ON api
+  WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    OR (NEW.datasource_id IS NOT NULL AND (SELECT tenant_id FROM datasource WHERE id = NEW.datasource_id) IS NOT NEW.tenant_id)
+    OR (NEW.auth_connection_id IS NOT NULL AND (SELECT tenant_id FROM connection WHERE id = NEW.auth_connection_id) IS NOT NEW.tenant_id)
+    OR (NEW.xingchen_connection_id IS NOT NULL AND (SELECT tenant_id FROM connection WHERE id = NEW.xingchen_connection_id) IS NOT NEW.tenant_id)
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER api_key_tenant_insert BEFORE INSERT ON api_key WHEN NOT EXISTS (SELECT 1 FROM tenant WHERE id = NEW.tenant_id)
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER api_project_tenant BEFORE INSERT ON api_project
+  WHEN (SELECT tenant_id FROM api WHERE id = NEW.api_id) IS NOT (SELECT tenant_id FROM project WHERE id = NEW.project_id)
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER api_key_access_tenant BEFORE INSERT ON api_key_access
+  WHEN (SELECT tenant_id FROM api WHERE id = NEW.api_id) IS NOT (SELECT tenant_id FROM api_key WHERE id = NEW.key_id)
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER api_key_tenant_fixed BEFORE UPDATE OF tenant_id ON api_key WHEN NEW.tenant_id IS NOT OLD.tenant_id
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER datasource_tenant_fixed BEFORE UPDATE OF tenant_id ON datasource WHEN NEW.tenant_id IS NOT OLD.tenant_id
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER connection_tenant_fixed BEFORE UPDATE OF tenant_id ON connection WHEN NEW.tenant_id IS NOT OLD.tenant_id
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER project_tenant_fixed BEFORE UPDATE OF tenant_id ON project WHEN NEW.tenant_id IS NOT OLD.tenant_id
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;`,
+  },
+  // A platform administrator can share an identity service or a Xingchen platform with every tenant. Other tenants'
+  // APIs may then refer to it; sharing cannot be withdrawn while they do. Studio connections are never shared.
+  `ALTER TABLE connection ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
+  DROP TRIGGER api_tenant_insert;
+  DROP TRIGGER api_tenant_update;
+  CREATE TRIGGER api_tenant_insert BEFORE INSERT ON api
+  WHEN NOT EXISTS (SELECT 1 FROM tenant WHERE id = NEW.tenant_id)
+    OR (NEW.datasource_id IS NOT NULL AND (SELECT tenant_id FROM datasource WHERE id = NEW.datasource_id) IS NOT NEW.tenant_id)
+    OR (NEW.auth_connection_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM connection WHERE id = NEW.auth_connection_id
+      AND (tenant_id = NEW.tenant_id OR (shared = 1 AND kind = 'EXTERNAL_AUTH'))))
+    OR (NEW.xingchen_connection_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM connection WHERE id = NEW.xingchen_connection_id
+      AND (tenant_id = NEW.tenant_id OR (shared = 1 AND kind = 'XINGCHEN'))))
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER api_tenant_update BEFORE UPDATE OF tenant_id, datasource_id, auth_connection_id, xingchen_connection_id ON api
+  WHEN NEW.tenant_id IS NOT OLD.tenant_id
+    OR (NEW.datasource_id IS NOT NULL AND (SELECT tenant_id FROM datasource WHERE id = NEW.datasource_id) IS NOT NEW.tenant_id)
+    OR (NEW.auth_connection_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM connection WHERE id = NEW.auth_connection_id
+      AND (tenant_id = NEW.tenant_id OR (shared = 1 AND kind = 'EXTERNAL_AUTH'))))
+    OR (NEW.xingchen_connection_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM connection WHERE id = NEW.xingchen_connection_id
+      AND (tenant_id = NEW.tenant_id OR (shared = 1 AND kind = 'XINGCHEN'))))
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER connection_unshare BEFORE UPDATE OF shared ON connection
+  WHEN NEW.shared = 0 AND EXISTS (SELECT 1 FROM api WHERE (auth_connection_id = NEW.id OR xingchen_connection_id = NEW.id)
+    AND tenant_id IS NOT NEW.tenant_id)
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;`,
 ]
+
+/**
+ * A migration with check runs with foreign keys off, as SQLite's procedure for rebuilding a table that others refer
+ * to requires (the pragma has no effect inside a transaction); the references of the listed tables are verified
+ * before the commit.
+ */
+type Migration = string | { sql: string; check: string[] }
 
 export type Db = DatabaseSync
 
@@ -232,10 +408,20 @@ export function openDb(file: string): Db {
     throw new Error(`${file} has schema version ${current}, newer than this build supports (${MIGRATIONS.length}); run a newer DataBridge release`)
   }
   for (let version = current; version < MIGRATIONS.length; version++) {
-    transaction(db, () => {
-      db.exec(MIGRATIONS[version])
-      db.exec(`PRAGMA user_version = ${version + 1}`)
-    })
+    const migration = MIGRATIONS[version]
+    const { sql, check } = typeof migration === 'string' ? { sql: migration, check: undefined } : migration
+    if (check) db.exec('PRAGMA foreign_keys = OFF')
+    try {
+      transaction(db, () => {
+        db.exec(sql)
+        for (const table of check ?? []) {
+          if (db.prepare(`PRAGMA foreign_key_check(${table})`).get()) throw new Error(`Migration ${version + 1} left invalid references in ${table}`)
+        }
+        db.exec(`PRAGMA user_version = ${version + 1}`)
+      })
+    } finally {
+      if (check) db.exec('PRAGMA foreign_keys = ON')
+    }
   }
   return db
 }

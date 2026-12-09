@@ -4,8 +4,9 @@ import { join } from 'node:path'
 import type { Config } from './config.ts'
 import { now, transaction, type Db } from './db.ts'
 import { bad, conflict, forbidden, HttpError, notFound, unauthorized } from './errors.ts'
-import { integer, text } from './input.ts'
+import { flag, integer, text } from './input.ts'
 import type { JsonObject } from './json.ts'
+import { DEFAULT_TENANT } from './tenants.ts'
 
 const SESSION_IDLE_MS = 4 * 60 * 60 * 1000
 const LOGIN_WINDOW_MS = 15 * 60 * 1000
@@ -35,8 +36,12 @@ const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 
 interface Session { username: string; expires: number }
 
-export interface User { username: string; createdAt: string; updatedAt: string; lastLoginAt: string | null }
-const userSummary = 'SELECT username, created_at AS createdAt, updated_at AS updatedAt, last_login_at AS lastLoginAt FROM admin'
+export interface User {
+  username: string; platformAdmin: boolean; createdAt: string; updatedAt: string; lastLoginAt: string | null
+  tenants: { code: string; name: string; role: string }[]
+}
+const userSummary = `SELECT username, platform_admin = 1 AS platformAdmin, created_at AS createdAt, updated_at AS updatedAt,
+  last_login_at AS lastLoginAt FROM admin`
 const USERNAME = /^[\p{L}\p{N}_.@-]+$/u
 
 function newPassword(value: unknown): string {
@@ -69,8 +74,13 @@ export class Auth {
     if (this.db.prepare('SELECT 1 FROM admin').get()) return undefined
     const password = this.config.adminPassword ?? randomBytes(12).toString('base64url')
     const time = now()
-    this.db.prepare('INSERT INTO admin (username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)')
-      .run(this.config.adminUsername, await hashPassword(password), time, time)
+    const hash = await hashPassword(password)
+    transaction(this.db, () => {
+      this.db.prepare('INSERT INTO admin (username, password_hash, platform_admin, created_at, updated_at) VALUES (?, ?, 1, ?, ?)')
+        .run(this.config.adminUsername, hash, time, time)
+      this.db.prepare("INSERT INTO tenant_member (tenant_id, username, role, created_at) VALUES (?, ?, 'ADMIN', ?)")
+        .run(DEFAULT_TENANT, this.config.adminUsername, time)
+    })
     if (this.config.adminPassword) return undefined
     writeFileSync(this.initialPasswordFile, password + '\n', { mode: 0o600 })
     return this.initialPasswordFile
@@ -135,17 +145,44 @@ export class Auth {
     if (username === this.config.adminUsername && existsSync(this.initialPasswordFile)) unlinkSync(this.initialPasswordFile)
   }
 
+  private user(row: Omit<User, 'platformAdmin' | 'tenants'> & { platformAdmin: number }): User {
+    const tenants = this.db.prepare(`SELECT t.code, t.name, m.role FROM tenant_member m JOIN tenant t ON t.id = m.tenant_id
+      WHERE m.username = ? AND t.status != 'DELETING' ORDER BY t.id`).all(row.username) as User['tenants']
+    return { ...row, platformAdmin: row.platformAdmin === 1, tenants }
+  }
+
   listUsers(): User[] {
-    return this.db.prepare(userSummary + ' ORDER BY created_at, username').all() as unknown as User[]
+    return (this.db.prepare(userSummary + ' ORDER BY created_at, username').all() as unknown as Parameters<Auth['user']>[0][]).map(row => this.user(row))
+  }
+
+  private getUser(username: string): User {
+    const row = this.db.prepare(userSummary + ' WHERE username = ?').get(username) as unknown as Parameters<Auth['user']>[0] | undefined
+    if (!row) throw notFound('用户不存在，请刷新列表')
+    return this.user(row)
   }
 
   async createUser(input: JsonObject): Promise<User> {
     const username = text(input, 'username', '用户名', { max: 50, pattern: USERNAME })
+    const platformAdmin = flag(input, 'platformAdmin', '平台管理员', false)
     const hash = await hashPassword(newPassword(input.password))
     if (this.db.prepare('SELECT 1 FROM admin WHERE username = ? COLLATE NOCASE').get(username)) throw conflict('用户名已存在')
     const time = now()
-    this.db.prepare('INSERT INTO admin (username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)').run(username, hash, time, time)
-    return this.db.prepare(userSummary + ' WHERE username = ?').get(username) as unknown as User
+    this.db.prepare('INSERT INTO admin (username, password_hash, platform_admin, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run(username, hash, platformAdmin ? 1 : 0, time, time)
+    return this.getUser(username)
+  }
+
+  /** Grants or withdraws platform administration; nobody withdraws their own, so one administrator always remains. */
+  setPlatformAdmin(actor: string, username: string, input: JsonObject): User {
+    const platformAdmin = flag(input, 'platformAdmin', '平台管理员', false)
+    if (actor === username && !platformAdmin) throw bad('不能取消自己的平台管理员身份')
+    return transaction(this.db, () => {
+      // Two administrators withdrawing each other at once must not leave nobody to administer the platform.
+      if (!this.db.prepare('SELECT 1 FROM admin WHERE username = ? AND platform_admin = 1').get(actor)) throw forbidden('需要平台管理员权限')
+      if (this.db.prepare('UPDATE admin SET platform_admin = ?, updated_at = ? WHERE username = ?')
+        .run(platformAdmin ? 1 : 0, now(), username).changes === 0) throw notFound('用户不存在，请刷新列表')
+      return this.getUser(username)
+    })
   }
 
   /** Sets another user's password, e.g. when they forgot it; your own goes through changePassword. */
@@ -165,9 +202,10 @@ export class Auth {
     this.signOutUser(username)
   }
 
-  listKeys(): ApiKey[] {
-    const keys = this.db.prepare(keySummary + ' ORDER BY id DESC').all() as unknown as Omit<ApiKey, 'apiIds'>[]
-    const access = this.db.prepare('SELECT key_id, api_id FROM api_key_access ORDER BY api_id').all() as { key_id: number; api_id: number }[]
+  listKeys(tenantId: number): ApiKey[] {
+    const keys = this.db.prepare(keySummary + ' WHERE tenant_id = ? ORDER BY id DESC').all(tenantId) as unknown as Omit<ApiKey, 'apiIds'>[]
+    const access = this.db.prepare(`SELECT key_id, api_id FROM api_key_access
+      WHERE key_id IN (SELECT id FROM api_key WHERE tenant_id = ?) ORDER BY api_id`).all(tenantId) as { key_id: number; api_id: number }[]
     const grants = new Map<number, number[]>()
     for (const row of access) {
       const ids = grants.get(row.key_id) ?? []
@@ -177,14 +215,15 @@ export class Auth {
     return keys.map(key => ({ ...key, apiIds: grants.get(key.id) ?? [] }))
   }
 
-  private getKey(id: number): ApiKey {
-    const key = this.db.prepare(keySummary + ' WHERE id = ?').get(id) as unknown as Omit<ApiKey, 'apiIds'> | undefined
+  /** A key of the tenant; another tenant's is reported as missing. */
+  private getKey(tenantId: number, id: number): ApiKey {
+    const key = this.db.prepare(keySummary + ' WHERE id = ? AND tenant_id = ?').get(id, tenantId) as unknown as Omit<ApiKey, 'apiIds'> | undefined
     if (!key) throw notFound('调用密钥不存在，请刷新列表')
     const rows = this.db.prepare('SELECT api_id FROM api_key_access WHERE key_id = ? ORDER BY api_id').all(id) as { api_id: number }[]
     return { ...key, apiIds: rows.map(row => row.api_id) }
   }
 
-  private keySettings(input: JsonObject) {
+  private keySettings(tenantId: number, input: JsonObject) {
     const name = text(input, 'name', '调用方名称', { max: 100 })
     const ids = input.apiIds
     if (!Array.isArray(ids) || ids.length > 1000 || ids.some(id => typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0)) {
@@ -192,7 +231,7 @@ export class Auth {
     }
     const apiIds = [...new Set(ids as number[])].sort((a, b) => a - b)
     for (const id of apiIds) {
-      const api = this.db.prepare('SELECT auth FROM api WHERE id = ?').get(id)
+      const api = this.db.prepare('SELECT auth FROM api WHERE id = ? AND tenant_id = ?').get(id, tenantId)
       if (!api) throw bad('部分授权接口已不存在，请刷新后重新选择')
       if (api.auth !== 'API_KEY') throw bad('只能授权访问方式为 API Key 的接口，请刷新后重新选择')
     }
@@ -205,34 +244,34 @@ export class Auth {
     for (const apiId of apiIds) insert.run(id, apiId)
   }
 
-  createKey(input: JsonObject) {
+  createKey(tenantId: number, input: JsonObject) {
     const key = `dbk_${randomBytes(24).toString('base64url')}`
     const prefix = key.slice(0, 10)
     return transaction(this.db, () => {
-      const { name, apiIds } = this.keySettings(input)
-      const { lastInsertRowid } = this.db.prepare('INSERT INTO api_key (name, prefix, hash, created_at) VALUES (?, ?, ?, ?)')
-        .run(name, prefix, sha256(key), now())
+      const { name, apiIds } = this.keySettings(tenantId, input)
+      const { lastInsertRowid } = this.db.prepare('INSERT INTO api_key (tenant_id, name, prefix, hash, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(tenantId, name, prefix, sha256(key), now())
       const id = Number(lastInsertRowid)
       this.assignKey(id, apiIds)
-      return { ...this.getKey(id), key }
+      return { ...this.getKey(tenantId, id), key }
     })
   }
 
-  updateKey(id: number, input: JsonObject) {
+  updateKey(tenantId: number, id: number, input: JsonObject) {
     return transaction(this.db, () => {
-      const current = this.getKey(id)
+      const current = this.getKey(tenantId, id)
       if (integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER) !== current.version) {
         throw conflict('调用密钥或授权接口已被修改，请重新打开编辑窗口')
       }
-      const { name, apiIds } = this.keySettings(input)
+      const { name, apiIds } = this.keySettings(tenantId, input)
       this.db.prepare('UPDATE api_key SET name = ?, version = version + 1 WHERE id = ?').run(name, id)
       this.assignKey(id, apiIds)
-      return this.getKey(id)
+      return this.getKey(tenantId, id)
     })
   }
 
-  deleteKey(id: number) {
-    if (this.db.prepare('DELETE FROM api_key WHERE id = ?').run(id).changes === 0) throw notFound()
+  deleteKey(tenantId: number, id: number) {
+    if (this.db.prepare('DELETE FROM api_key WHERE id = ? AND tenant_id = ?').run(id, tenantId).changes === 0) throw notFound()
   }
 
   authorizeKey(key: string | undefined, apiId: number): void {

@@ -10,6 +10,7 @@ import { loadConfig } from '../server/config.ts'
 import { openDb } from '../server/db.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
+import { DEFAULT_TENANT } from '../server/tenants.ts'
 
 test('snapshot Cron uses its saved time zone and exposes it with the next run', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-sync-'))
@@ -21,15 +22,15 @@ test('snapshot Cron uses its saved time zone and exposes it with the next run', 
   const app = createApp({ config, db, sources, apis, auth, logs: new Logs(db) })
   try {
     await auth.bootstrap()
-    const source = sources.save(undefined, {
+    const source = sources.save(DEFAULT_TENANT, undefined, {
       name: 'unused', host: 'localhost', database: 'unused', username: 'unused', password: 'unused',
     })
     const base = {
       name: 'daily', code: 'daily', path: '/open/daily', mode: 'SNAPSHOT', datasourceId: source.id,
       sql: 'SELECT 1 AS id', keyFields: ['id'], cron: '0 0 12 * * *', enabled: true,
     }
-    assert.throws(() => apis.save(undefined, { ...base, cronTimezone: 'Invalid/Zone' }), /同步时区无效/)
-    const api = apis.save(undefined, { ...base, cronTimezone: 'Asia/Shanghai' })
+    assert.throws(() => apis.save(DEFAULT_TENANT, undefined, { ...base, cronTimezone: 'Invalid/Zone' }), /同步时区无效/)
+    const api = apis.save(DEFAULT_TENANT, undefined, { ...base, cronTimezone: 'Asia/Shanghai' })
     assert.equal(api.cronTimezone, 'Asia/Shanghai')
     assert.ok(api.nextSyncAt)
     const localHour = new Intl.DateTimeFormat('en-US', {
@@ -37,18 +38,18 @@ test('snapshot Cron uses its saved time zone and exposes it with the next run', 
     }).format(new Date(api.nextSyncAt!))
     assert.equal(localHour, '12')
     assert.equal(new Date(api.nextSyncAt!).getUTCHours(), 4)
-    assert.deepEqual(apis.syncHistory(api.id), { items: [], nextBefore: null })
-    const saved = apis.save(api.id, { ...base, version: api.version, cronTimezone: 'UTC' })
+    assert.deepEqual(apis.syncHistory(DEFAULT_TENANT, api.id), { items: [], nextBefore: null })
+    const saved = apis.save(DEFAULT_TENANT, api.id, { ...base, version: api.version, cronTimezone: 'UTC' })
     assert.equal(saved.cronTimezone, 'UTC')
     assert.equal(new Date(saved.nextSyncAt!).getUTCHours(), 12)
-    sources.save(source.id, { ...source, password: '', enabled: false })
-    await assert.rejects(apis.sync(api.id), /数据源已停用/)
-    const history = apis.syncHistory(api.id)
+    sources.save(DEFAULT_TENANT, source.id, { ...source, password: '', enabled: false })
+    await assert.rejects(apis.sync(DEFAULT_TENANT, api.id), /数据源已停用/)
+    const history = apis.syncHistory(DEFAULT_TENANT, api.id)
     assert.equal(history.items[0].trigger, 'MANUAL')
     assert.equal(history.items[0].status, 'FAILED')
     assert.match(history.items[0].error!, /数据源已停用/)
     assert.ok(history.items[0].finishedAt)
-    assert.equal(apis.get(api.id).syncStatus, 'FAILED')
+    assert.equal(apis.get(DEFAULT_TENANT, api.id).syncStatus, 'FAILED')
     assert.equal((await app.request(`/admin/apis/${api.id}/sync-history`)).status, 401)
     const login = await app.request('/auth/login', {
       method: 'POST', headers: { 'X-Requested-With': 'DataBridge', 'Content-Type': 'application/json' },

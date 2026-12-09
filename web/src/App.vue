@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { onMounted, reactive, ref } from 'vue'
-import { request, type LogWindow } from './api'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { DEFAULT_TENANT, request, session, type Account, type LogWindow, type TenantRef } from './api'
 import Apis from './views/Apis.vue'
 import Keys from './views/Keys.vue'
 import Logs from './views/Logs.vue'
@@ -12,21 +12,29 @@ import UiIcon from './components/UiIcon.vue'
 import UserMenu from './components/UserMenu.vue'
 import Exports from './views/Exports.vue'
 import Directory from './views/Directory.vue'
+import Members from './views/Members.vue'
+import Tenants from './views/Tenants.vue'
 import Users from './views/Users.vue'
 
-const pages = { overview: '工作台', apis: '接口管理', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', users: '用户', exports: '完整导出' } as const
+const pages = { overview: '工作台', apis: '接口管理', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', members: '成员', tenants: '租户', users: '账号', exports: '完整导出' } as const
 type Page = keyof typeof pages
 const workspace = ['overview', 'apis', 'rows', 'logs'] as const
-const settings = ['connections', 'directory', 'keys', 'users'] as const
-const icons = { overview: 'overview', apis: 'apis', rows: 'rows', logs: 'logs', connections: 'connections', directory: 'user', keys: 'keys', users: 'users', exports: 'exports' } as const
+const icons = { overview: 'overview', apis: 'apis', rows: 'rows', logs: 'logs', connections: 'connections', directory: 'user', keys: 'keys', members: 'users', tenants: 'tenants', users: 'shield', exports: 'exports' } as const
+// Menus follow the role; the server checks every request anyway.
+const settings = computed(() => session.tenant?.role === 'ADMIN' ? ['connections', 'directory', 'keys', 'members'] as const : [])
+const platform = computed(() => session.account?.platformAdmin ? ['tenants', 'users'] as const : [])
+const allowed = computed<Page[]>(() => session.tenant
+  ? [...workspace, ...settings.value, ...platform.value, ...(session.account?.platformAdmin ? ['exports' as const] : [])]
+  : [...platform.value])
 
-const username = ref<string>()
+const username = computed(() => session.account?.username)
 const checking = ref(true)
 const page = ref<Page>('overview')
 const createApi = ref(false)
 const failedWindow = ref<LogWindow>()
 const showDatabases = ref(false)
 function navigate(next: Page | 'sources') {
+  if (!allowed.value.includes(next === 'sources' ? 'connections' : next)) return
   createApi.value = false
   failedWindow.value = undefined
   showDatabases.value = next === 'sources'
@@ -42,20 +50,54 @@ function userCommand(command: string) {
 const login = reactive({ username: '', password: '', busy: false })
 const password = reactive({ open: false, current: '', next: '', confirm: '', busy: false })
 
+const TENANT_KEY = 'databridge.tenant'
+/** Opens the tenant from the address (?tenant=), else the one used last, else the first one. */
+function signedIn(account: Account) {
+  session.account = account
+  const wanted = new URLSearchParams(window.location.search).get('tenant') ?? localStorage.getItem(TENANT_KEY)
+  selectTenant(account.tenants.find(tenant => tenant.code === wanted) ?? account.tenants[0])
+}
+function selectTenant(tenant: TenantRef | undefined) {
+  session.tenant = tenant
+  if (tenant) localStorage.setItem(TENANT_KEY, tenant.code)
+  // The address names the tenant, so a copied link or a reload opens the same one even if another tab switched.
+  const url = new URL(window.location.href)
+  if (tenant && (tenant.id !== DEFAULT_TENANT || session.account!.tenants.length > 1)) url.searchParams.set('tenant', tenant.code)
+  else url.searchParams.delete('tenant')
+  window.history.replaceState(null, '', url)
+  createApi.value = false
+  failedWindow.value = undefined
+  if (!allowed.value.includes(page.value)) page.value = allowed.value[0] ?? 'overview'
+}
+/** After tenants or memberships change: the switcher lists what the account can open now. */
+async function refreshAccount() {
+  const account = await request<Account>('/auth/session')
+  session.account = account
+  const current = account.tenants.find(tenant => tenant.code === session.tenant?.code)
+  if (current) {
+    session.tenant = current
+    if (!allowed.value.includes(page.value)) page.value = allowed.value[0] ?? 'overview'
+  } else selectTenant(account.tenants[0])
+}
+
 async function signIn() {
   login.busy = true
   try {
-    const session = await request<{ username: string }>('/auth/login', { method: 'POST', body: { username: login.username, password: login.password } })
-    username.value = session.username
+    signedIn(await request<Account>('/auth/login', { method: 'POST', body: { username: login.username, password: login.password } }))
     login.password = ''
   } finally {
     login.busy = false
   }
 }
 
+function signedOut() {
+  session.account = undefined
+  session.tenant = undefined
+}
+
 async function signOut() {
   await request('/auth/logout', { method: 'POST' })
-  username.value = undefined
+  signedOut()
 }
 
 async function changePassword() {
@@ -65,7 +107,7 @@ async function changePassword() {
   try {
     await request('/admin/password', { method: 'POST', body: { currentPassword: password.current, newPassword: password.next } })
     Object.assign(password, { open: false, current: '', next: '', confirm: '' })
-    username.value = undefined
+    signedOut()
     ElMessage.success('密码已修改，请重新登录')
   } finally {
     password.busy = false
@@ -73,9 +115,10 @@ async function changePassword() {
 }
 
 onMounted(async () => {
-  window.addEventListener('auth-expired', () => { username.value = undefined })
+  window.addEventListener('auth-expired', signedOut)
   try {
-    username.value = (await request<{ username: string | null }>('/auth/session', { silent: true })).username ?? undefined
+    const account = await request<Account | { username: null }>('/auth/session', { silent: true })
+    if (account.username) signedIn(account as Account)
   } finally {
     checking.value = false
   }
@@ -98,30 +141,44 @@ onMounted(async () => {
   <el-container v-else-if="username" class="layout">
     <el-aside width="200px" class="sidebar">
       <div class="sidebar-brand"><span class="brand-symbol"><UiIcon name="bridge" /></span><div>数桥 <small>DataBridge</small></div></div>
+      <div v-if="session.account!.tenants.length > 1" class="tenant-switch">
+        <el-select :model-value="session.tenant?.code" aria-label="租户" @update:model-value="selectTenant(session.account!.tenants.find(t => t.code === $event))">
+          <el-option v-for="tenant in session.account!.tenants" :key="tenant.code" :value="tenant.code" :label="tenant.name">
+            {{ tenant.name }}<span class="muted tenant-code">{{ tenant.code }}</span>
+          </el-option>
+        </el-select>
+      </div>
       <el-menu :default-active="page" @select="navigate($event as Page)">
-        <el-menu-item v-for="key in workspace" :key="key" :index="key"><UiIcon :name="icons[key]" />{{ pages[key] }}</el-menu-item>
-        <div class="menu-divider"></div>
+        <template v-if="session.tenant"><el-menu-item v-for="key in workspace" :key="key" :index="key"><UiIcon :name="icons[key]" />{{ pages[key] }}</el-menu-item></template>
+        <div v-if="settings.length" class="menu-divider"></div>
         <el-menu-item v-for="key in settings" :key="key" :index="key"><UiIcon :name="icons[key]" />{{ pages[key] }}</el-menu-item>
+        <div v-if="platform.length" class="menu-divider"></div>
+        <el-menu-item v-for="key in platform" :key="key" :index="key"><UiIcon :name="icons[key]" />{{ pages[key] }}</el-menu-item>
       </el-menu>
       <div class="sidebar-footer">
-        <UserMenu :username="username" placement="top-start" @command="userCommand" />
+        <UserMenu :username="username" :exports="session.account!.platformAdmin" placement="top-start" @command="userCommand" />
         <span>v1.10.0</span>
       </div>
     </el-aside>
     <el-container>
       <el-header class="topbar">
-        <el-select class="mobile-nav" :model-value="page" aria-label="导航" @update:model-value="navigate($event as Page)"><el-option v-for="key in [...workspace, ...settings]" :key="key" :value="key" :label="pages[key]" /></el-select>
-        <UserMenu :username="username" placement="bottom-end" @command="userCommand" />
+        <el-select v-if="session.account!.tenants.length > 1" class="mobile-nav" :model-value="session.tenant?.code" aria-label="租户" @update:model-value="selectTenant(session.account!.tenants.find(t => t.code === $event))"><el-option v-for="tenant in session.account!.tenants" :key="tenant.code" :value="tenant.code" :label="tenant.name" /></el-select>
+        <el-select class="mobile-nav" :model-value="page" aria-label="导航" @update:model-value="navigate($event as Page)"><el-option v-for="key in allowed.filter(key => key !== 'exports')" :key="key" :value="key" :label="pages[key]" /></el-select>
+        <UserMenu :username="username" :exports="session.account!.platformAdmin" placement="bottom-end" @command="userCommand" />
       </el-header>
-      <el-main>
-        <Overview v-if="page === 'overview'" @navigate="navigate" @create="startApi" @failures="showFailures" />
+      <el-main :key="session.tenant?.code">
+        <el-alert v-if="session.tenant?.status === 'DISABLED'" class="tenant-alert" type="warning" show-icon :closable="false" title="该租户已停用：开放接口暂停服务，配置只能查看。" />
+        <el-empty v-if="!allowed.length" description="你还没有加入任何租户，请联系平台管理员把你添加为成员。" />
+        <Tenants v-else-if="page === 'tenants'" @changed="refreshAccount" />
+        <Users v-else-if="page === 'users'" :username="username!" />
+        <Overview v-else-if="page === 'overview'" @navigate="navigate" @create="startApi" @failures="showFailures" />
         <Connections v-else-if="page === 'connections'" :databases="showDatabases" />
         <Directory v-else-if="page === 'directory'" />
         <Apis v-else-if="page === 'apis'" :initial-create="createApi" />
         <Rows v-else-if="page === 'rows'" />
         <Logs v-else-if="page === 'logs'" :failed-window="failedWindow" />
         <Exports v-else-if="page === 'exports'" />
-        <Users v-else-if="page === 'users'" :username="username" />
+        <Members v-else-if="page === 'members'" :username="username!" @changed="refreshAccount" />
         <Keys v-else />
       </el-main>
     </el-container>

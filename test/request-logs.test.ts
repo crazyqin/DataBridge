@@ -12,6 +12,8 @@ import { validateExternalAuth } from '../server/external-auth.ts'
 import { Logs } from '../server/logs.ts'
 import { callDiagnostics } from '../server/request-diagnostics.ts'
 import { Sources } from '../server/sources.ts'
+import { DEFAULT_TENANT } from '../server/tenants.ts'
+import { undoTenants } from './legacy.ts'
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-request-log-'))
@@ -30,12 +32,12 @@ test('24-hour stats count every recorded outcome across pagination and preserve 
   t.mock.timers.enable({ apis: ['Date'], now: end })
   const f = fixture()
   try {
-    const api = f.apis.save(undefined, definition)
+    const api = f.apis.save(DEFAULT_TENANT, undefined, definition)
     let sequence = 0
     const write = (at: number, ok: boolean, apiId: number | null = null, streaming = false) => {
       const trace = streaming ? callDiagnostics(new Request('http://localhost/open/stream')).trace : undefined
       if (trace) { trace.status = 200; trace.responseType = 'text/event-stream' }
-      f.logs.write({ requestId: `stats-${++sequence}`, at: new Date(at).toISOString(), apiId, mode: null,
+      f.logs.write({ tenantId: DEFAULT_TENANT, requestId: `stats-${++sequence}`, at: new Date(at).toISOString(), apiId, mode: null,
         elapsedMs: 1, rowCount: 0, ok, error: ok ? null : 'synthetic failure', requestTrace: trace })
     }
     write(start - 1, false)
@@ -44,13 +46,13 @@ test('24-hour stats count every recorded outcome across pagination and preserve 
     write(end, false)
     write(start + 1, false, null, true) // SSE may fail after sending HTTP 200.
     write(start + 1, true, api.id)
-    f.apis.remove(api.id)
+    f.apis.remove(DEFAULT_TENANT, api.id)
     for (let i = 0; i < 600; i++) write(end - 1, true)
-    assert.ok(f.logs.list({ limit: '8' }).items.every(item => item.ok))
-    assert.equal(f.logs.list({ limit: '1000' }).items.length, 500)
-    const stats = f.logs.stats()
+    assert.ok(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, { limit: '8' }).items.every(item => item.ok))
+    assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, { limit: '1000' }).items.length, 500)
+    const stats = f.logs.stats({ tenantId: DEFAULT_TENANT, unrouted: true })
     assert.deepEqual(stats, { from: new Date(start).toISOString(), to: new Date(end).toISOString(), total: 604, failed: 3 })
-    const failures = f.logs.list({ from: stats.from, to: stats.to, ok: 'false' })
+    const failures = f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, { from: stats.from, to: stats.to, ok: 'false' })
     assert.equal(failures.items.length, stats.failed)
     assert.ok(failures.items.every(item => !item.ok))
   } finally { await f.close() }
@@ -73,7 +75,7 @@ test('stats require an administrator and report empty, successful and rejected c
     assert.equal(stats.total, 0)
     assert.equal(stats.failed, 0)
     assert.equal(Date.parse(stats.to) - Date.parse(stats.from), 86_400_000)
-    f.apis.save(undefined, definition)
+    f.apis.save(DEFAULT_TENANT, undefined, definition)
     assert.equal((await f.app.request('/open/request-logs')).status, 200)
     assert.equal((await f.app.request('/open/missing')).status, 404)
     stats = await read()
@@ -85,7 +87,7 @@ test('stats require an administrator and report empty, successful and rejected c
 test('call previews retain original values, exact numbers and repeated query parameters', async () => {
   const f = fixture()
   try {
-    const api = f.apis.save(undefined, definition)
+    const api = f.apis.save(DEFAULT_TENANT, undefined, definition)
     api.externalAuth = validateExternalAuth({ url: 'https://identity.example.invalid', inputHeader: 'X-Custom-Ticket', inputPrefix: 'Bearer ',
       tokenLocation: 'query', tokenName: 'ticket', headers: { 'X-Service-Key': 'synthetic-service-secret' } })
     const diagnostic = callDiagnostics(new Request('https://bridge.example.invalid/open/request-logs?q=one&q=two&ticket=hidden-ticket&alias=synthetic-bare-key', {
@@ -145,9 +147,9 @@ test('previews remain bounded in UTF-8 and malformed JSON retains its original t
 test('GET, POST, rejected authorization and invalid parameters retain request details with actual status', async () => {
   const f = fixture()
   try {
-    const api = f.apis.save(undefined, definition)
-    f.apis.createRow(api.id, { q: 'query-one', id: 1, amount: '1.10' })
-    const last = () => f.logs.detail(f.logs.list({}).items[0].id).request!
+    const api = f.apis.save(DEFAULT_TENANT, undefined, definition)
+    f.apis.createRow(DEFAULT_TENANT, api.id, { q: 'query-one', id: 1, amount: '1.10' })
+    const last = () => f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].id).request!
     let response = await f.app.request('/open/request-logs?q=query-one&page=1&pageSize=2')
     assert.equal(response.status, 200)
     assert.deepEqual(JSON.parse(last().query), { q: 'query-one', page: '1', pageSize: '2' })
@@ -164,11 +166,11 @@ test('GET, POST, rejected authorization and invalid parameters retain request de
     assert.equal(last().responseBytes, Buffer.byteLength(wire))
     assert.equal(last().statusText, 'OK')
     assert.deepEqual(JSON.parse(last().responseHeaders!), Object.fromEntries(response.headers))
-    assert.equal(JSON.parse(last().responseHeaders!)['x-request-id'], f.logs.list({}).items[0].requestId)
+    assert.equal(JSON.parse(last().responseHeaders!)['x-request-id'], f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].requestId)
     assert.ok(last().steps!.every(step => step.ok && step.elapsedMs >= 0))
     assert.equal(last().errorStage, null)
-    assert.equal(f.logs.list({}).items[0].rowCount, 1)
-    f.apis.save(api.id, { ...definition, method: 'POST', version: api.version })
+    assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].rowCount, 1)
+    f.apis.save(DEFAULT_TENANT, api.id, { ...definition, method: 'POST', version: api.version })
     response = await f.app.request('/open/request-logs?context=example', { method: 'POST', body: '{"id":9007199254740993,"amount":1.10}' })
     assert.equal(response.status, 200)
     assert.match(last().body!, /9007199254740993/)
@@ -180,7 +182,7 @@ test('GET, POST, rejected authorization and invalid parameters retain request de
     assert.equal((await f.app.request('/open/request-logs', { method: 'POST', body: '{"password":"never-persist' })).status, 400)
     assert.equal(last().body, '{"password":"never-persist')
     assert.match(last().bodyNote!, /不是有效的 JSON/)
-    f.apis.save(api.id, { ...definition, method: 'POST', auth: 'API_KEY', version: f.apis.get(api.id).version })
+    f.apis.save(DEFAULT_TENANT, api.id, { ...definition, method: 'POST', auth: 'API_KEY', version: f.apis.get(DEFAULT_TENANT, api.id).version })
     response = await f.app.request('/open/request-logs', { method: 'POST', headers: { 'X-API-Key': 'invalid-synthetic-key' }, body: '{"q":"query-one","alias":"invalid-synthetic-key"}' })
     assert.equal(response.status, 401)
     assert.equal(last().status, 401)
@@ -200,28 +202,28 @@ test('GET, POST, rejected authorization and invalid parameters retain request de
     assert.equal(last().headers, '')
     assert.match(last().bodyNote!, /未匹配/)
     assert.equal(JSON.parse(last().responseBody!).code, 40401)
-    assert.equal(f.logs.list({}).items[0].apiId, null)
+    assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].apiId, null)
     const stored = JSON.stringify(f.db.prepare('SELECT detail FROM request_detail_log').all())
     // Body values stay as sent; only the X-API-Key header itself is masked.
     assert.match(stored, /"alias.*invalid-synthetic-key/)
     assert.doesNotMatch(stored, /x-api-key[^,]*invalid-synthetic-key/)
     assert.match(stored, /never-persist/)
-    assert.doesNotMatch(JSON.stringify(f.logs.list({})), /query-one|missing-input|9007199254740993/)
+    assert.doesNotMatch(JSON.stringify(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {})), /query-one|missing-input|9007199254740993/)
   } finally { await f.close() }
 })
 
 test('call details require admin access, remain readable after API deletion and follow log retention', async () => {
   const f = fixture()
   try {
-    const api = f.apis.save(undefined, definition)
+    const api = f.apis.save(DEFAULT_TENANT, undefined, definition)
     await f.app.request('/open/request-logs?q=admin-only-query')
-    const log = f.logs.list({}).items[0]
+    const log = f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0]
     const path = `/admin/logs/${log.id}/details`
     assert.equal((await f.app.request(path)).status, 401)
     await f.auth.bootstrap()
     const token = await f.auth.login('admin', 'synthetic-log-password', 'test')
     const headers = { Cookie: `databridge_session=${token}` }
-    f.apis.remove(api.id)
+    f.apis.remove(DEFAULT_TENANT, api.id)
     const response = await f.app.request(path, { headers })
     assert.equal(response.status, 200)
     const detail = (await response.json()).request
@@ -241,22 +243,23 @@ test('call details require admin access, remain readable after API deletion and 
 test('v1.2.1 logs upgrade without losing summaries and remain explicitly without input previews', async () => {
   const f = fixture()
   try {
-    f.logs.write({ requestId: 'legacy-request', at: now(), apiId: null, mode: 'MANUAL', elapsedMs: 3, rowCount: 2, ok: true, error: null })
+    f.logs.write({ tenantId: DEFAULT_TENANT, requestId: 'legacy-request', at: now(), apiId: null, mode: 'MANUAL', elapsedMs: 3, rowCount: 2, ok: true, error: null })
+    undoTenants(f.db)
     f.db.exec(`DROP TRIGGER api_key_access_delete; DROP TRIGGER api_key_access_auth; DROP TABLE api_key_access;
       DROP TABLE api_project; DROP TABLE project; ALTER TABLE api DROP COLUMN project_version;
       DROP TABLE request_detail_log; ALTER TABLE request_log DROP COLUMN method;
       ALTER TABLE request_log DROP COLUMN path; ALTER TABLE request_log DROP COLUMN status; ALTER TABLE api DROP COLUMN access_policy; DROP TABLE staff_directory; DROP TABLE staff_member; DROP TABLE directory_sync; DROP TABLE api_row_filter; ALTER TABLE api DROP COLUMN row_generation; ALTER TABLE api DROP COLUMN row_filters; ALTER TABLE admin DROP COLUMN created_at; ALTER TABLE admin DROP COLUMN last_login_at; DROP TABLE audit_log; PRAGMA user_version = 7;`)
     const upgraded = openDb(f.config.dbFile)
     try {
-      const logs = new Logs(upgraded), item = logs.list({}).items[0]
+      const logs = new Logs(upgraded), item = logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0]
       assert.equal(item.requestId, 'legacy-request')
       assert.equal(item.rowCount, 2)
       assert.equal(item.hasRequest, false)
       assert.equal(item.status, null)
-      assert.deepEqual(logs.detail(item.id), { request: null, externalAuth: null })
+      assert.deepEqual(logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, item.id), { request: null, externalAuth: null })
     } finally { upgraded.close() }
     assert.equal((await f.app.request('/open/new-request')).status, 404)
-    assert.equal(f.logs.list({}).items[0].hasRequest, true)
+    assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].hasRequest, true)
   } finally { await f.close() }
 })
 
@@ -289,21 +292,21 @@ test('response previews preserve exact numbers and cross-field copies and bound 
 test('client address respects proxy trust and stored API snapshots do not follow later edits', async () => {
   const f = fixture()
   try {
-    const api = f.apis.save(undefined, definition)
+    const api = f.apis.save(DEFAULT_TENANT, undefined, definition)
     const request = () => f.app.request('https://bridge.example.invalid/open/request-logs?q=example', {
       headers: { 'X-Forwarded-For': '203.0.113.42, 10.0.0.8', 'User-Agent': 'SyntheticCaller/2' },
     })
     await request()
-    const first = f.logs.list({}).items[0]
-    assert.equal(f.logs.detail(first.id).request!.clientAddress, 'unknown')
+    const first = f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0]
+    assert.equal(f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, first.id).request!.clientAddress, 'unknown')
     f.config.trustProxy = 1
     await request()
-    assert.equal(f.logs.detail(f.logs.list({}).items[0].id).request!.clientAddress, '10.0.0.8')
+    assert.equal(f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].id).request!.clientAddress, '10.0.0.8')
     f.config.trustProxy = 2
     await request()
-    assert.equal(f.logs.detail(f.logs.list({}).items[0].id).request!.clientAddress, '203.0.113.42')
-    f.apis.save(api.id, { ...definition, name: 'Renamed interface', code: 'renamed_interface', version: api.version })
-    assert.equal(f.logs.detail(first.id).request!.api!.name, definition.name)
-    assert.equal(f.logs.detail(first.id).request!.api!.code, definition.code)
+    assert.equal(f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].id).request!.clientAddress, '203.0.113.42')
+    f.apis.save(DEFAULT_TENANT, api.id, { ...definition, name: 'Renamed interface', code: 'renamed_interface', version: api.version })
+    assert.equal(f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, first.id).request!.api!.name, definition.name)
+    assert.equal(f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, first.id).request!.api!.code, definition.code)
   } finally { await f.close() }
 })

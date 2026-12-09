@@ -23,7 +23,7 @@ export interface Datasource {
 }
 
 interface Row {
-  id: number; name: string; host: string; port: number; database: string; username: string; password: string
+  id: number; tenant_id: number; name: string; host: string; port: number; database: string; username: string; password: string
   ssl: Datasource['ssl']; enabled: number; version: number; created_at: string; updated_at: string
 }
 
@@ -42,21 +42,27 @@ export class Sources {
     this.config = config
   }
 
-  private row(id: number): Row {
+  /** A data source of the tenant; another tenant's is reported as missing. tenantId undefined skips the check. */
+  private row(tenantId: number | undefined, id: number): Row {
     const row = this.db.prepare('SELECT * FROM datasource WHERE id = ?').get(id) as Row | undefined
-    if (!row) throw notFound('数据源不存在')
+    if (!row || (tenantId !== undefined && row.tenant_id !== tenantId)) throw notFound('数据源不存在')
     return row
   }
 
-  list(): Datasource[] {
-    return (this.db.prepare('SELECT * FROM datasource ORDER BY id DESC').all() as unknown as Row[]).map(toSource)
+  list(tenantId: number): Datasource[] {
+    return (this.db.prepare('SELECT * FROM datasource WHERE tenant_id = ? ORDER BY id DESC').all(tenantId) as unknown as Row[]).map(toSource)
   }
 
-  get(id: number): Datasource {
-    return toSource(this.row(id))
+  get(tenantId: number, id: number): Datasource {
+    return toSource(this.row(tenantId, id))
   }
 
-  save(id: number | undefined, input: JsonObject): Datasource {
+  /** For references already known to be within the tenant, such as an API's data source. */
+  load(id: number): Datasource {
+    return toSource(this.row(undefined, id))
+  }
+
+  save(tenantId: number, id: number | undefined, input: JsonObject): Datasource {
     const name = text(input, 'name', '名称', { max: 100 })
     const host = text(input, 'host', '主机', { max: 255, pattern: /^[A-Za-z0-9.\-:\[\]_]+$/ })
     const port = integer(input, 'port', '端口', 1, 65535, 5432)
@@ -70,13 +76,13 @@ export class Sources {
     try {
       if (id === undefined) {
         if (!password) throw bad('请填写密码')
-        const result = this.db.prepare(`INSERT INTO datasource (name, host, port, database, username, password, ssl, enabled, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-          .run(name, host, port, database, username, encrypt(this.config.secretKey, password), ssl, enabled ? 1 : 0, time, time)
-        return this.get(Number(result.lastInsertRowid))
+        const result = this.db.prepare(`INSERT INTO datasource (tenant_id, name, host, port, database, username, password, ssl, enabled, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(tenantId, name, host, port, database, username, encrypt(this.config.secretKey, password), ssl, enabled ? 1 : 0, time, time)
+        return this.get(tenantId, Number(result.lastInsertRowid))
       }
       const version = integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
-      const current = this.row(id)
+      const current = this.row(tenantId, id)
       if (current.version !== version) throw conflict('数据源已被修改，请刷新后再保存')
       const secret = password ? encrypt(this.config.secretKey, password) : current.password
       this.db.prepare(`UPDATE datasource SET name = ?, host = ?, port = ?, database = ?, username = ?, password = ?, ssl = ?,
@@ -87,12 +93,12 @@ export class Sources {
       throw error
     }
     this.close(id)
-    return this.get(id)
+    return this.get(tenantId, id)
   }
 
-  remove(id: number) {
-    this.row(id)
-    const directory = this.db.prepare('SELECT config FROM staff_directory WHERE id = 1').get()
+  remove(tenantId: number, id: number) {
+    this.row(tenantId, id)
+    const directory = this.db.prepare('SELECT config FROM staff_directory WHERE tenant_id = ?').get(tenantId)
     if (directory && JSON.parse(decrypt(this.config.secretKey, String(directory.config))).datasourceId === id) throw conflict('数据源正在被人员目录使用，无法删除')
     try {
       this.db.prepare('DELETE FROM datasource WHERE id = ?').run(id)
@@ -105,7 +111,7 @@ export class Sources {
 
   /** The connection pool for the current version of an enabled data source. */
   pool(id: number): { source: Datasource; pool: pg.Pool } {
-    const row = this.row(id)
+    const row = this.row(undefined, id)
     if (row.enabled !== 1) throw bad('数据源已停用')
     const cached = this.pools.get(id)
     if (cached?.version === row.version) return { source: toSource(row), pool: cached.pool }
@@ -131,14 +137,16 @@ export class Sources {
     return { source: toSource(row), pool }
   }
 
-  async test(id: number) {
+  async test(tenantId: number, id: number) {
     const started = performance.now()
+    this.row(tenantId, id)
     const { pool } = this.pool(id)
     const { rows } = await runQuery(pool, 'SELECT version() AS version', [], { timeoutSeconds: 10, maxRows: 1 })
     return { version: rows[0].version, elapsedMs: Math.round(performance.now() - started) }
   }
 
-  private close(id: number) {
+  /** Ends the pool of a data source that is being deleted or changed. */
+  close(id: number) {
     const cached = this.pools.get(id)
     this.pools.delete(id)
     cached?.pool.end().catch(() => {})

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
-import { confirm, defaultAccessPolicy, defaultXingchen, formatTimeInZone, MODE_LABELS, request, RequestError, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace } from '../api'
+import { confirm, defaultAccessPolicy, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace } from '../api'
 import XingchenForm from './XingchenForm.vue'
 import FieldTable from './FieldTable.vue'
 import ConnectionEditor from './ConnectionEditor.vue'
@@ -18,10 +18,15 @@ const authorization = ref<AccessDecision>()
 const props = defineProps<{ api: Api | null; initialProjectId?: number }>()
 const emit = defineEmits<{ close: [] }>()
 
+// A tenant's paths start with its code; the default tenant's with /open/ only.
+const prefix = pathPrefix()
+const isAdmin = computed(() => session.tenant?.role === 'ADMIN')
+const canEdit = (connection: ConnectionSummary) => isAdmin.value && connection.owned && (!connection.shared || !!session.account?.platformAdmin)
+const connectionLabel = (connection: ConnectionSummary) => connection.owned ? connection.name : `${connection.name}（共享）`
 const blank: Api = {
   accessPolicy: defaultAccessPolicy(),
   projectIds: props.initialProjectId ? [props.initialProjectId] : [],
-  name: '', code: '', path: '/open/', method: 'GET', auth: 'API_KEY', userAgents: [], mode: 'REALTIME', datasourceId: null,
+  name: '', code: '', path: prefix, method: 'GET', auth: 'API_KEY', userAgents: [], mode: 'REALTIME', datasourceId: null,
   externalAuth: null, xingchen: null, authConnectionId: null, xingchenConnectionId: null,
   sql: '', params: [], fields: [], filters: [], keyFields: [], cron: '0 */30 * * * *',
   cronTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', allowEmpty: false,
@@ -34,6 +39,10 @@ const editable = (api: Api): Api => clone({ ...api, cronTimezone: api.cronTimezo
 
 const saved = ref<Api | null>(props.api)
 const form = ref<Api>(editable({ ...blank, ...props.api }))
+const pathRest = computed({
+  get: () => form.value.path.startsWith(prefix) ? form.value.path.slice(prefix.length) : form.value.path.replace(/^\/open\/?/, ''),
+  set: (value: string) => { form.value.path = prefix + value.replace(/^\/+/, '') },
+})
 const lists = ref(listsOf(form.value))
 const sources = ref<Datasource[]>([])
 const saving = ref(false)
@@ -157,7 +166,7 @@ async function save() {
   fillCode()
   let body: Api
   try { body = payload() } catch (error) { ElMessage.error((error as Error).message); return }
-  if (!body.name.trim() || body.path === '/open/' || body.auth === 'EXTERNAL' && !body.authConnectionId || forwarding.value && !body.xingchenConnectionId) {
+  if (!body.name.trim() || body.path === prefix || body.auth === 'EXTERNAL' && !body.authConnectionId || forwarding.value && !body.xingchenConnectionId) {
     window.scrollTo({ top: 0, behavior: 'smooth' })
     return ElMessage.warning('请填写接口名称、路径，并选择需要的连接')
   }
@@ -240,7 +249,7 @@ onMounted(async () => {
       </div>
       <div class="form-grid" style="margin-top: 24px">
         <el-form-item label="接口名称" required><el-input v-model="form.name" placeholder="如：通讯录查询" /></el-form-item>
-        <el-form-item label="接口路径" required><el-input v-model="form.path" placeholder="/open/contacts" @blur="fillCode" /></el-form-item>
+        <el-form-item label="接口路径" required><el-input v-model="pathRest" placeholder="contacts" @blur="fillCode"><template #prepend>{{ prefix }}</template></el-input></el-form-item>
       </div>
       <el-form-item label="调用方式"><el-radio-group v-model="form.method"><el-radio-button value="GET">GET · 查询参数</el-radio-button><el-radio-button value="POST">POST · JSON 请求体</el-radio-button></el-radio-group></el-form-item>
     </section>
@@ -252,17 +261,17 @@ onMounted(async () => {
       </el-form-item>
       <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份服务" required>
         <div class="connection-picker">
-          <el-select v-model="form.authConnectionId" filterable placeholder="选择已配置的身份服务"><el-option v-for="connection in authConnections" :key="connection.id" :label="connection.name" :value="connection.id" /></el-select>
-          <el-button @click="connectionEditor = { kind: 'EXTERNAL_AUTH' }">新建</el-button>
-          <el-button v-if="selectedAuth" text @click="connectionEditor = { kind: 'EXTERNAL_AUTH', id: selectedAuth.id }">编辑</el-button>
+          <el-select v-model="form.authConnectionId" filterable placeholder="选择已配置的身份服务"><el-option v-for="connection in authConnections" :key="connection.id" :label="connectionLabel(connection)" :value="connection.id" /></el-select>
+          <el-button v-if="isAdmin" @click="connectionEditor = { kind: 'EXTERNAL_AUTH' }">新建</el-button>
+          <el-button v-if="selectedAuth && canEdit(selectedAuth)" text @click="connectionEditor = { kind: 'EXTERNAL_AUTH', id: selectedAuth.id }">编辑</el-button>
         </div>
         <div v-if="selectedAuth" class="field-help">调用者通过 {{ selectedAuth.inputHeader }} 提供凭证 · 可使用 {{ selectedAuth.bindings.length }} 个身份字段</div>
       </el-form-item>
       <el-form-item v-if="forwarding" label="星辰平台" required>
         <div class="connection-picker">
-          <el-select v-model="form.xingchenConnectionId" filterable placeholder="选择已配置的星辰平台"><el-option v-for="connection in platforms" :key="connection.id" :label="connection.name" :value="connection.id" /></el-select>
-          <el-button @click="connectionEditor = { kind: 'XINGCHEN' }">新建</el-button>
-          <el-button v-if="selectedPlatform" text @click="connectionEditor = { kind: 'XINGCHEN', id: selectedPlatform.id }">编辑</el-button>
+          <el-select v-model="form.xingchenConnectionId" filterable placeholder="选择已配置的星辰平台"><el-option v-for="connection in platforms" :key="connection.id" :label="connectionLabel(connection)" :value="connection.id" /></el-select>
+          <el-button v-if="isAdmin" @click="connectionEditor = { kind: 'XINGCHEN' }">新建</el-button>
+          <el-button v-if="selectedPlatform && canEdit(selectedPlatform)" text @click="connectionEditor = { kind: 'XINGCHEN', id: selectedPlatform.id }">编辑</el-button>
         </div>
       </el-form-item>
       <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :fixed-binding="forwarding ? form.xingchen?.staffCodeBinding : undefined" />

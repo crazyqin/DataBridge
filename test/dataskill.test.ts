@@ -12,6 +12,7 @@ import { Apis } from '../server/apis.ts'
 import { Logs } from '../server/logs.ts'
 import { createApp } from '../server/app.ts'
 import type { JsonObject } from '../server/json.ts'
+import { DEFAULT_TENANT } from '../server/tenants.ts'
 
 async function listen(server: Server) {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -45,19 +46,19 @@ test('DataSkill forwards verified staff, scopes status calls, and never stores t
     tokenLocation: 'header', tokenName: 'Authorization', tokenPrefix: 'Bearer ', headers: {}, dynamicHeaders: {}, body: {},
     successStatus: 200, successPath: 'active', successValue: true, successConditions: [],
     bindings: [{ name: '_auth_staff_code', path: 'data.staffCode', type: 'string' }], timeoutSeconds: 5 }
-  const connection = apis.connections.save(undefined, { name: 'uap', kind: 'EXTERNAL_AUTH', config: settings })
+  const connection = apis.connections.save(DEFAULT_TENANT, undefined, { name: 'uap', kind: 'EXTERNAL_AUTH', config: settings })
   assert.equal(connection.id, 1)
   const app = createApp({ config, db, auth, sources, apis, logs })
   assert.equal((await app.request('/open/dataskill/feedback', {method:'POST',body:'{}'})).status, 503)
   const studioSettings = { baseUrl: studioUrl, serviceToken: 'server-only-token-32-characters-long',
     authConnectionId: connection.id, staffCodeBinding: '_auth_staff_code', accessPolicies: Object.fromEntries(['feedback', 'status', 'withdraw', 'skill-check', 'skill-download'].map(key => [key, { enabled: false }])), identityProvider: 'uap', enabled: false }
-  let integration = apis.connections.save(undefined, {name:'Studio', kind:'DATASKILL', config: studioSettings})
+  let integration = apis.connections.save(DEFAULT_TENANT, undefined, {name:'Studio', kind:'DATASKILL', config: studioSettings})
   assert.equal((await app.request('/open/dataskill/feedback', {method:'POST',body:'{}'})).status, 503)
-  integration = apis.connections.save(integration.id, {name:'Studio',kind:'DATASKILL',version:integration.version,config:{...studioSettings,enabled:true}})
+  integration = apis.connections.save(DEFAULT_TENANT, integration.id, {name:'Studio',kind:'DATASKILL',version:integration.version,config:{...studioSettings,enabled:true}})
   const stored = db.prepare('SELECT config FROM connection WHERE id = ?').get(integration.id)!.config as string
   assert.doesNotMatch(stored, /server-only-token|127\.0\.0\.1/)
   assert.match(decrypt(config.secretKey,stored), /server-only-token/)
-  assert.equal(apis.connections.get(connection.id).usedByConnections[0].id,integration.id)
+  assert.equal(apis.connections.get(DEFAULT_TENANT, connection.id).usedByConnections[0].id,integration.id)
 
   const call = (payload: JsonObject, token = 'personal-A', extra = {}) => app.request('/open/dataskill/feedback', {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...extra }, body: JSON.stringify(payload) })
@@ -75,13 +76,13 @@ test('DataSkill forwards verified staff, scopes status calls, and never stores t
     assert.ok(!JSON.stringify(calls).includes('personal-A'))
     assert.equal((await app.request('/open/dataskill/feedback/12345678-1234-1234-1234-123456789abc', { headers: { Authorization: 'Bearer personal-A' } })).status, 202)
     assert.match(calls.at(-1)!.path, /\/status$/)
-    integration = apis.connections.save(integration.id, {name:'Studio',kind:'DATASKILL',version:integration.version,
+    integration = apis.connections.save(DEFAULT_TENANT, integration.id, {name:'Studio',kind:'DATASKILL',version:integration.version,
       config:{...studioSettings,enabled:true,baseUrl:studioUrl+'/changed',serviceToken:'rotated-service-token-32-characters-long'}})
     assert.equal((await call({task:'updated'})).status, 202)
     assert.match(calls.at(-1)!.path,/^\/changed\/api\//)
     assert.equal(calls.at(-1)!.authorization,'Bearer rotated-service-token-32-characters-long')
-    assert.throws(() => apis.connections.save(undefined,{name:'Second Studio',kind:'DATASKILL',config:{...studioSettings,enabled:true}}), /已有启用/)
-    assert.throws(() => apis.connections.remove(integration.id), /停用/)
+    assert.throws(() => apis.connections.save(DEFAULT_TENANT, undefined,{name:'Second Studio',kind:'DATASKILL',config:{...studioSettings,enabled:true}}), /已有启用/)
+    assert.throws(() => apis.connections.remove(DEFAULT_TENANT, integration.id), /停用/)
     studioStatus = 409
     const conflict = await call({ task: 'same' })
     assert.equal(conflict.status, 409)
@@ -89,18 +90,18 @@ test('DataSkill forwards verified staff, scopes status calls, and never stores t
     assert.match(errorText, /owner_changed/); assert.doesNotMatch(errorText, /must-not-leak/)
     studioStatus = 401
     assert.equal((await call({ task: 'same' })).status, 502)
-    assert.throws(() => apis.connections.remove(connection.id), /DataSkill/)
-    assert.throws(() => apis.connections.save(connection.id, { name: 'uap', kind: 'EXTERNAL_AUTH', version: 1,
+    assert.throws(() => apis.connections.remove(DEFAULT_TENANT, connection.id), /DataSkill/)
+    assert.throws(() => apis.connections.save(DEFAULT_TENANT, connection.id, { name: 'uap', kind: 'EXTERNAL_AUTH', version: 1,
       config: { ...settings, bindings: [] } }), /DataSkill/)
     assert.doesNotMatch(JSON.stringify(db.prepare('SELECT detail FROM request_detail_log').all()), /sensitive SQL|personal-A|server-only-token|rotated-service-token|99999/)
     assert.equal((db.prepare('SELECT count(*) AS n FROM request_auth_log').get() as {n:number}).n, 0)
-    const logText = JSON.stringify(logs.list({}))
+    const logText = JSON.stringify(logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}))
     assert.doesNotMatch(logText, /sensitive SQL|personal-A|server-only-token|rotated-service-token|99999/)
-    integration = apis.connections.save(integration.id, {name:'Studio',kind:'DATASKILL',version:integration.version,config:studioSettings})
+    integration = apis.connections.save(DEFAULT_TENANT, integration.id, {name:'Studio',kind:'DATASKILL',version:integration.version,config:studioSettings})
     assert.equal((await call({task:'disabled'})).status,503)
-    apis.connections.remove(integration.id)
-    apis.connections.remove(connection.id)
-    assert.equal(apis.connections.list().length,0)
+    apis.connections.remove(DEFAULT_TENANT, integration.id)
+    apis.connections.remove(DEFAULT_TENANT, connection.id)
+    assert.equal(apis.connections.list(DEFAULT_TENANT).length,0)
   } finally {
     apis.stopSchedules(); await sources.closeAll(); db.close()
     await Promise.all([new Promise<void>(r => identity.close(() => r())), new Promise<void>(r => studio.close(() => r()))])
@@ -115,8 +116,8 @@ test('Studio connection management masks credentials, preserves them on edit, an
   const apis = new Apis(db,sources,config), app = createApp({config,db,auth,sources,apis,logs:new Logs(db)})
   try {
     assert.equal('dataskill' in config,false)
-    assert.equal(apis.connections.list().length,0)
-    const identity = apis.connections.save(undefined,{name:'UAP',kind:'EXTERNAL_AUTH',config:{
+    assert.equal(apis.connections.list(DEFAULT_TENANT).length,0)
+    const identity = apis.connections.save(DEFAULT_TENANT, undefined,{name:'UAP',kind:'EXTERNAL_AUTH',config:{
       url:'http://127.0.0.1/verify',method:'POST',inputHeader:'Authorization',inputPrefix:'Bearer ',tokenLocation:'header',tokenName:'Authorization',tokenPrefix:'Bearer ',
       successPath:'active',successValue:true,bindings:[{name:'_auth_staff',path:'staff',type:'string'}]}})
     const definition = {name:'Team Studio',kind:'DATASKILL',config:{baseUrl:'https://studio.example.invalid',serviceToken:'synthetic-service-token-long-enough',
@@ -163,11 +164,11 @@ test('Studio connections reject missing or unsuitable UAP fields and invalid ser
   const directory = mkdtempSync(join(tmpdir(), 'databridge-studio-validation-'))
   const config = loadConfig({DATA_DIR:directory}), db = openDb(config.dbFile), sources = new Sources(db,config), apis = new Apis(db,sources,config)
   try {
-    const auth = apis.connections.save(undefined,{name:'UAP',kind:'EXTERNAL_AUTH',config:{url:'http://127.0.0.1/identity',
+    const auth = apis.connections.save(DEFAULT_TENANT, undefined,{name:'UAP',kind:'EXTERNAL_AUTH',config:{url:'http://127.0.0.1/identity',
       method:'POST',inputHeader:'Authorization',tokenLocation:'header',tokenName:'Authorization',successPath:'active',successValue:true,
       bindings:[{name:'_auth_staff',path:'staff',type:'integer'}]}})
     const value={baseUrl:'https://studio.example.invalid',serviceToken:'synthetic-service-token-long-enough',authConnectionId:auth.id,staffCodeBinding:'_auth_staff',accessPolicies: Object.fromEntries(['feedback', 'status', 'withdraw', 'skill-check', 'skill-download'].map(key => [key, { enabled: false }])),identityProvider:'uap',enabled:true}
-    const save = (changes:JsonObject={}) => apis.connections.save(undefined,{name:'Studio',kind:'DATASKILL',config:{...value,...changes}})
+    const save = (changes:JsonObject={}) => apis.connections.save(DEFAULT_TENANT, undefined,{name:'Studio',kind:'DATASKILL',config:{...value,...changes}})
     assert.throws(()=>save(),/string/)
     assert.throws(()=>save({serviceToken:''}),/凭据/)
     assert.throws(()=>save({baseUrl:'https://user:password@host'}),/根地址/)
@@ -175,7 +176,7 @@ test('Studio connections reject missing or unsuitable UAP fields and invalid ser
     assert.throws(()=>save({baseUrl:'https://host?token=abc'}),/根地址/)
     assert.throws(()=>save({authConnectionId:123456}),/不存在/)
     assert.throws(()=>save({enabled:'true'}),/布尔/)
-    assert.equal(apis.connections.list().length,1)
+    assert.equal(apis.connections.list(DEFAULT_TENANT).length,1)
   } finally { apis.stopSchedules(); await sources.closeAll(); db.close(); rmSync(directory,{recursive:true,force:true}) }
 })
 
@@ -198,10 +199,10 @@ test('Skill downloads stream through, hold their slot until the body ends, and r
   const db = openDb(config.dbFile), auth = new Auth(db, config), sources = new Sources(db, config)
   const apis = new Apis(db, sources, config), app = createApp({ config, db, auth, sources, apis, logs: new Logs(db) })
   try {
-    const connection = apis.connections.save(undefined, { name: 'uap', kind: 'EXTERNAL_AUTH', config: { url: authUrl, method: 'POST',
+    const connection = apis.connections.save(DEFAULT_TENANT, undefined, { name: 'uap', kind: 'EXTERNAL_AUTH', config: { url: authUrl, method: 'POST',
       inputHeader: 'Authorization', inputPrefix: 'Bearer ', tokenLocation: 'header', tokenName: 'Authorization', tokenPrefix: 'Bearer ',
       successPath: 'active', successValue: true, bindings: [{ name: '_auth_staff_code', path: 'data.staffCode', type: 'string' }] } })
-    apis.connections.save(undefined, { name: 'Studio', kind: 'DATASKILL', config: { baseUrl: studioUrl, serviceToken: 'server-only-token-32-characters-long',
+    apis.connections.save(DEFAULT_TENANT, undefined, { name: 'Studio', kind: 'DATASKILL', config: { baseUrl: studioUrl, serviceToken: 'server-only-token-32-characters-long',
       authConnectionId: connection.id, staffCodeBinding: '_auth_staff_code', identityProvider: 'uap', enabled: true,
       accessPolicies: Object.fromEntries(['feedback', 'status', 'withdraw', 'skill-check', 'skill-download'].map(key => [key, { enabled: false }])) } })
     const download = () => app.request('/open/dataskill/skill-download/12345678-1234-1234-1234-123456789abc', { headers: { Authorization: 'Bearer personal-A' } })

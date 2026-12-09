@@ -1,0 +1,61 @@
+import type { DatabaseSync } from 'node:sqlite'
+
+/**
+ * Turns a current database back into the v1.10.0 schema (version 13), undoing migrations 14 and 15 and keeping the default tenant's data.
+ * Upgrade tests call it before removing the artifacts of earlier migrations and lowering user_version.
+ */
+export function undoTenants(db: DatabaseSync) {
+  db.exec('PRAGMA foreign_keys = OFF')
+  try {
+    db.exec(`
+      DROP TRIGGER connection_unshare;
+      DROP TRIGGER api_tenant_insert; DROP TRIGGER api_tenant_update; DROP TRIGGER api_key_tenant_insert;
+      DROP TRIGGER api_project_tenant; DROP TRIGGER api_key_access_tenant; DROP TRIGGER api_key_tenant_fixed;
+      DROP TRIGGER datasource_tenant_fixed; DROP TRIGGER connection_tenant_fixed; DROP TRIGGER project_tenant_fixed;
+      DROP INDEX api_tenant; ALTER TABLE api DROP COLUMN tenant_id;
+      DROP INDEX api_key_tenant; ALTER TABLE api_key DROP COLUMN tenant_id;
+      DROP INDEX directory_sync_tenant; ALTER TABLE directory_sync DROP COLUMN tenant_id;
+      DROP INDEX request_log_tenant; ALTER TABLE request_log DROP COLUMN tenant_id;
+      DROP INDEX audit_log_tenant; ALTER TABLE audit_log DROP COLUMN tenant_id;
+
+      CREATE TABLE datasource_v13 (
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL, database TEXT NOT NULL,
+        username TEXT NOT NULL, password TEXT NOT NULL, ssl TEXT NOT NULL, enabled INTEGER NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO datasource_v13 SELECT id, name, host, port, database, username, password, ssl, enabled, version, created_at, updated_at FROM datasource;
+      DROP TABLE datasource; ALTER TABLE datasource_v13 RENAME TO datasource;
+
+      CREATE TABLE connection_v13 (
+        id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL UNIQUE, config TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO connection_v13 SELECT id, kind, name, config, version, created_at, updated_at FROM connection;
+      DROP TABLE connection; ALTER TABLE connection_v13 RENAME TO connection;
+
+      CREATE TABLE project_v13 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE, description TEXT NOT NULL DEFAULT '',
+        version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO project_v13 SELECT id, name, description, version, created_at, updated_at FROM project;
+      DELETE FROM sqlite_sequence WHERE name = 'project_v13';
+      INSERT INTO sqlite_sequence (name, seq) SELECT 'project_v13', seq FROM sqlite_sequence WHERE name = 'project';
+      DROP TABLE project; ALTER TABLE project_v13 RENAME TO project;
+
+      CREATE TABLE staff_directory_v13 (
+        id INTEGER PRIMARY KEY CHECK (id = 1), config TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1, snapshot_version INTEGER NOT NULL DEFAULT 0, synced_at TEXT
+      );
+      INSERT INTO staff_directory_v13 SELECT 1, config, version, snapshot_version, synced_at FROM staff_directory WHERE tenant_id = 1;
+      DROP TABLE staff_directory; ALTER TABLE staff_directory_v13 RENAME TO staff_directory;
+
+      CREATE TABLE staff_member_v13 (staff_no TEXT PRIMARY KEY, data TEXT NOT NULL);
+      INSERT INTO staff_member_v13 SELECT staff_no, data FROM staff_member WHERE tenant_id = 1;
+      DROP TABLE staff_member; ALTER TABLE staff_member_v13 RENAME TO staff_member;
+
+      DROP TABLE tenant_member; ALTER TABLE admin DROP COLUMN platform_admin; DROP TABLE tenant;
+      PRAGMA user_version = 13;`)
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON')
+  }
+}

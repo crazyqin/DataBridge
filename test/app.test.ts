@@ -11,6 +11,7 @@ import { loadConfig } from '../server/config.ts'
 import { openDb } from '../server/db.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
+import { DEFAULT_TENANT } from '../server/tenants.ts'
 
 // Needs a disposable PostgreSQL, e.g. TEST_PG_URL=postgres://postgres:x@127.0.0.1:5432/postgres.
 // The tests create and drop the schema "databridge_test" there.
@@ -261,18 +262,18 @@ describe('DataBridge', { skip: !PG_URL && 'set TEST_PG_URL to run integration te
       name: 'slow', code: 'slow', path: '/open/slow', mode: 'SNAPSHOT', cron: '0 0 3 * * *', keyFields: ['id'],
       sql: 'SELECT id FROM databridge_test.item, pg_sleep(0.3)',
     })
-    const sourceChange = apis.sync(api.id)
+    const sourceChange = apis.sync(DEFAULT_TENANT, api.id)
     await new Promise(resolve => setTimeout(resolve, 100))
     const ds = (await call('GET', '/admin/datasources')).json[0]
     assert.equal((await call('PUT', `/admin/datasources/${datasourceId}`, { ...ds, name: 'renamed-during-sync' })).status, 200)
     await assert.rejects(sourceChange, /数据源配置已变更/)
 
-    const scheduled = apis.sync(api.id, api.version)
+    const scheduled = apis.sync(DEFAULT_TENANT, api.id, api.version)
     await new Promise(resolve => setTimeout(resolve, 100))
     assert.equal((await call('POST', `/admin/apis/${api.id}/disable`)).status, 200)
     await assert.rejects(scheduled, /API 配置已变更/)
     assert.equal((await call('GET', `/admin/apis/${api.id}/rows`)).json.total, 0)
-    assert.deepEqual(await apis.sync(api.id, api.version), { count: 0 })
+    assert.deepEqual(await apis.sync(DEFAULT_TENANT, api.id, api.version), { count: 0 })
   })
 
   test('manual rows are versioned and migrate with their fields', async () => {

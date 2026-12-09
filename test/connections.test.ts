@@ -15,6 +15,8 @@ import { parse, stringify, type JsonObject } from '../server/json.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
 import type { ExternalAuthConfig } from '../server/external-auth.ts'
+import { DEFAULT_TENANT } from '../server/tenants.ts'
+import { undoTenants } from './legacy.ts'
 
 const keys = sm2.generateKeyPairHex()
 const status = (expected: number) => (error: unknown) => error instanceof HttpError && error.status === expected
@@ -36,8 +38,8 @@ function fixture() {
   } }
 }
 function profiles(f: ReturnType<typeof fixture>, url = 'http://127.0.0.1:1') {
-  const auth = f.apis.connections.save(undefined, { kind: 'EXTERNAL_AUTH', name: 'Shared identity', config: authSettings(url + '/identity') })
-  const platform = f.apis.connections.save(undefined, { kind: 'XINGCHEN', name: 'Shared platform', config: { baseUrl: url + '/v1/' } })
+  const auth = f.apis.connections.save(DEFAULT_TENANT, undefined, { kind: 'EXTERNAL_AUTH', name: 'Shared identity', config: authSettings(url + '/identity') })
+  const platform = f.apis.connections.save(DEFAULT_TENANT, undefined, { kind: 'XINGCHEN', name: 'Shared platform', config: { baseUrl: url + '/v1/' } })
   return { auth, platform }
 }
 function apiDefinition(authId: number, platformId: number, suffix = 'one'): JsonObject {
@@ -49,11 +51,11 @@ test('shared profiles replace duplicated API configuration, encrypt addresses an
   const f = fixture()
   try {
     const { auth, platform } = profiles(f)
-    const first = f.apis.save(undefined, apiDefinition(auth.id, platform.id))
-    const second = f.apis.save(undefined, apiDefinition(auth.id, platform.id, 'two'))
+    const first = f.apis.save(DEFAULT_TENANT, undefined, apiDefinition(auth.id, platform.id))
+    const second = f.apis.save(DEFAULT_TENANT, undefined, apiDefinition(auth.id, platform.id, 'two'))
     await t.test('two APIs reference one profile, with per-app credentials and no duplicated address', () => {
-      assert.equal(f.apis.connections.list().length, 2)
-      assert.equal(f.apis.connections.get(auth.id).usedBy.length, 2)
+      assert.equal(f.apis.connections.list(DEFAULT_TENANT).length, 2)
+      assert.equal(f.apis.connections.get(DEFAULT_TENANT, auth.id).usedBy.length, 2)
       const row = f.db.prepare('SELECT external_auth, xingchen, auth_connection_id, xingchen_connection_id FROM api WHERE id = ?').get(first.id) as any
       assert.equal(row.external_auth, null)
       assert.equal(row.auth_connection_id, auth.id)
@@ -63,37 +65,37 @@ test('shared profiles replace duplicated API configuration, encrypt addresses an
       assert.equal(application.apiKey, 'synthetic-app-key')
       const encrypted = f.db.prepare('SELECT config FROM connection').all().map(row => row.config).join(' ')
       assert.doesNotMatch(encrypted, /127\.0\.0\.1|synthetic-signing-key|identity/)
-      const summary = stringify(f.apis.connections.list())
+      const summary = stringify(f.apis.connections.list(DEFAULT_TENANT))
       assert.doesNotMatch(summary, /127\.0\.0\.1|synthetic-signing-key|baseUrl/)
     })
     await t.test('wrong kinds, missing references and caller-supplied shared overrides are handled', () => {
-      assert.throws(() => f.apis.validate(apiDefinition(platform.id, auth.id)), status(400))
-      assert.throws(() => f.apis.validate(apiDefinition(9999, platform.id)), status(404))
-      const draft = f.apis.validate({ ...apiDefinition(auth.id, platform.id), externalAuth: authSettings('http://forged.example.invalid'),
+      assert.throws(() => f.apis.validate(DEFAULT_TENANT, apiDefinition(platform.id, auth.id)), status(400))
+      assert.throws(() => f.apis.validate(DEFAULT_TENANT, apiDefinition(9999, platform.id)), status(404))
+      const draft = f.apis.validate(DEFAULT_TENANT, { ...apiDefinition(auth.id, platform.id), externalAuth: authSettings('http://forged.example.invalid'),
         xingchen: { ...appSettings(), baseUrl: 'http://forged.example.invalid' } })
       assert.equal(draft.externalAuth!.url, 'http://127.0.0.1:1/identity')
       assert.equal(draft.xingchen!.baseUrl, 'http://127.0.0.1:1/v1')
     })
     await t.test('changes resolve live without re-saving APIs or losing application credentials', () => {
-      f.apis.connections.save(platform.id, { kind: 'XINGCHEN', name: platform.name, version: platform.version, config: { baseUrl: 'https://new-platform.example.invalid/v1' } })
-      assert.equal(f.apis.get(first.id).xingchen!.baseUrl, 'https://new-platform.example.invalid/v1')
+      f.apis.connections.save(DEFAULT_TENANT, platform.id, { kind: 'XINGCHEN', name: platform.name, version: platform.version, config: { baseUrl: 'https://new-platform.example.invalid/v1' } })
+      assert.equal(f.apis.get(DEFAULT_TENANT, first.id).xingchen!.baseUrl, 'https://new-platform.example.invalid/v1')
       assert.equal(f.apis.findOpen('/open/two', 'POST')!.xingchen!.baseUrl, 'https://new-platform.example.invalid/v1')
-      assert.equal(f.apis.get(first.id).version, first.version)
-      assert.equal(f.apis.get(second.id).xingchen!.apiKey, 'synthetic-app-key')
-      assert.throws(() => f.apis.connections.save(platform.id, { ...asJson(platform), config: { baseUrl: 'https://stale.example.invalid' } }), status(409))
-      assert.throws(() => f.apis.connections.save(platform.id, { kind: 'EXTERNAL_AUTH', name: platform.name, version: 2, config: authSettings() }), status(400))
+      assert.equal(f.apis.get(DEFAULT_TENANT, first.id).version, first.version)
+      assert.equal(f.apis.get(DEFAULT_TENANT, second.id).xingchen!.apiKey, 'synthetic-app-key')
+      assert.throws(() => f.apis.connections.save(DEFAULT_TENANT, platform.id, { ...asJson(platform), config: { baseUrl: 'https://stale.example.invalid' } }), status(409))
+      assert.throws(() => f.apis.connections.save(DEFAULT_TENANT, platform.id, { kind: 'EXTERNAL_AUTH', name: platform.name, version: 2, config: authSettings() }), status(400))
     })
     await t.test('in-use identity fields cannot disappear or change type; unused fields can be removed', () => {
       const changed = { ...authSettings(), bindings: [{ name: '_auth_staff', path: 'staff', type: 'integer' }] }
-      assert.throws(() => f.apis.connections.save(auth.id, { ...asJson(auth), config: changed }), status(409))
-      const next = f.apis.connections.save(auth.id, { ...asJson(auth), config: { ...authSettings(), bindings: [{ name: '_auth_staff', path: 'staff', type: 'string' }] } })
+      assert.throws(() => f.apis.connections.save(DEFAULT_TENANT, auth.id, { ...asJson(auth), config: changed }), status(409))
+      const next = f.apis.connections.save(DEFAULT_TENANT, auth.id, { ...asJson(auth), config: { ...authSettings(), bindings: [{ name: '_auth_staff', path: 'staff', type: 'string' }] } })
       assert.equal((next.config as ExternalAuthConfig).bindings.length, 1)
-      assert.throws(() => f.apis.connections.remove(auth.id), status(409))
-      f.apis.setEnabled(first.id, false); f.apis.setEnabled(second.id, false)
-      assert.throws(() => f.apis.connections.remove(platform.id), status(409), 'disabled APIs still reference profiles')
-      f.apis.remove(first.id); f.apis.remove(second.id)
-      f.apis.connections.remove(auth.id); f.apis.connections.remove(platform.id)
-      assert.equal(f.apis.connections.list().length, 0)
+      assert.throws(() => f.apis.connections.remove(DEFAULT_TENANT, auth.id), status(409))
+      f.apis.setEnabled(DEFAULT_TENANT, first.id, false); f.apis.setEnabled(DEFAULT_TENANT, second.id, false)
+      assert.throws(() => f.apis.connections.remove(DEFAULT_TENANT, platform.id), status(409), 'disabled APIs still reference profiles')
+      f.apis.remove(DEFAULT_TENANT, first.id); f.apis.remove(DEFAULT_TENANT, second.id)
+      f.apis.connections.remove(DEFAULT_TENANT, auth.id); f.apis.connections.remove(DEFAULT_TENANT, platform.id)
+      assert.equal(f.apis.connections.list(DEFAULT_TENANT).length, 0)
     })
   } finally { await f.close() }
 })
@@ -102,20 +104,20 @@ test('copying a Xingchen API reuses shared connections and keeps application cre
   const f = fixture()
   try {
     const { auth, platform } = profiles(f)
-    const original = f.apis.save(undefined, apiDefinition(auth.id, platform.id))
-    const copy = f.apis.copy(original.id)
+    const original = f.apis.save(DEFAULT_TENANT, undefined, apiDefinition(auth.id, platform.id))
+    const copy = f.apis.copy(DEFAULT_TENANT, original.id)
     assert.equal(copy.authConnectionId, auth.id)
     assert.equal(copy.xingchenConnectionId, platform.id)
     assert.deepEqual(copy.externalAuth, original.externalAuth)
     assert.deepEqual(copy.xingchen, original.xingchen)
     assert.deepEqual(copy.params, original.params)
     assert.equal(copy.enabled, false)
-    assert.equal(f.apis.connections.list().length, 2)
+    assert.equal(f.apis.connections.list(DEFAULT_TENANT).length, 2)
     const row = f.db.prepare('SELECT external_auth, xingchen FROM api WHERE id = ?').get(copy.id)!
     assert.equal(row.external_auth, null)
     assert.doesNotMatch(String(row.xingchen), /synthetic-app-key/)
     assert.equal((parse(decrypt(f.config.secretKey, String(row.xingchen))) as JsonObject).apiKey, 'synthetic-app-key')
-    assert.deepEqual(f.apis.get(original.id), original)
+    assert.deepEqual(f.apis.get(DEFAULT_TENANT, original.id), original)
   } finally { await f.close() }
 })
 
@@ -123,26 +125,26 @@ test('identity profiles expose reusable fields, but each API extracts only the o
   const f = fixture()
   try {
     const { auth, platform } = profiles(f)
-    const source = f.sources.save(undefined, { name: 'unused', host: '127.0.0.1', port: 1, database: 'unused', username: 'unused', password: 'unused' })
-    const sql = f.apis.save(undefined, { name: 'SQL', code: 'sql', path: '/open/sql', mode: 'REALTIME', datasourceId: source.id,
+    const source = f.sources.save(DEFAULT_TENANT, undefined, { name: 'unused', host: '127.0.0.1', port: 1, database: 'unused', username: 'unused', password: 'unused' })
+    const sql = f.apis.save(DEFAULT_TENANT, undefined, { name: 'SQL', code: 'sql', path: '/open/sql', mode: 'REALTIME', datasourceId: source.id,
       auth: 'EXTERNAL', accessPolicy: { enabled: false }, authConnectionId: auth.id, sql: 'SELECT :_auth_staff AS staff' })
     assert.deepEqual(f.apis.identityConfig(sql)!.bindings.map(binding => binding.name), ['_auth_staff'])
-    const agent = f.apis.save(undefined, apiDefinition(auth.id, platform.id))
+    const agent = f.apis.save(DEFAULT_TENANT, undefined, apiDefinition(auth.id, platform.id))
     assert.deepEqual(f.apis.identityConfig(agent)!.bindings.map(binding => binding.name), ['_auth_staff'])
-    const manual = f.apis.save(undefined, { name: 'Local', code: 'local', path: '/open/local', mode: 'MANUAL',
+    const manual = f.apis.save(DEFAULT_TENANT, undefined, { name: 'Local', code: 'local', path: '/open/local', mode: 'MANUAL',
       auth: 'EXTERNAL', accessPolicy: { enabled: false }, authConnectionId: auth.id, fields: [{ name: 'id', type: 'string' }] })
     assert.deepEqual(f.apis.identityConfig(manual)!.bindings, [])
     const snapshot = { name: 'Snapshot', code: 'snapshot', path: '/open/snapshot', mode: 'SNAPSHOT', datasourceId: source.id,
       auth: 'EXTERNAL', accessPolicy: { enabled: false }, authConnectionId: auth.id, sql: "SELECT 'one' AS id", keyFields: ['id'], cron: '0 0 * * * *' }
-    assert.deepEqual(f.apis.identityConfig(f.apis.save(undefined, snapshot))!.bindings, [])
-    assert.throws(() => f.apis.validate({ ...snapshot, sql: 'SELECT :_auth_staff AS id' }), /不能包含参数/,
+    assert.deepEqual(f.apis.identityConfig(f.apis.save(DEFAULT_TENANT, undefined, snapshot))!.bindings, [])
+    assert.throws(() => f.apis.validate(DEFAULT_TENANT, { ...snapshot, sql: 'SELECT :_auth_staff AS id' }), /不能包含参数/,
       'background synchronization has no caller identity even when the published API uses shared authentication')
-    assert.throws(() => f.apis.save(undefined, { name: 'Bad SQL', code: 'bad', path: '/open/bad', mode: 'REALTIME', datasourceId: source.id,
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { name: 'Bad SQL', code: 'bad', path: '/open/bad', mode: 'REALTIME', datasourceId: source.id,
       auth: 'EXTERNAL', accessPolicy: { enabled: false }, authConnectionId: auth.id, sql: 'SELECT :_auth_missing AS staff' }), /未定义/)
-    assert.throws(() => f.apis.connections.save(auth.id, { ...asJson(auth), config: { ...authSettings(), bindings: [] } }), status(409))
-    const initial = f.apis.connections.list().length
-    assert.throws(() => f.apis.save(undefined, { ...apiDefinition(auth.id, platform.id), authConnectionId: null, externalAuth: authSettings('http://new.example.invalid/verify') }), status(409))
-    assert.equal(f.apis.connections.list().length, initial, 'conflicting API save must roll back auto-created profile')
+    assert.throws(() => f.apis.connections.save(DEFAULT_TENANT, auth.id, { ...asJson(auth), config: { ...authSettings(), bindings: [] } }), status(409))
+    const initial = f.apis.connections.list(DEFAULT_TENANT).length
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...apiDefinition(auth.id, platform.id), authConnectionId: null, externalAuth: authSettings('http://new.example.invalid/verify') }), status(409))
+    assert.equal(f.apis.connections.list(DEFAULT_TENANT).length, initial, 'conflicting API save must roll back auto-created profile')
   } finally { await f.close() }
 })
 
@@ -172,12 +174,12 @@ test('HTTP runtime uses shared identity and platform changes for all APIs, with 
   const f = fixture()
   try {
     const { auth, platform } = profiles(f, url)
-    for (const suffix of ['one', 'two']) f.apis.save(undefined, apiDefinition(auth.id, platform.id, suffix))
+    for (const suffix of ['one', 'two']) f.apis.save(DEFAULT_TENANT, undefined, apiDefinition(auth.id, platform.id, suffix))
     for (const path of ['/admin/connections', `/admin/connections/${auth.id}`]) assert.equal((await f.app.request(path)).status, 401)
     const invoke = (suffix: string) => f.app.request('/open/' + suffix, { method: 'POST', headers: { Authorization: 'Bearer synthetic-user-token', 'Content-Type': 'application/json' }, body: '{"q":"test"}' })
     assert.equal((await invoke('one')).status, 200)
-    f.apis.connections.save(auth.id, { ...asJson(auth), config: { ...authSettings(url + '/identity-v2'), bindings: [{ name: '_auth_staff', path: 'staff', type: 'string' }] } })
-    f.apis.connections.save(platform.id, { ...asJson(platform), config: { baseUrl: url + '/new/v1' } })
+    f.apis.connections.save(DEFAULT_TENANT, auth.id, { ...asJson(auth), config: { ...authSettings(url + '/identity-v2'), bindings: [{ name: '_auth_staff', path: 'staff', type: 'string' }] } })
+    f.apis.connections.save(DEFAULT_TENANT, platform.id, { ...asJson(platform), config: { baseUrl: url + '/new/v1' } })
     for (const suffix of ['one', 'two']) assert.equal((await invoke(suffix)).status, 200)
     assert.deepEqual(calls, ['/identity', '/v1/chat-messages/synthetic-app', '/identity-v2', '/new/v1/chat-messages/synthetic-app', '/identity-v2', '/new/v1/chat-messages/synthetic-app'])
     await f.auth.bootstrap()
@@ -211,19 +213,19 @@ test('legacy verifier migration merges compatible field subsets and keeps confli
       [{ name: '_auth_staff', path: 'employee.code', type: 'string' }],
     ]
     const ids = bindings.map((fields, index) => {
-      const api = f.apis.save(undefined, { name: `Legacy ${index}`, code: `legacy_${index}`, path: `/open/legacy-${index}`,
+      const api = f.apis.save(DEFAULT_TENANT, undefined, { name: `Legacy ${index}`, code: `legacy_${index}`, path: `/open/legacy-${index}`,
         mode: 'MANUAL', auth: 'PUBLIC', fields: [{ name: 'id', type: 'string' }] })
       f.db.prepare("UPDATE api SET auth = 'EXTERNAL', external_auth = ? WHERE id = ?")
         .run(encrypt(f.config.secretKey, stringify({ ...authSettings(), bindings: fields })), api.id)
       return api.id
     })
     f.apis.connections.migrateLegacy()
-    const [staff, tenant, conflicting] = ids.map(id => f.apis.get(id))
+    const [staff, tenant, conflicting] = ids.map(id => f.apis.get(DEFAULT_TENANT, id))
     assert.equal(staff.authConnectionId, tenant.authConnectionId)
     assert.notEqual(staff.authConnectionId, conflicting.authConnectionId)
     assert.deepEqual(staff.externalAuth!.bindings.map(field => field.name), ['_auth_staff', '_auth_tenant'])
     assert.equal(conflicting.externalAuth!.bindings[0].path, 'employee.code')
-    assert.equal(f.apis.connections.list().length, 2)
+    assert.equal(f.apis.connections.list(DEFAULT_TENANT).length, 2)
   } finally { await f.close() }
 })
 
@@ -239,12 +241,13 @@ test('v1.1 databases migrate atomically, deduplicate shared settings and preserv
       const original = { ...apiDefinition(1, 1, suffix), authConnectionId: null, xingchenConnectionId: null,
         externalAuth: { ...authSettings(), bindings: [{ name: '_auth_staff', path: 'staff', type: 'string' }] },
         xingchen: { ...appSettings(), appId: 'app-' + suffix, baseUrl: 'https://old-platform.example.invalid/v1' } }
-      const api = apis.save(undefined, original)
+      const api = apis.save(DEFAULT_TENANT, undefined, original)
       originalIds.push(api.id)
       db.prepare('UPDATE api SET external_auth = ?, xingchen = ?, auth_connection_id = NULL, xingchen_connection_id = NULL WHERE id = ?')
         .run(encrypt(config.secretKey, stringify(api.externalAuth)), encrypt(config.secretKey, stringify(api.xingchen)), api.id)
     }
     // Recreate the authoritative v1.1 schema boundary before opening with the new migration.
+    undoTenants(db)
     db.exec(`DROP TRIGGER api_key_access_delete; DROP TRIGGER api_key_access_auth; DROP TABLE api_key_access;
       DROP TABLE api_project; DROP TABLE project; ALTER TABLE api DROP COLUMN project_version;
       DROP INDEX api_auth_connection; DROP INDEX api_xingchen_connection;
@@ -254,8 +257,8 @@ test('v1.1 databases migrate atomically, deduplicate shared settings and preserv
       DROP TABLE connection; ALTER TABLE api DROP COLUMN access_policy; DROP TABLE staff_directory; DROP TABLE staff_member; DROP TABLE directory_sync; DROP TABLE api_row_filter; ALTER TABLE api DROP COLUMN row_generation; ALTER TABLE api DROP COLUMN row_filters; ALTER TABLE admin DROP COLUMN created_at; ALTER TABLE admin DROP COLUMN last_login_at; DROP TABLE audit_log; PRAGMA user_version = 6;`)
     await sources.closeAll(); db.close()
     db = openDb(config.dbFile); sources = new Sources(db, config); apis = new Apis(db, sources, config)
-    assert.equal(apis.connections.list().length, 2)
-    const first = apis.get(originalIds[0]), second = apis.get(originalIds[1])
+    assert.equal(apis.connections.list(DEFAULT_TENANT).length, 2)
+    const first = apis.get(DEFAULT_TENANT, originalIds[0]), second = apis.get(DEFAULT_TENANT, originalIds[1])
     assert.equal(first.authConnectionId, second.authConnectionId)
     assert.equal(first.xingchenConnectionId, second.xingchenConnectionId)
     assert.equal(first.xingchen!.appId, 'app-one')
@@ -265,14 +268,14 @@ test('v1.1 databases migrate atomically, deduplicate shared settings and preserv
     assert.equal(first.enabled, true)
     const version = first.version
     apis.connections.migrateLegacy()
-    assert.equal(apis.get(first.id).version, version)
-    assert.equal(apis.connections.list().length, 2)
+    assert.equal(apis.get(DEFAULT_TENANT, first.id).version, version)
+    assert.equal(apis.connections.list(DEFAULT_TENANT).length, 2)
     // The next migration failure rolls back every row, not just the failing one.
     db.prepare('UPDATE api SET external_auth = ?, auth_connection_id = NULL WHERE id = ?').run(encrypt(config.secretKey, stringify(authSettings('https://new-identity.example.invalid'))), first.id)
     db.prepare('UPDATE api SET external_auth = ?, auth_connection_id = NULL WHERE id = ?').run(encrypt(config.secretKey, '{}'), second.id)
-    const count = apis.connections.list().length
+    const count = apis.connections.list(DEFAULT_TENANT).length
     assert.throws(() => apis.connections.migrateLegacy(), status(400))
-    assert.equal(apis.connections.list().length, count)
+    assert.equal(apis.connections.list(DEFAULT_TENANT).length, count)
     assert.equal(db.prepare('SELECT count(*) AS n FROM api WHERE external_auth IS NOT NULL').get()!.n, 2)
   } finally { apis.stopSchedules(); await sources.closeAll(); db.close(); rmSync(dir, { recursive: true, force: true }) }
 })

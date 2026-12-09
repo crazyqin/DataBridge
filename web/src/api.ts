@@ -1,5 +1,17 @@
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { reactive } from 'vue'
 import { createRequestTrace, type RequestTrace } from './request-trace'
+
+export type TenantRole = 'ADMIN' | 'MEMBER'
+export interface TenantRef { id: number; code: string; name: string; status: 'ACTIVE' | 'DISABLED'; role: TenantRole }
+export interface Account { username: string; platformAdmin: boolean; tenants: TenantRef[] }
+/** The tenant whose API paths need no /open/{code}/ prefix. */
+export const DEFAULT_TENANT = 1
+
+/** The signed-in account and the tenant the pages work in; every /admin request names that tenant. */
+export const session = reactive<{ account?: Account; tenant?: TenantRef }>({})
+/** The part of a new API path the tenant fixes. */
+export const pathPrefix = () => session.tenant && session.tenant.id !== DEFAULT_TENANT ? `/open/${session.tenant.code}/` : '/open/'
 export interface DepartmentScope { path: (string | null)[]; descendants: boolean }
 export interface AccessRule { staffNos: string[]; departments: DepartmentScope[]; employmentUnified: string[]; employmentLocal: string[]; posts: string[] }
 export interface AccessPolicy { enabled: boolean; staffBinding: string; allow: AccessRule[]; deny: AccessRule[] }
@@ -96,6 +108,8 @@ export interface DataSkillConfig {
 }
 export interface ConnectionSummary {
   id: number; kind: ConnectionKind; name: string; version: number; createdAt: string; updatedAt: string
+  /** shared: every tenant may use it; owned: it belongs to the current tenant rather than being shared by another. */
+  shared: boolean; owned: boolean; usedByOtherTenants: number
   usedBy: { id: number; name: string }[]; bindings: ExternalAuthConfig['bindings']; inputHeader: string; inputPrefix: string
   usedByConnections: { id: number; name: string }[]; activeIntegration: boolean
 }
@@ -139,7 +153,8 @@ interface Options { method?: string; body?: unknown; rawBody?: string; silent?: 
 export async function request<T = unknown>(path: string, options: Options = {}): Promise<T> {
   const { method = 'GET', body, rawBody, silent = false } = options
   const payload = rawBody ?? (body === undefined ? undefined : JSON.stringify(body))
-  const headers = { 'X-Requested-With': 'DataBridge', ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }), ...options.headers }
+  const tenant: Record<string, string> = session.tenant && path.startsWith('/admin/') ? { 'X-DataBridge-Tenant': session.tenant.code } : {}
+  const headers = { 'X-Requested-With': 'DataBridge', ...tenant, ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }), ...options.headers }
   const recorder = options.onTrace ? createRequestTrace(method, new URL(path, window.location.href).toString(), headers, payload) : undefined
   if (recorder) options.onTrace?.({ ...recorder.trace })
   let failure: unknown

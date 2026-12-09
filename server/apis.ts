@@ -3,6 +3,7 @@ import { Cron } from 'croner'
 import { Connections } from './connections.ts'
 import { Projects } from './projects.ts'
 import { Directory } from './directory.ts'
+import { Tenants } from './tenants.ts'
 import { validatePolicy, type AccessPolicy } from './access.ts'
 import { decrypt, encrypt, type Config } from './config.ts'
 import { now, transaction, type Db } from './db.ts'
@@ -25,6 +26,7 @@ export type Mode = (typeof MODES)[number]
 export interface Api {
   accessPolicy: AccessPolicy
   id: number
+  tenantId: number
   name: string
   code: string
   projectIds: number[]
@@ -73,7 +75,7 @@ function storedRows(result: OpenResult): Row[] {
 interface ApiRow {
   access_policy: string
   project_version: number
-  id: number; name: string; code: string; path: string; method: Api['method']; auth: Api['auth']; user_agents: string
+  id: number; tenant_id: number; name: string; code: string; path: string; method: Api['method']; auth: Api['auth']; user_agents: string
   external_auth: string | null; xingchen: string | null; auth_connection_id: number | null; xingchen_connection_id: number | null
   mode: Mode; datasource_id: number | null; sql_text: string | null; params: string; fields: string; filters: string
   key_fields: string; cron: string | null; cron_timezone: string | null; allow_empty: number; timeout_seconds: number; max_rows: number; enabled: number
@@ -82,12 +84,12 @@ interface ApiRow {
 }
 
 const toApi = (row: ApiRow, config: Config, connections: Connections, projects: Projects): Api => {
-  const auth = row.auth_connection_id ? connections.get(row.auth_connection_id, 'EXTERNAL_AUTH') : null
-  const platform = row.xingchen_connection_id ? connections.get(row.xingchen_connection_id, 'XINGCHEN') : null
+  const auth = row.auth_connection_id ? connections.load(row.auth_connection_id, 'EXTERNAL_AUTH') : null
+  const platform = row.xingchen_connection_id ? connections.load(row.xingchen_connection_id, 'XINGCHEN') : null
   const application = row.xingchen ? parse(decrypt(config.secretKey, row.xingchen)) as unknown as XingchenConfig : null
   return ({
   accessPolicy: JSON.parse(row.access_policy),
-  id: row.id, name: row.name, code: row.code, path: row.path, method: row.method, auth: row.auth,
+  id: row.id, tenantId: row.tenant_id, name: row.name, code: row.code, path: row.path, method: row.method, auth: row.auth,
   projectIds: projects.idsForApi(row.id), projectVersion: row.project_version,
   authConnectionId: row.auth_connection_id, xingchenConnectionId: row.xingchen_connection_id,
   authConnectionName: auth?.name ?? null, xingchenConnectionName: platform?.name ?? null,
@@ -146,8 +148,10 @@ export class Apis {
   readonly directory: Directory
   readonly connections: Connections
   readonly projects: Projects
+  readonly tenants: Tenants
   private readonly jobs = new Map<number, Cron>()
   private readonly syncing = new Set<number>()
+  private readonly purging = new Set<number>()
   /** Snapshot filter indexes being rebuilt after a filter change; a sync cancels the rebuild and writes its own. */
   private readonly rebuilding = new Map<number, { cancelled: boolean; done: Promise<void> }>()
   private readonly store: RowStore
@@ -161,6 +165,7 @@ export class Apis {
     this.config = config
     this.connections = new Connections(db, config)
     this.projects = new Projects(db)
+    this.tenants = new Tenants(db)
     this.directory = new Directory(db, sources, config)
     this.store = new RowStore(db, config.dbFile)
     this.connections.migrateLegacy()
@@ -168,18 +173,29 @@ export class Apis {
 
   // ---- configuration ----
 
-  list(): Api[] {
-    return (this.db.prepare('SELECT * FROM api ORDER BY id DESC').all() as unknown as ApiRow[]).map(row => this.withSchedule(toApi(row, this.config, this.connections, this.projects)))
+  list(tenantId: number): Api[] {
+    return (this.db.prepare('SELECT * FROM api WHERE tenant_id = ? ORDER BY id DESC').all(tenantId) as unknown as ApiRow[])
+      .map(row => this.withSchedule(toApi(row, this.config, this.connections, this.projects)))
   }
 
-  get(id: number): Api {
+  /** An API of the tenant; another tenant's is reported as missing. */
+  get(tenantId: number, id: number): Api {
+    const api = this.load(id)
+    if (api.tenantId !== tenantId) throw notFound('API 不存在')
+    return api
+  }
+
+  /** Any tenant's API, for the scheduler and for work on an API whose tenant was already checked. */
+  private load(id: number): Api {
     const row = this.db.prepare('SELECT * FROM api WHERE id = ?').get(id) as ApiRow | undefined
     if (!row) throw notFound('API 不存在')
     return this.withSchedule(toApi(row, this.config, this.connections, this.projects))
   }
 
+  /** Paths are unique across tenants, so the path alone finds the API and with it the tenant. */
   findOpen(path: string, method: string): Api | undefined {
-    const row = this.db.prepare('SELECT * FROM api WHERE path = ? AND method = ? AND enabled = 1').get(path, method) as ApiRow | undefined
+    const row = this.db.prepare(`SELECT api.* FROM api JOIN tenant ON tenant.id = api.tenant_id AND tenant.status = 'ACTIVE'
+      WHERE path = ? AND method = ? AND enabled = 1`).get(path, method) as ApiRow | undefined
     return row && toApi(row, this.config, this.connections, this.projects)
   }
 
@@ -190,8 +206,8 @@ export class Apis {
       : api
   }
 
-  syncHistory(id: number, before?: number) {
-    const api = this.get(id)
+  syncHistory(tenantId: number, id: number, before?: number) {
+    const api = this.get(tenantId, id)
     if (api.mode !== 'SNAPSHOT') throw bad('只有定时同步模式的 API 有同步记录')
     const limit = 50
     const items = this.db.prepare(`SELECT id, started_at AS startedAt, finished_at AS finishedAt,
@@ -210,7 +226,7 @@ export class Apis {
   }
 
   /** Validates a submitted configuration; the result is what gets stored. */
-  validate(input: JsonObject) {
+  validate(tenantId: number, input: JsonObject) {
     const mode = choice(input, 'mode', '数据模式', MODES)
     const sourced = mode === 'REALTIME' || mode === 'SNAPSHOT'
     const parameters = mode === 'REALTIME' || mode === 'XINGCHEN'
@@ -225,7 +241,7 @@ export class Apis {
       method: choice(input, 'method', '请求方式', ['GET', 'POST'] as const, 'GET'),
       auth: choice(input, 'auth', '访问方式', ['API_KEY', 'PUBLIC', 'EXTERNAL'] as const, 'API_KEY'),
       authConnectionId, xingchenConnectionId,
-      externalAuth: input.auth === 'EXTERNAL' ? authConnectionId ? this.connections.auth(authConnectionId) : validateExternalAuth(input.externalAuth) : null,
+      externalAuth: input.auth === 'EXTERNAL' ? authConnectionId ? this.connections.auth(tenantId, authConnectionId) : validateExternalAuth(input.externalAuth) : null,
       userAgents: userAgentRules(input),
       mode,
       datasourceId: sourced ? integer(input, 'datasourceId', '数据源', 1, Number.MAX_SAFE_INTEGER) : null,
@@ -243,14 +259,14 @@ export class Apis {
       enabled: flag(input, 'enabled', '启用状态', false),
     }
     if (mode === 'XINGCHEN' && values.auth !== 'EXTERNAL') throw bad('星辰转发必须使用外部身份验证获取工号')
-    const xingchenInput = xingchenConnectionId ? { ...(isObject(input.xingchen) ? input.xingchen : {}), ...this.connections.platform(xingchenConnectionId) } : input.xingchen
+    const xingchenInput = xingchenConnectionId ? { ...(isObject(input.xingchen) ? input.xingchen : {}), ...this.connections.platform(tenantId, xingchenConnectionId) } : input.xingchen
     const xingchen = mode === 'XINGCHEN' ? validateXingchen(xingchenInput, values.params, values.externalAuth) : null
     const authBindings = values.externalAuth?.bindings ?? []
     if (authBindings.length && !parameters && !authConnectionId && !(isObject(input.accessPolicy) && input.accessPolicy.enabled)) throw bad('身份参数映射只支持实时查询或星辰转发；其他模式可仅验证身份')
     if (values.auth === 'EXTERNAL' && values.params.some(param => param.name.startsWith(AUTH_PARAM_PREFIX))) {
       throw bad(`${AUTH_PARAM_PREFIX} 开头的参数由外部身份验证提供，不能声明为请求参数`)
     }
-    if (values.datasourceId !== null) this.sources.get(values.datasourceId)
+    if (values.datasourceId !== null) this.sources.get(tenantId, values.datasourceId)
     if (values.sql !== null) {
       const { names: used } = parseSql(values.sql)
       const declared = [...values.params, ...(mode === 'REALTIME' ? authBindings : [])].map(param => param.name)
@@ -282,22 +298,24 @@ export class Apis {
     if (accessPolicy.enabled) {
       if (!authBindings.some(binding => binding.name === accessPolicy.staffBinding && binding.type === 'string')) throw bad('人员授权必须选择 string 类型的工号映射')
       if (xingchen && xingchen.staffCodeBinding !== accessPolicy.staffBinding) throw bad('星辰转发与人员授权必须使用同一个工号映射')
-      if (values.enabled && !this.directory.get().snapshotVersion) throw bad('请先成功同步人员目录，再启用人员授权接口')
+      if (values.enabled && !this.directory.get(tenantId).snapshotVersion) throw bad('请先成功同步人员目录，再启用人员授权接口')
     }
     return { ...values, xingchen, accessPolicy }
   }
 
-  save(id: number | undefined, input: JsonObject): Api {
-    const v = this.validate({ ...input, accessPolicy: input.accessPolicy ?? (id !== undefined
-      ? this.get(id).accessPolicy as unknown as Json : { enabled: input.auth === 'EXTERNAL' }) })
+  save(tenantId: number, id: number | undefined, input: JsonObject): Api {
+    const existing = id === undefined ? undefined : this.get(tenantId, id)
+    const v = this.validate(tenantId, { ...input, accessPolicy: input.accessPolicy ?? (existing
+      ? existing.accessPolicy as unknown as Json : { enabled: input.auth === 'EXTERNAL' }) })
+    this.tenants.checkPath(tenantId, v.path)
     const time = now()
     let rows: 'cleared' | 'stale' | undefined
     const saved = transaction(this.db, () => {
       if (id !== undefined) {
-        if (this.get(id).version !== integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)) throw conflict('API 配置已被修改，请刷新后再保存')
+        if (this.load(id).version !== integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)) throw conflict('API 配置已被修改，请刷新后再保存')
       }
-      const authId = v.externalAuth ? v.authConnectionId ?? this.connections.reuse('EXTERNAL_AUTH', v.externalAuth) : null
-      const platformId = v.xingchen ? v.xingchenConnectionId ?? this.connections.reuse('XINGCHEN', { baseUrl: v.xingchen.baseUrl }) : null
+      const authId = v.externalAuth ? v.authConnectionId ?? this.connections.reuse(tenantId, 'EXTERNAL_AUTH', v.externalAuth) : null
+      const platformId = v.xingchen ? v.xingchenConnectionId ?? this.connections.reuse(tenantId, 'XINGCHEN', { baseUrl: v.xingchen.baseUrl }) : null
       const application = v.xingchen ? (({ baseUrl: _baseUrl, ...app }) => app)(v.xingchen) : null
       const columns = [v.name, v.code, v.path, v.method, v.auth, stringify(v.userAgents), v.mode, v.datasourceId, v.sql,
         stringify(v.params), stringify(v.fields), stringify(v.filters), stringify(v.keyFields), v.cron, v.cronTimezone, v.allowEmpty ? 1 : 0,
@@ -309,18 +327,18 @@ export class Apis {
       }
       if (id === undefined) {
         const result = this.db.prepare(`INSERT INTO api (name, code, path, method, auth, user_agents, mode, datasource_id, sql_text,
-          params, fields, filters, key_fields, cron, cron_timezone, allow_empty, timeout_seconds, max_rows, enabled, external_auth, xingchen, auth_connection_id, xingchen_connection_id, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...columns, time, time)
+          params, fields, filters, key_fields, cron, cron_timezone, allow_empty, timeout_seconds, max_rows, enabled, external_auth, xingchen, auth_connection_id, xingchen_connection_id, created_at, updated_at, tenant_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...columns, time, time, tenantId)
         const apiId = Number(result.lastInsertRowid)
         this.db.prepare('UPDATE api SET access_policy = ?, row_filters = ? WHERE id = ?')
           .run(JSON.stringify(v.accessPolicy), filterSignature(v.fields, v.filters), apiId)
-        if (input.projectIds !== undefined) this.projects.assign(apiId, input.projectIds)
+        if (input.projectIds !== undefined) this.projects.assign(tenantId, apiId, input.projectIds)
         return apiId
       }
       const version = integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
-      const current = this.get(id)
+      const current = this.load(id)
       if (current.version !== version) throw conflict('API 配置已被修改，请刷新后再保存')
-      if (input.projectIds !== undefined) this.projects.assign(id, input.projectIds, integer(input, 'projectVersion', '项目归类版本', 1, Number.MAX_SAFE_INTEGER))
+      if (input.projectIds !== undefined) this.projects.assign(tenantId, id, input.projectIds, integer(input, 'projectVersion', '项目归类版本', 1, Number.MAX_SAFE_INTEGER))
       this.db.prepare(`UPDATE api SET name = ?, code = ?, path = ?, method = ?, auth = ?, user_agents = ?, mode = ?,
         datasource_id = ?, sql_text = ?, params = ?, fields = ?, filters = ?, key_fields = ?, cron = ?, cron_timezone = ?, allow_empty = ?,
         timeout_seconds = ?, max_rows = ?, enabled = ?, external_auth = ?, xingchen = ?, auth_connection_id = ?, xingchen_connection_id = ?, version = version + 1, updated_at = ? WHERE id = ?`).run(...columns, time, id)
@@ -345,7 +363,7 @@ export class Apis {
     this.schedule(saved)
     if (rows === 'cleared') this.store.collect(saved)
     if (rows === 'stale') this.ensureIndex(saved)
-    return this.get(saved)
+    return this.load(saved)
   }
 
   /** Re-validates stored manual rows against changed fields; a row that no longer fits aborts the save. */
@@ -365,31 +383,32 @@ export class Apis {
     })
   }
 
-  setEnabled(id: number, enabled: boolean): Api {
-    const current = this.get(id)
-    if (enabled) this.validate({ ...current, enabled } as unknown as JsonObject)
+  setEnabled(tenantId: number, id: number, enabled: boolean): Api {
+    const current = this.get(tenantId, id)
+    if (enabled) this.validate(tenantId, { ...current, enabled } as unknown as JsonObject)
     this.db.prepare('UPDATE api SET enabled = ?, version = version + 1, updated_at = ? WHERE id = ?').run(enabled ? 1 : 0, now(), id)
     this.schedule(id)
-    return this.get(id)
+    return this.load(id)
   }
 
   /** Copies configuration into a disabled API; save creates fresh metadata and no stored data. */
-  copy(id: number): Api {
-    const original = this.get(id)
+  copy(tenantId: number, id: number): Api {
+    const original = this.get(tenantId, id)
     for (let index = 1; ; index++) {
       const suffix = index === 1 ? '_copy' : `_copy_${index}`
       const label = index === 1 ? '（副本）' : `（副本 ${index}）`
       const code = original.code.slice(0, 100 - suffix.length) + suffix
       const path = original.path.slice(0, 300 - suffix.length) + suffix
       const name = original.name.slice(0, 100 - label.length) + label
-      if (this.db.prepare('SELECT 1 FROM api WHERE code = ? OR (path = ? AND method = ?) OR name = ?')
-        .get(code, path, original.method, name)) continue
-      return this.save(undefined, { ...original, name, code, path, enabled: false } as unknown as JsonObject)
+      // Codes and paths are unique across tenants; names only matter within the tenant.
+      if (this.db.prepare('SELECT 1 FROM api WHERE code = ? OR (path = ? AND method = ?) OR (name = ? AND tenant_id = ?)')
+        .get(code, path, original.method, name, tenantId)) continue
+      return this.save(tenantId, undefined, { ...original, name, code, path, enabled: false } as unknown as JsonObject)
     }
   }
 
-  remove(id: number) {
-    this.get(id)
+  remove(tenantId: number, id: number) {
+    this.get(tenantId, id)
     this.db.prepare('DELETE FROM api WHERE id = ?').run(id)
     this.schedule(id)
   }
@@ -404,12 +423,63 @@ export class Apis {
       this.schedule(id)
     }
     this.prepareRows()
+    // A restart interrupted these deletions.
+    for (const { id } of this.db.prepare("SELECT id FROM tenant WHERE status = 'DELETING'").all() as { id: number }[]) void this.purgeTenant(id)
   }
 
   stopSchedules() {
     this.directory.stop()
     for (const job of this.jobs.values()) job.stop()
     this.jobs.clear()
+  }
+
+  // ---- tenants ----
+
+  /** Changes a tenant's status together with its scheduled snapshot and directory syncs. */
+  setTenantStatus(tenantId: number, status: 'ACTIVE' | 'DISABLED') {
+    const tenant = this.tenants.setStatus(tenantId, status)
+    for (const { id } of this.db.prepare('SELECT id FROM api WHERE tenant_id = ?').all(tenantId) as { id: number }[]) this.schedule(id)
+    this.directory.schedule(tenantId)
+    return tenant
+  }
+
+  /** A disabled tenant disappears at once; its data is removed in the background. The promise settles when it is gone. */
+  deleteTenant(tenantId: number): Promise<void> {
+    if (this.connections.sharedInUse(tenantId)) throw conflict('其他租户正在使用该租户共享的连接，请先让它们更换连接')
+    this.tenants.markDeleting(tenantId)
+    return this.purgeTenant(tenantId)
+  }
+
+  /** Stored rows go in short transactions, as when old generations are removed, so calls are not held up. */
+  private async purgeTenant(tenantId: number) {
+    if (this.purging.has(tenantId)) return
+    this.purging.add(tenantId)
+    try {
+      const rows = this.db.prepare('DELETE FROM api_row WHERE rowid IN (SELECT rowid FROM api_row WHERE api_id = ? LIMIT 2000)')
+      const keys = this.db.prepare(`DELETE FROM api_row_filter WHERE (api_id, generation, name, value, row_key) IN (
+        SELECT api_id, generation, name, value, row_key FROM api_row_filter WHERE api_id = ? LIMIT 4000)`)
+      for (const { id } of this.db.prepare('SELECT id FROM api WHERE tenant_id = ?').all(tenantId) as { id: number }[]) {
+        await this.stopRebuild(id)
+        // A sync started before the tenant was disabled finishes or fails first.
+        while (this.syncing.has(id) || this.store.writing(id)) await new Promise(resolve => setTimeout(resolve, 200))
+        while (!this.store.closed && Number(rows.run(id).changes) + Number(keys.run(id).changes) > 0) await pause()
+        if (this.store.closed) return
+        this.db.prepare('DELETE FROM api WHERE id = ?').run(id)
+      }
+      const sources = this.db.prepare('SELECT id FROM datasource WHERE tenant_id = ?').all(tenantId) as { id: number }[]
+      transaction(this.db, () => {
+        for (const table of ['api_key', 'connection', 'datasource', 'project', 'staff_member', 'staff_directory', 'directory_sync']) {
+          this.db.prepare(`DELETE FROM ${table} WHERE tenant_id = ?`).run(tenantId)
+        }
+        this.db.prepare('DELETE FROM tenant WHERE id = ?').run(tenantId)
+      })
+      for (const { id } of sources) this.sources.close(id)
+    } catch (error) {
+      // Tried again at the next start.
+      if (this.db.isOpen) console.error(`Deleting tenant ${tenantId} failed:`, error)
+    } finally {
+      this.purging.delete(tenantId)
+    }
   }
 
   /** Stops background row work and the row readers; call after stopSchedules when shutting down. */
@@ -422,7 +492,7 @@ export class Apis {
   private prepareRows() {
     for (const { id, mode } of this.db.prepare('SELECT id, mode FROM api').all() as { id: number; mode: Mode }[]) {
       if (mode === 'MANUAL') {
-        const api = this.get(id)
+        const api = this.load(id)
         if (!this.store.indexed(api)) transaction(this.db, () => this.store.reindexInPlace(api))
       }
       if (mode === 'SNAPSHOT') this.ensureIndex(id)
@@ -434,11 +504,13 @@ export class Apis {
   private schedule(id: number) {
     this.jobs.get(id)?.stop()
     this.jobs.delete(id)
-    const row = this.db.prepare('SELECT * FROM api WHERE id = ?').get(id) as ApiRow | undefined
+    // A tenant that is not active has no scheduled syncs.
+    const row = this.db.prepare(`SELECT api.* FROM api JOIN tenant ON tenant.id = api.tenant_id AND tenant.status = 'ACTIVE'
+      WHERE api.id = ?`).get(id) as ApiRow | undefined
     if (!row || row.mode !== 'SNAPSHOT' || row.enabled !== 1 || !row.cron) return
     const version = row.version
     this.jobs.set(id, new Cron(row.cron, { timezone: row.cron_timezone || this.config.timezone, protect: true }, async () => {
-      await this.sync(id, version).catch(() => {}) // the failure is recorded on the API
+      await this.runSync(id, version).catch(() => {}) // the failure is recorded on the API
     }))
   }
 
@@ -450,13 +522,18 @@ export class Apis {
    * The new rows are written as a separate generation in short transactions and switched in at the end,
    * so calls keep reading the previous snapshot meanwhile and are never held up by a large write.
    */
-  async sync(id: number, scheduledVersion?: number): Promise<{ count: number }> {
+  async sync(tenantId: number, id: number, scheduledVersion?: number): Promise<{ count: number }> {
+    this.get(tenantId, id)
+    return this.runSync(id, scheduledVersion)
+  }
+
+  private async runSync(id: number, scheduledVersion?: number): Promise<{ count: number }> {
     if (this.syncing.has(id)) throw conflict('该 API 正在同步，请稍后再试')
     this.syncing.add(id)
     let api: Api | undefined
     let currentLogId: number | undefined
     try {
-      api = this.get(id)
+      api = this.load(id)
       if (api.mode !== 'SNAPSHOT') throw bad('只有定时同步模式的 API 可以同步')
       if (scheduledVersion !== undefined && (api.version !== scheduledVersion || !api.enabled)) return { count: 0 }
       const logId = Number(this.db.prepare(`INSERT INTO sync_log (api_id, started_at, trigger, status)
@@ -493,7 +570,7 @@ export class Apis {
       const remark = this.db.prepare('SELECT remark FROM api_row WHERE api_id = ? AND generation = ? AND row_key = ?')
       // Rows are written in key order (see RowStore.write).
       const generation = await this.store.write(expected, keys, values, () => {
-        if (this.get(id).version !== expected.version) throw conflict('同步期间 API 配置已变更，快照未更新')
+        if (this.load(id).version !== expected.version) throw conflict('同步期间 API 配置已变更，快照未更新')
       }, (generation, start, end) => {
         for (let k = start; k < end; k++) {
           const index = order[k]
@@ -506,11 +583,11 @@ export class Apis {
       })
       try {
         transaction(this.db, () => {
-          const current = this.get(id)
+          const current = this.load(id)
           if (current.version !== expected.version || (scheduledVersion !== undefined && !current.enabled)) {
             throw conflict('同步期间 API 配置已变更，快照未更新')
           }
-          if (this.sources.get(source.id).version !== source.version) throw conflict('同步期间数据源配置已变更，快照未更新')
+          if (this.sources.load(source.id).version !== source.version) throw conflict('同步期间数据源配置已变更，快照未更新')
           this.store.switchTo(expected, generation)
           const finished = now()
           this.db.prepare("UPDATE api SET sync_at = ?, sync_status = 'SUCCESS', sync_count = ?, sync_error = NULL WHERE id = ?")
@@ -612,8 +689,8 @@ export class Apis {
 
   // ---- stored rows ----
 
-  async rows(id: number, page: number, pageSize: number, search = '') {
-    const api = this.get(id)
+  async rows(tenantId: number, id: number, page: number, pageSize: number, search = '') {
+    const api = this.get(tenantId, id)
     if (api.mode === 'REALTIME' || api.mode === 'XINGCHEN') throw bad('当前模式没有本地数据')
     const query = search.trim()
     if (query.length > 200) throw bad('搜索内容不能超过 200 个字符')
@@ -633,15 +710,15 @@ export class Apis {
     }))
   }
 
-  private manualApi(id: number): Api {
-    const api = this.get(id)
+  private manualApi(tenantId: number, id: number): Api {
+    const api = this.get(tenantId, id)
     if (api.mode !== 'MANUAL') throw bad('只有手工维护模式的 API 可以编辑数据')
     return api
   }
 
-  createRow(id: number, input: JsonObject) {
+  createRow(tenantId: number, id: number, input: JsonObject) {
     return transaction(this.db, () => {
-      const api = this.manualApi(id)
+      const api = this.manualApi(tenantId, id)
       const data = this.normalizeManual(api.fields, input, true)
       const key = randomUUID()
       const generation = this.store.generation(id)
@@ -653,9 +730,9 @@ export class Apis {
     })
   }
 
-  updateRow(id: number, key: string, version: number, input: JsonObject) {
+  updateRow(tenantId: number, id: number, key: string, version: number, input: JsonObject) {
     return transaction(this.db, () => {
-      const api = this.manualApi(id)
+      const api = this.manualApi(tenantId, id)
       const data = this.normalizeManual(api.fields, input, true)
       const generation = this.store.generation(id)
       const changed = this.db.prepare(`UPDATE api_row SET data = ?, version = version + 1, updated_at = ?
@@ -667,9 +744,9 @@ export class Apis {
     })
   }
 
-  deleteRow(id: number, key: string, version: number) {
+  deleteRow(tenantId: number, id: number, key: string, version: number) {
     transaction(this.db, () => {
-      const api = this.manualApi(id)
+      const api = this.manualApi(tenantId, id)
       const generation = this.store.generation(id)
       if (this.db.prepare('DELETE FROM api_row WHERE api_id = ? AND generation = ? AND row_key = ? AND version = ?')
         .run(id, generation, key, version).changes === 0) {
@@ -685,8 +762,8 @@ export class Apis {
     throw conflict('记录已被修改，请刷新后再操作')
   }
 
-  updateRemark(id: number, key: string, version: number, remark: unknown) {
-    const api = this.get(id)
+  updateRemark(tenantId: number, id: number, key: string, version: number, remark: unknown) {
+    const api = this.get(tenantId, id)
     if (api.mode === 'REALTIME' || api.mode === 'XINGCHEN') throw bad('当前模式没有本地数据')
     if (typeof remark !== 'string' || remark.length > 2000) throw bad('备注必须是 2000 个字符以内的文本')
     this.assertIdle(id)
@@ -703,9 +780,9 @@ export class Apis {
   }
 
   /** Moves one snapshot row to a 1-based position; every row then keeps an explicit order. */
-  moveRow(id: number, key: string, position: number) {
+  moveRow(tenantId: number, id: number, key: string, position: number) {
     transaction(this.db, () => {
-      if (this.get(id).mode !== 'SNAPSHOT') throw bad('只有定时同步模式的数据可以排序')
+      if (this.get(tenantId, id).mode !== 'SNAPSHOT') throw bad('只有定时同步模式的数据可以排序')
       this.assertIdle(id)
       const generation = this.store.generation(id)
       const keys = (this.db.prepare('SELECT row_key FROM api_row WHERE api_id = ? AND generation = ? ORDER BY sort IS NULL, sort, position')
@@ -719,8 +796,8 @@ export class Apis {
     })
   }
 
-  resetSort(id: number) {
-    if (this.get(id).mode !== 'SNAPSHOT') throw bad('只有定时同步模式的数据可以排序')
+  resetSort(tenantId: number, id: number) {
+    if (this.get(tenantId, id).mode !== 'SNAPSHOT') throw bad('只有定时同步模式的数据可以排序')
     this.assertIdle(id)
     this.db.prepare('UPDATE api_row SET sort = NULL WHERE api_id = ? AND generation = ?').run(id, this.store.generation(id))
   }

@@ -11,6 +11,7 @@ import { loadConfig } from '../server/config.ts'
 import { openDb } from '../server/db.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
+import { DEFAULT_TENANT } from '../server/tenants.ts'
 
 test('existing row databases gain an empty remark without losing records', () => {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-migrate-'))
@@ -23,7 +24,10 @@ test('existing row databases gain an empty remark without losing records', () =>
         hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT);
       CREATE TABLE api_row (api_id INTEGER, row_key TEXT, data TEXT, position INTEGER,
       sort INTEGER, version INTEGER DEFAULT 1, updated_at TEXT);
-      CREATE TABLE request_log (id INTEGER PRIMARY KEY); PRAGMA user_version = 1;`)
+      CREATE TABLE request_log (id INTEGER PRIMARY KEY, at TEXT, api_id INTEGER, mode TEXT);
+      CREATE TABLE datasource (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL,
+        database TEXT NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL, ssl TEXT NOT NULL, enabled INTEGER NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); PRAGMA user_version = 1;`)
     old.prepare("INSERT INTO api (id, name, auth) VALUES (1, 'old', 'PUBLIC')").run()
     old.prepare('INSERT INTO api_row (api_id, row_key, data, position, updated_at) VALUES (?, ?, ?, ?, ?)')
       .run(1, 'old', '{"name":"kept"}', 0, '2026-01-01')
@@ -65,11 +69,11 @@ test('stored search and sorting use global positions; open API pages large manua
   try {
     await auth.bootstrap()
     assert.equal((await call('POST', '/auth/login', { username: 'admin', password: 'test-password-123' })).status, 200)
-    const manual = apis.save(undefined, {
+    const manual = apis.save(DEFAULT_TENANT, undefined, {
       name: 'manual', code: 'manual', path: '/open/manual', mode: 'MANUAL', auth: 'PUBLIC', enabled: true,
       fields: [{ name: 'name', type: 'string' }], maxRows: 2,
     })
-    for (let i = 0; i < 5; i++) apis.createRow(manual.id, { name: `item-${i}` })
+    for (let i = 0; i < 5; i++) apis.createRow(DEFAULT_TENANT, manual.id, { name: `item-${i}` })
     assert.equal((await call('GET', '/open/manual')).status, 422)
     const paged = await call('GET', '/open/manual?page=2&pageSize=2')
     assert.equal(paged.status, 200)
@@ -116,21 +120,21 @@ test('stored search and sorting use global positions; open API pages large manua
       assert.equal((await page(1, 100_001)).status, 400)
     }
 
-    const collision = apis.save(undefined, {
+    const collision = apis.save(DEFAULT_TENANT, undefined, {
       name: 'collision', code: 'collision', path: '/open/collision', mode: 'MANUAL', auth: 'PUBLIC', enabled: true,
       fields: [{ name: 'page', type: 'integer' }], filters: ['page'],
     })
-    apis.createRow(collision.id, { page: 7 })
-    apis.createRow(collision.id, { page: 8 })
+    apis.createRow(DEFAULT_TENANT, collision.id, { page: 7 })
+    apis.createRow(DEFAULT_TENANT, collision.id, { page: 8 })
     const businessPage = await call('GET', '/open/collision?page=7')
     assert.deepEqual(businessPage.json.data, [{ page: 7 }])
     assert.equal(businessPage.json.meta.page, undefined)
     assert.equal((await call('GET', '/open/collision?page=7&_page=1&_pageSize=1')).json.meta.total, 1)
 
-    const source = sources.save(undefined, {
+    const source = sources.save(DEFAULT_TENANT, undefined, {
       name: 'unused', host: 'localhost', database: 'unused', username: 'unused', password: 'unused',
     })
-    const snapshot = apis.save(undefined, {
+    const snapshot = apis.save(DEFAULT_TENANT, undefined, {
       name: 'snapshot', code: 'snapshot', path: '/open/snapshot', mode: 'SNAPSHOT', datasourceId: source.id,
       sql: 'SELECT 1 AS id', keyFields: ['id'], cron: '0 0 3 * * *',
     })

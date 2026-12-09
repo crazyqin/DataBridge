@@ -17,6 +17,7 @@ import { HttpError } from '../server/errors.ts'
 import { Exports } from '../server/exports.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
+import { DEFAULT_TENANT } from '../server/tenants.ts'
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-export-test-'))
@@ -65,16 +66,16 @@ test('full export includes every table, raw credentials, exact JSON, diagnostic 
   const f = fixture()
   try {
     await f.auth.bootstrap()
-    const api = f.apis.save(undefined, { name: 'Export fixture', code: 'fixture', path: '/open/fixture', mode: 'MANUAL', auth: 'API_KEY', enabled: true,
+    const api = f.apis.save(DEFAULT_TENANT, undefined, { name: 'Export fixture', code: 'fixture', path: '/open/fixture', mode: 'MANUAL', auth: 'API_KEY', enabled: true,
       fields: [{ name: 'id', type: 'string' }, { name: 'amount', type: 'decimal' }, { name: 'quantity', type: 'integer' }] })
-    f.apis.createRow(api.id, { id: '00001', amount: JSON.rawJSON('1.10'), quantity: JSON.rawJSON('9007199254740993') })
+    f.apis.createRow(DEFAULT_TENANT, api.id, { id: '00001', amount: JSON.rawJSON('1.10'), quantity: JSON.rawJSON('9007199254740993') })
     // Snapshot queries can retain decimal scale verbatim, unlike manual-field normalization.
     f.db.prepare('UPDATE api_row SET data = ? WHERE api_id = ?').run('{"id":"00001","amount":1.10,"quantity":9007199254740993}', api.id)
-    const project = f.apis.projects.save(undefined, { name: 'Original project' })
-    f.apis.projects.changeMembers(project.id, { apiIds: [api.id], operation: 'add' })
-    const key = f.auth.createKey({ name: 'Original caller', apiIds: [api.id] })
-    f.sources.save(undefined, { name: 'External source', host: '127.0.0.1', port: 1, database: 'unused', username: 'internal-user', password: 'synthetic-original-password' })
-    f.apis.connections.save(undefined, { kind: 'EXTERNAL_AUTH', name: 'Original identity', config: {
+    const project = f.apis.projects.save(DEFAULT_TENANT, undefined, { name: 'Original project' })
+    f.apis.projects.changeMembers(DEFAULT_TENANT, project.id, { apiIds: [api.id], operation: 'add' })
+    const key = f.auth.createKey(DEFAULT_TENANT, { name: 'Original caller', apiIds: [api.id] })
+    f.sources.save(DEFAULT_TENANT, undefined, { name: 'External source', host: '127.0.0.1', port: 1, database: 'unused', username: 'internal-user', password: 'synthetic-original-password' })
+    f.apis.connections.save(DEFAULT_TENANT, undefined, { kind: 'EXTERNAL_AUTH', name: 'Original identity', config: {
       url: 'https://internal.example.invalid/verify', method: 'POST', inputHeader: 'Authorization', inputPrefix: 'Bearer ', tokenLocation: 'header', tokenName: 'Authorization',
       headers: { 'X-Service-Key': 'synthetic-original-service-secret' }, successPath: 'active', successValue: true } })
     seedLogs(f, 501)
@@ -172,7 +173,7 @@ test('exports capture a consistent WAL snapshot while calls continue to be recor
     seedLogs(f, 50)
     let written = 0
     writer = setInterval(() => {
-      f.logs.write({ requestId: 'concurrent-' + written++, at: new Date().toISOString(), apiId: null, mode: null, elapsedMs: 5, rowCount: 0, ok: true, error: null })
+      f.logs.write({ tenantId: DEFAULT_TENANT, requestId: 'concurrent-' + written++, at: new Date().toISOString(), apiId: null, mode: null, elapsedMs: 5, rowCount: 0, ok: true, error: null })
     }, 1)
     const ready = await completed(f.exports, (await f.exports.start()).id)
     clearInterval(writer)

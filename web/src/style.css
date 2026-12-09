@@ -76,6 +76,10 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .sidebar .el-menu-item .ui-icon { margin-right: 12px; width: 17px; height: 17px; }
 .sidebar .el-menu-item.is-active { background: var(--accent-soft); color: #275bc4; font-weight: 600; }
 .menu-divider { height: 1px; margin: 10px 8px; background: var(--line); }
+.tenant-switch { padding: 4px 24px 0; }
+.tenant-switch .el-select { width: 100%; }
+.tenant-code { margin-left: 8px; font-size: 11px; }
+.tenant-alert { margin-bottom: 16px; }
 .sidebar-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 12px 14px 16px; border-top: 1px solid var(--line); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .topbar { height: 56px; position: sticky; top: 0; z-index: 20; display: none; align-items: center; justify-content: flex-end; gap: 12px; background: #fff; border-bottom: 1px solid var(--line); padding: 0 32px; }
 .user-chip { display: flex; align-items: center; gap: 8px; padding: 4px 10px 4px 4px; border: 1px solid transparent; background: transparent; border-radius: 20px; color: var(--secondary); font-size: 13px; cursor: pointer; }
