@@ -344,6 +344,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   // Members read the directory to edit access policies; changing it is for administrators.
   app.get('/admin/directory', c => admin(c, apis.directory.get(tenantOf(c))))
   app.put('/admin/directory', audited('修改人员目录配置'), tenantAdmin, async c => admin(c, apis.directory.save(tenantOf(c), await readJson(c))))
+  app.put('/admin/directory/sharing', audited('修改人员目录共享'), platformAdmin, async c => admin(c, apis.directory.setShared(tenantOf(c), await readJson(c))))
+  app.put('/admin/directory/source', audited('切换人员目录来源'), tenantAdmin, async c => admin(c, apis.directory.useShared(tenantOf(c), await readJson(c))))
   app.post('/admin/directory/preview', audited('预览人员目录'), tenantAdmin, async c => admin(c, await apis.directory.preview(tenantOf(c), await readJson(c)).catch(withDetail)))
   app.post('/admin/directory/sync', audited('同步人员目录'), tenantAdmin, async c => admin(c, await apis.directory.sync(tenantOf(c)).catch(withDetail)))
   app.get('/admin/directory/history', c => admin(c, apis.directory.history(tenantOf(c), c.req.query('before') === undefined ? undefined : id(c.req.query('before')))))

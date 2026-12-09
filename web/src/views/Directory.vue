@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { confirm, request, type Datasource, type DirectoryConfig, type StaffMember } from '../api'
-interface DirectoryState { config: DirectoryConfig | null; version: number; snapshotVersion: number; syncedAt: string | null; count: number; running: boolean; nextSyncAt: string | null }
+import { confirm, request, session, type Datasource, type DirectoryConfig, type StaffMember } from '../api'
+interface SharedDirectory { tenantId: number; name: string; snapshotVersion: number; syncedAt: string | null; count: number }
+interface DirectoryState {
+  config: DirectoryConfig | null; version: number; snapshotVersion: number; syncedAt: string | null; count: number; running: boolean; nextSyncAt: string | null
+  shared: boolean; usedByOtherTenants: number; usingShared: boolean; sharedDirectory: SharedDirectory | null
+}
 interface SyncRecord { id: number; startedAt: string; finishedAt: string | null; trigger: string; status: string; error: string | null; summary: { before: number; after: number; added: number; removed: number; updated: number; changePercent: number } | null }
 const state = ref<DirectoryState>()
 const form = ref<DirectoryConfig>({ datasourceId: 0, sql: '', cron: '0 0 2 * * *', timezone: 'Asia/Shanghai', scheduled: true, timeoutSeconds: 60, maxRows: 100000, changeThreshold: 20,
@@ -37,6 +41,24 @@ async function sync() {
   try { const result = await request<{ status: string }>('/admin/directory/sync', { method: 'POST' }); ElMessage[result.status === 'PENDING' ? 'warning' : 'success'](result.status === 'PENDING' ? '差异超过阈值，已保留原目录，请查看同步历史' : '人员目录已更新'); tab.value = 'history' }
   finally { await refresh(); busy.value = false }
 }
+/** Which directory decides access in this tenant; its own settings and staff are kept either way. */
+async function useShared(use: boolean) {
+  const name = state.value?.sharedDirectory?.name
+  const message = use ? `改用「${name}」共享的人员目录？本租户接口的人员授权立即按共享目录判断，自己的目录配置和数据保留，可随时切回。`
+    : '改回使用本租户自己的人员目录？人员授权立即按自己的目录判断。'
+  if (!await confirm(message, '切换人员目录')) return
+  busy.value = true
+  try { state.value = await request('/admin/directory/source', { method: 'PUT', body: { useShared: use } }); page.value = 1; await refresh() }
+  finally { busy.value = false }
+}
+async function setShared(shared: boolean) {
+  const message = shared ? '将本租户的人员目录共享给所有租户？各租户可选择按它进行人员授权，能看到人员、部门和岗位，看不到同步 SQL 和数据源。'
+    : '取消共享本租户的人员目录？'
+  if (!await confirm(message, shared ? '共享人员目录' : '取消共享')) return
+  busy.value = true
+  try { state.value = await request('/admin/directory/sharing', { method: 'PUT', body: { shared } }); ElMessage.success(shared ? '已共享给所有租户' : '已取消共享') }
+  finally { busy.value = false }
+}
 async function inspect(id: number, nextPage = 1) {
   const result = await request<{ total: number; items: { kind: string; person: StaffMember; previous: StaffMember | null }[] }>(`/admin/directory/history/${id}/candidate?page=${nextPage}`)
   candidate.value = { id, ...result }; candidatePage.value = nextPage; candidateOpen.value = true
@@ -59,10 +81,25 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="page-head"><div><h2>人员目录</h2><p>用于接口的人员授权</p></div><div class="page-actions"><el-button :disabled="busy" @click="refresh">刷新</el-button><el-button type="primary" :disabled="!state?.config || state.running || busy" @click="sync">立即同步</el-button></div></div>
-  <div class="info-strip">有效人员 {{ state?.count ?? 0 }} 人 · 目录版本 {{ state?.snapshotVersion ?? 0 }} · 最近成功 {{ stamp(state?.syncedAt) }} · 下次同步 {{ stamp(state?.nextSyncAt) }}</div>
+  <div class="page-head"><div><h2>人员目录</h2><p>用于接口的人员授权</p></div><div class="page-actions"><el-button :disabled="busy" @click="refresh">刷新</el-button><el-button type="primary" :disabled="!state?.config || state.running || busy" @click="sync">{{ state?.usingShared ? '同步自己的目录' : '立即同步' }}</el-button></div></div>
+  <el-card v-if="state && (state.sharedDirectory || session.account?.platformAdmin)" shadow="never" class="directory-source">
+    <div v-if="state.sharedDirectory" class="source-row">
+      <strong>人员授权依据</strong>
+      <el-radio-group :model-value="state.usingShared" :disabled="busy" @update:model-value="useShared($event as boolean)">
+        <el-radio-button :value="false">本租户自己的目录</el-radio-button>
+        <el-radio-button :value="true">「{{ state.sharedDirectory.name }}」共享的目录</el-radio-button>
+      </el-radio-group>
+    </div>
+    <div v-if="session.account?.platformAdmin && !state.usingShared" class="source-row">
+      <strong>共享给所有租户</strong>
+      <el-switch :model-value="state.shared" :disabled="busy || !state.config || (state.shared && state.usedByOtherTenants > 0)" @update:model-value="setShared($event as boolean)" />
+      <span class="muted">{{ state.shared ? `已共享${state.usedByOtherTenants ? `，${state.usedByOtherTenants} 个租户正在使用，不能取消` : '，暂无租户使用'}` : '全平台同一时间只能共享一个人员目录；其他租户只能看到人员数据，看不到同步 SQL 和数据源。' }}</span>
+    </div>
+  </el-card>
+  <div v-if="state?.usingShared && state.sharedDirectory" class="info-strip">正在使用「{{ state.sharedDirectory.name }}」共享的目录：有效人员 {{ state.sharedDirectory.count }} 人 · 目录版本 {{ state.sharedDirectory.snapshotVersion }} · 最近成功 {{ stamp(state.sharedDirectory.syncedAt) }}</div>
+  <div class="info-strip" :class="{ 'muted-strip': state?.usingShared }">{{ state?.usingShared ? '本租户自己的目录（切回后生效）：' : '' }}有效人员 {{ state?.count ?? 0 }} 人 · 目录版本 {{ state?.snapshotVersion ?? 0 }} · 最近成功 {{ stamp(state?.syncedAt) }} · 下次同步 {{ stamp(state?.nextSyncAt) }}</div>
   <el-card shadow="never"><el-tabs v-model="tab">
-    <el-tab-pane label="人员查询" name="members">
+    <el-tab-pane :label="state?.usingShared ? '人员查询（共享目录）' : '人员查询'" name="members">
       <div class="toolbar"><el-input v-model="search" clearable placeholder="按工号或姓名搜索" style="max-width:360px" @keyup.enter="page = 1; loadMembers()" /><el-button @click="page = 1; loadMembers()">查询</el-button></div>
       <el-table :data="members" empty-text="尚无人员，请配置数据源并立即同步"><el-table-column prop="staffNo" label="工号" min-width="120" /><el-table-column prop="name" label="姓名" min-width="110" /><el-table-column label="部门" min-width="240"><template #default="{ row }">{{ row.department.filter(Boolean).join(' / ') }}</template></el-table-column><el-table-column prop="employmentUnified" label="用工方式 · 统一" min-width="140" /><el-table-column prop="employmentLocal" label="用工方式 · 本地" min-width="140" /><el-table-column label="岗位" min-width="160"><template #default="{ row }">{{ row.posts.join('、') }}</template></el-table-column></el-table>
       <el-pagination v-model:current-page="page" :total="total" :page-size="50" layout="prev, pager, next, total" @current-change="loadMembers" />
@@ -91,3 +128,10 @@ onMounted(async () => {
   <el-dialog v-model="previewOpen" title="同步预览（不会覆盖目录）" width="min(1000px, 95vw)"><p>最多预览 20 人{{ previewTruncated ? '，还有更多结果' : '' }}。</p><el-table :data="previewRows"><el-table-column prop="staffNo" label="工号" /><el-table-column prop="name" label="姓名" /><el-table-column label="部门" min-width="250"><template #default="{ row }">{{ row.department.filter(Boolean).join(' / ') }}</template></el-table-column><el-table-column label="岗位"><template #default="{ row }">{{ row.posts.join('、') }}</template></el-table-column><el-table-column prop="employmentUnified" label="统一用工" /><el-table-column prop="employmentLocal" label="本地用工" /></el-table></el-dialog>
   <el-dialog v-model="candidateOpen" title="待覆盖批次差异" width="min(1000px, 95vw)"><template v-if="candidate"><el-table :data="candidate.items"><el-table-column prop="kind" label="变化" width="80" /><el-table-column prop="person.staffNo" label="工号" /><el-table-column prop="person.name" label="姓名" /><el-table-column label="部门" min-width="250"><template #default="{ row }"><span v-if="row.kind === '变更'">{{ row.previous.department.filter(Boolean).join(' / ') }} → </span>{{ row.person.department.filter(Boolean).join(' / ') }}</template></el-table-column><el-table-column label="岗位"><template #default="{ row }"><span v-if="row.kind === '变更'">{{ row.previous.posts.join('、') }} → </span>{{ row.person.posts.join('、') }}</template></el-table-column><el-table-column label="用工方式（统一 / 本地）" min-width="180"><template #default="{ row }"><span v-if="row.kind === '变更'">{{ row.previous.employmentUnified || '空' }} / {{ row.previous.employmentLocal || '空' }} → </span>{{ row.person.employmentUnified || '空' }} / {{ row.person.employmentLocal || '空' }}</template></el-table-column></el-table><el-pagination :current-page="candidatePage" :total="candidate.total" :page-size="50" layout="prev, pager, next, total" @current-change="inspect(candidate.id, $event)" /></template><template #footer><el-button @click="candidateOpen = false">保留原目录</el-button><el-button type="danger" :loading="busy" :disabled="state?.running" @click="force(candidate!.id)">强制覆盖此批次</el-button></template></el-dialog>
 </template>
+
+<style scoped>
+.directory-source { margin-bottom: 12px; }
+.source-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.source-row + .source-row { margin-top: 12px; }
+.muted-strip { opacity: .7; }
+</style>

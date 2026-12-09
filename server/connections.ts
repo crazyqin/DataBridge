@@ -153,7 +153,8 @@ export class Connections {
           throw conflict('已有启用的 DataSkill Studio 连接，请先停用原连接')
         }
         if (studio.enabled && Object.values(studio.accessPolicies ?? {}).some(policy => policy.enabled)
-          && !this.db.prepare('SELECT 1 FROM staff_directory WHERE tenant_id = ? AND snapshot_version > 0').get(tenantId)) throw bad('请先成功同步人员目录，再启用受控的 Studio 入口')
+          && !this.db.prepare(`SELECT 1 FROM staff_directory WHERE snapshot_version > 0
+            AND tenant_id = coalesce((SELECT directory_tenant_id FROM tenant WHERE id = ?), ?)`).get(tenantId, tenantId)) throw bad('请先成功同步人员目录，再启用受控的 Studio 入口')
       }
       if (this.db.prepare('SELECT 1 FROM connection WHERE tenant_id = ? AND name = ? AND id IS NOT ?').get(tenantId, name, id ?? null)) throw conflict('连接名称已存在')
       const at = now()

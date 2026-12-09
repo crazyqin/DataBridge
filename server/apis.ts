@@ -298,7 +298,7 @@ export class Apis {
     if (accessPolicy.enabled) {
       if (!authBindings.some(binding => binding.name === accessPolicy.staffBinding && binding.type === 'string')) throw bad('人员授权必须选择 string 类型的工号映射')
       if (xingchen && xingchen.staffCodeBinding !== accessPolicy.staffBinding) throw bad('星辰转发与人员授权必须使用同一个工号映射')
-      if (values.enabled && !this.directory.get(tenantId).snapshotVersion) throw bad('请先成功同步人员目录，再启用人员授权接口')
+      if (values.enabled && !this.directory.effectiveVersion(tenantId)) throw bad('请先成功同步人员目录，再启用人员授权接口')
     }
     return { ...values, xingchen, accessPolicy }
   }
@@ -446,6 +446,7 @@ export class Apis {
   /** A disabled tenant disappears at once; its data is removed in the background. The promise settles when it is gone. */
   deleteTenant(tenantId: number): Promise<void> {
     if (this.connections.sharedInUse(tenantId)) throw conflict('其他租户正在使用该租户共享的连接，请先让它们更换连接')
+    if (this.directory.get(tenantId).usedByOtherTenants) throw conflict('其他租户正在使用该租户共享的人员目录，请先让它们改用自己的目录')
     this.tenants.markDeleting(tenantId)
     return this.purgeTenant(tenantId)
   }

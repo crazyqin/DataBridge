@@ -388,6 +388,21 @@ const MIGRATIONS: Migration[] = [
   WHEN NEW.shared = 0 AND EXISTS (SELECT 1 FROM api WHERE (auth_connection_id = NEW.id OR xingchen_connection_id = NEW.id)
     AND tenant_id IS NOT NEW.tenant_id)
   BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;`,
+  // A platform administrator can share one tenant's staff directory; each tenant then decides access either by its
+  // own directory or by the shared one (directory_tenant_id). A directory in use elsewhere stays shared.
+  `ALTER TABLE staff_directory ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
+  CREATE UNIQUE INDEX staff_directory_shared ON staff_directory (shared) WHERE shared = 1;
+  ALTER TABLE tenant ADD COLUMN directory_tenant_id INTEGER;
+  CREATE TRIGGER tenant_directory BEFORE UPDATE OF directory_tenant_id ON tenant
+  WHEN NEW.directory_tenant_id IS NOT NULL AND (NEW.directory_tenant_id = NEW.id
+    OR NOT EXISTS (SELECT 1 FROM staff_directory WHERE tenant_id = NEW.directory_tenant_id AND shared = 1))
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER staff_directory_unshare BEFORE UPDATE OF shared ON staff_directory
+  WHEN NEW.shared = 0 AND EXISTS (SELECT 1 FROM tenant WHERE directory_tenant_id = NEW.tenant_id)
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;
+  CREATE TRIGGER staff_directory_delete BEFORE DELETE ON staff_directory
+  WHEN EXISTS (SELECT 1 FROM tenant WHERE directory_tenant_id = OLD.tenant_id)
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;`,
 ]
 
 /**

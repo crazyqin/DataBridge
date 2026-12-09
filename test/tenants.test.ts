@@ -8,7 +8,7 @@ import { Apis } from '../server/apis.ts'
 import { createApp } from '../server/app.ts'
 import { Audit } from '../server/audit.ts'
 import { Auth } from '../server/auth.ts'
-import { loadConfig } from '../server/config.ts'
+import { encrypt, loadConfig } from '../server/config.ts'
 import { openDb } from '../server/db.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
@@ -380,5 +380,58 @@ test('platform administrators share identity services and Xingchen platforms; ot
     assert.equal((await admin('PUT', `/admin/connections/${star.id}`, { ...star, shared: false })).status, 200)
     assert.deepEqual((await s('GET', '/admin/connections')).json.map((c: { name: string }) => c.name), ['UAP'])
     assert.equal((await s('POST', '/admin/apis', forward)).status, 404)
+  } finally { await f.close() }
+})
+
+test('a platform administrator shares one staff directory; each tenant decides access by it or by its own', async () => {
+  const f = fixture()
+  try {
+    const { admin, bob, sales } = await twoTenants(f)
+    const s = (method: string, path: string, body?: unknown) => bob(method, path, body, 'sales')
+    // A synced directory in each tenant, with different people.
+    const directory = (tenantId: number, staffNo: string, department: string, sql: string) => {
+      f.db.prepare('INSERT INTO staff_directory (tenant_id, config, snapshot_version, synced_at) VALUES (?, ?, 1, ?)')
+        .run(tenantId, encrypt(f.config.secretKey, JSON.stringify({ datasourceId: 0, sql })), new Date().toISOString())
+      f.db.prepare('INSERT INTO staff_member (tenant_id, staff_no, data) VALUES (?, ?, ?)').run(tenantId, staffNo, JSON.stringify({ staffNo,
+        name: staffNo, department: [department], employmentUnified: null, employmentLocal: null, posts: [] }))
+    }
+    directory(DEFAULT_TENANT, '0001', '总部', 'SELECT * FROM hq_staff')
+    directory(sales, '9001', '销售部', 'SELECT * FROM sales_staff')
+    const allow0001 = { policy: { enabled: true, staffBinding: '_auth_staff', deny: [],
+      allow: [{ staffNos: ['0001'], departments: [], posts: [], employmentUnified: [], employmentLocal: [] }] }, staffNo: '0001' }
+
+    // Only platform administrators share, one directory at a time.
+    assert.equal((await s('PUT', '/admin/directory/sharing', { shared: true })).status, 403)
+    assert.equal((await s('PUT', '/admin/directory/source', { useShared: true })).status, 400, 'nothing is shared yet')
+    assert.equal((await admin('PUT', '/admin/directory/sharing', { shared: true })).json.shared, true)
+    assert.equal((await admin('PUT', '/admin/directory/sharing', { shared: true }, 'sales')).status, 409)
+
+    // The tenant sees what is shared but keeps its own directory until it switches.
+    const before = (await s('GET', '/admin/directory')).json
+    assert.deepEqual([before.usingShared, before.sharedDirectory.name, before.sharedDirectory.count], [false, '默认空间', 1])
+    assert.equal((await s('POST', '/admin/access/preview', allow0001)).json.reason, '工号不在当前有效人员目录')
+    const after = (await s('PUT', '/admin/directory/source', { useShared: true })).json
+    assert.equal(after.usingShared, true)
+    assert.equal(after.config.sql, 'SELECT * FROM sales_staff', 'its own settings are kept for switching back')
+    assert.ok(!JSON.stringify(after).includes('hq_staff'), 'the shared directory\'s settings are not shown')
+    assert.equal((await s('POST', '/admin/access/preview', allow0001)).json.allowed, true)
+    assert.deepEqual((await s('GET', '/admin/directory/members')).json.items.map((m: { staffNo: string }) => m.staffNo), ['0001'])
+    assert.deepEqual((await s('GET', '/admin/directory/options')).json.departments, [['总部']])
+    assert.equal((await admin('GET', '/admin/directory')).json.usedByOtherTenants, 1)
+
+    // A directory in use stays shared, and its tenant stays.
+    assert.equal((await admin('PUT', '/admin/directory/sharing', { shared: false })).status, 409)
+    assert.throws(() => f.db.prepare('UPDATE staff_directory SET shared = 0 WHERE tenant_id = ?').run(DEFAULT_TENANT), /cross-tenant/)
+    assert.equal((await s('PUT', '/admin/directory/source', { useShared: false })).json.usingShared, false)
+    assert.equal((await s('POST', '/admin/access/preview', allow0001)).json.allowed, false)
+    assert.equal((await admin('PUT', '/admin/directory/sharing', { shared: false })).json.shared, false)
+
+    // The other way round: the default tenant uses the sales directory, so sales cannot be deleted.
+    assert.equal((await admin('PUT', '/admin/directory/sharing', { shared: true }, 'sales')).status, 200)
+    assert.equal((await admin('PUT', '/admin/directory/source', { useShared: true })).json.sharedDirectory.name, '销售')
+    assert.equal((await admin('POST', `/admin/tenants/${sales}/disable`)).status, 200)
+    assert.equal((await admin('DELETE', `/admin/tenants/${sales}`)).status, 409)
+    assert.equal((await admin('PUT', '/admin/directory/source', { useShared: false })).status, 200)
+    assert.equal((await admin('DELETE', `/admin/tenants/${sales}`)).status, 202)
   } finally { await f.close() }
 })

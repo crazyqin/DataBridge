@@ -15,7 +15,7 @@ export interface DirectoryConfig {
   timeoutSeconds: number; maxRows: number; changeThreshold: number
   mapping: { staffNo: string; name: string; departments: string[]; employmentUnified: string; employmentLocal: string; posts: string[] }
 }
-interface State { config: string; version: number; snapshot_version: number; synced_at: string | null }
+interface State { config: string; version: number; snapshot_version: number; synced_at: string | null; shared: number }
 interface SyncRow {
   id: number; status: string; candidate: string | null; config_version: number; source_version: number; baseline_version: number
 }
@@ -51,12 +51,60 @@ export class Directory {
   constructor(db: Db, sources: Sources, config: Config) { this.db = db; this.sources = sources; this.config = config }
 
   private state(tenantId: number) { return this.db.prepare('SELECT * FROM staff_directory WHERE tenant_id = ?').get(tenantId) as State | undefined }
+  /** The tenant whose staff decide access for this tenant: the shared directory if it chose that, else its own. */
+  private source(tenantId: number): number {
+    return (this.db.prepare('SELECT directory_tenant_id AS id FROM tenant WHERE id = ?').get(tenantId) as { id: number | null } | undefined)?.id ?? tenantId
+  }
+  private count(tenantId: number) { return Number(this.db.prepare('SELECT count(*) AS n FROM staff_member WHERE tenant_id = ?').get(tenantId)!.n) }
+  /** The directory version access decisions of this tenant use. */
+  effectiveVersion(tenantId: number): number { return this.state(this.source(tenantId))?.snapshot_version ?? 0 }
+
+  /**
+   * The tenant's own directory, with how it is shared: sharedDirectory is the platform's shared one, if any (never its
+   * settings); usingShared whether access is decided by it; usedByOtherTenants how many tenants use this one.
+   */
   get(tenantId: number) {
     const state = this.state(tenantId)
+    const shared = this.db.prepare(`SELECT d.tenant_id AS tenantId, t.name, d.snapshot_version AS snapshotVersion, d.synced_at AS syncedAt
+      FROM staff_directory d JOIN tenant t ON t.id = d.tenant_id WHERE d.shared = 1`).get() as
+      { tenantId: number; name: string; snapshotVersion: number; syncedAt: string | null } | undefined
     return { config: state ? JSON.parse(decrypt(this.config.secretKey, state.config)) as DirectoryConfig : null,
       version: state?.version ?? 0, snapshotVersion: state?.snapshot_version ?? 0, syncedAt: state?.synced_at ?? null,
-      count: Number(this.db.prepare('SELECT count(*) AS n FROM staff_member WHERE tenant_id = ?').get(tenantId)!.n), running: this.running.has(tenantId),
-      nextSyncAt: this.jobs.get(tenantId)?.nextRun()?.toISOString() ?? null }
+      count: this.count(tenantId), running: this.running.has(tenantId),
+      nextSyncAt: this.jobs.get(tenantId)?.nextRun()?.toISOString() ?? null,
+      shared: state?.shared === 1,
+      usedByOtherTenants: Number(this.db.prepare('SELECT count(*) AS n FROM tenant WHERE directory_tenant_id = ?').get(tenantId)!.n),
+      usingShared: this.source(tenantId) !== tenantId,
+      sharedDirectory: shared && shared.tenantId !== tenantId ? { ...shared, count: this.count(shared.tenantId) } : null }
+  }
+
+  /** Platform administrators share one directory at a time; it stays shared while other tenants use it. */
+  setShared(tenantId: number, input: JsonObject) {
+    const shared = flag(input, 'shared', '共享人员目录', false)
+    transaction(this.db, () => {
+      const state = this.state(tenantId)
+      if (shared) {
+        if (!state) throw bad('请先配置并同步人员目录，再共享')
+        const other = this.db.prepare('SELECT t.name FROM staff_directory d JOIN tenant t ON t.id = d.tenant_id WHERE d.shared = 1 AND d.tenant_id != ?').get(tenantId) as { name: string } | undefined
+        if (other) throw conflict(`已共享「${other.name}」的人员目录，请先取消其共享`)
+        if (this.source(tenantId) !== tenantId) throw conflict('当前租户正在使用共享目录，不能再共享自己的目录')
+      } else if (state?.shared && this.get(tenantId).usedByOtherTenants) {
+        throw conflict('其他租户正在使用这个人员目录，请先让它们改用自己的目录，再取消共享')
+      }
+      if (state) this.db.prepare('UPDATE staff_directory SET shared = ? WHERE tenant_id = ?').run(shared ? 1 : 0, tenantId)
+    })
+    return this.get(tenantId)
+  }
+
+  /** A tenant decides access by the shared directory or by its own; its own settings and staff are kept either way. */
+  useShared(tenantId: number, input: JsonObject) {
+    const use = flag(input, 'useShared', '使用共享目录', false)
+    transaction(this.db, () => {
+      const shared = this.db.prepare('SELECT tenant_id AS id FROM staff_directory WHERE shared = 1').get() as { id: number } | undefined
+      if (use && (!shared || shared.id === tenantId)) throw bad('当前没有其他租户共享的人员目录')
+      this.db.prepare('UPDATE tenant SET directory_tenant_id = ? WHERE id = ?').run(use ? shared!.id : null, tenantId)
+    })
+    return this.get(tenantId)
   }
 
   validate(tenantId: number, input: JsonObject): DirectoryConfig {
@@ -213,19 +261,21 @@ export class Directory {
     changes.push(...[...previous.values()].filter(person => !ids.has(person.staffNo)).map(person => ({ kind: '移除', person, previous: person })))
     return { total: changes.length, items: changes.slice((page - 1) * 50, page * 50) }
   }
+  /** Staff of a directory itself; members and options below follow the directory the tenant decides access by. */
   private all(tenantId: number): StaffMember[] {
     return this.db.prepare('SELECT data FROM staff_member WHERE tenant_id = ? ORDER BY staff_no').all(tenantId).map(row => JSON.parse(String(row.data)))
   }
   members(tenantId: number, search = '', page = 1) {
+    const directory = this.source(tenantId)
     const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`
     const where = "tenant_id = ? AND (staff_no LIKE ? ESCAPE '\\' OR json_extract(data, '$.name') LIKE ? ESCAPE '\\')"
-    return { total: Number(this.db.prepare(`SELECT count(*) AS n FROM staff_member WHERE ${where}`).get(tenantId, pattern, pattern)!.n),
-      items: this.db.prepare(`SELECT data FROM staff_member WHERE ${where} ORDER BY staff_no LIMIT 50 OFFSET ?`).all(tenantId, pattern, pattern, (page - 1) * 50)
+    return { total: Number(this.db.prepare(`SELECT count(*) AS n FROM staff_member WHERE ${where}`).get(directory, pattern, pattern)!.n),
+      items: this.db.prepare(`SELECT data FROM staff_member WHERE ${where} ORDER BY staff_no LIMIT 50 OFFSET ?`).all(directory, pattern, pattern, (page - 1) * 50)
         .map(row => JSON.parse(String(row.data)) as StaffMember) }
   }
   options(tenantId: number) {
     const departments = new Map<string, (string | null)[]>(), unified = new Set<string>(), local = new Set<string>(), posts = new Set<string>()
-    for (const person of this.all(tenantId)) {
+    for (const person of this.all(this.source(tenantId))) {
       person.department.forEach((part, i) => { if (part) { const path = person.department.slice(0, i + 1); departments.set(JSON.stringify(path), path) } })
       if (person.employmentUnified) unified.add(person.employmentUnified)
       if (person.employmentLocal) local.add(person.employmentLocal)
@@ -235,11 +285,12 @@ export class Directory {
   }
 
   decide(tenantId: number, policy: AccessPolicy, staffNo: string | null, policyVersion: number | null = null): AccessDecision {
+    const directory = this.source(tenantId)
     const decision = (allowed: boolean, reason: string, rule: string | null = null): AccessDecision =>
-      ({ allowed, reason, rule, staffNo, directoryVersion: this.state(tenantId)?.snapshot_version ?? 0, policyVersion })
+      ({ allowed, reason, rule, staffNo, directoryVersion: this.state(directory)?.snapshot_version ?? 0, policyVersion })
     if (!policy.enabled) return decision(true, '未开启人员授权')
-    if (!this.state(tenantId)?.snapshot_version) return decision(false, '人员目录尚未建立')
-    const row = staffNo ? this.db.prepare('SELECT data FROM staff_member WHERE tenant_id = ? AND staff_no = ?').get(tenantId, staffNo) : undefined
+    if (!this.state(directory)?.snapshot_version) return decision(false, '人员目录尚未建立')
+    const row = staffNo ? this.db.prepare('SELECT data FROM staff_member WHERE tenant_id = ? AND staff_no = ?').get(directory, staffNo) : undefined
     if (!row) return decision(false, '工号不在当前有效人员目录')
     const person = JSON.parse(String(row.data)) as StaffMember
     const deny = policy.deny.findIndex(rule => matchesRule(person, rule))

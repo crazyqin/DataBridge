@@ -1,13 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite'
 
 /**
- * Turns a current database back into the v1.10.0 schema (version 13), undoing migrations 14 and 15 and keeping the default tenant's data.
+ * Turns a current database back into the v1.10.0 schema (version 13), undoing migrations 14 to 16 and keeping the default tenant's data.
  * Upgrade tests call it before removing the artifacts of earlier migrations and lowering user_version.
  */
 export function undoTenants(db: DatabaseSync) {
   db.exec('PRAGMA foreign_keys = OFF')
   try {
     db.exec(`
+      DROP TRIGGER tenant_directory; DROP TRIGGER staff_directory_unshare; DROP TRIGGER staff_directory_delete;
       DROP TRIGGER connection_unshare;
       DROP TRIGGER api_tenant_insert; DROP TRIGGER api_tenant_update; DROP TRIGGER api_key_tenant_insert;
       DROP TRIGGER api_project_tenant; DROP TRIGGER api_key_access_tenant; DROP TRIGGER api_key_tenant_fixed;

@@ -59,6 +59,7 @@ cat /data/initial-admin-password
 - **停用与删除**：平台管理员可以停用租户，停用后其开放接口返回 404，定时同步暂停，管理端只能查看；可以重新启用。只有已停用的租户才能删除，删除后其数据在后台分批清理，账号保留。
 - **并发**：可以为租户单独设置实时查询并发上限，避免一个租户占满全局的 `MAX_CONCURRENT_QUERIES`。
 - **共享连接**：平台管理员可以把身份服务（如 UAP）或星辰平台设为「共享给所有租户」。各租户可以在接口中直接选用，但看不到地址、请求头和凭据，也不能修改；共享期间只有平台管理员能修改或删除，所属租户的管理员也不行。其他租户仍在使用时不能取消共享、删除连接或删除其所属租户。人员授权仍按调用接口所属租户的人员目录判断。
+- **共享人员目录**：平台管理员可以把某个租户的人员目录共享给所有租户，全平台同一时间只能共享一个。各租户管理员在「人员目录」页选择人员授权依据「本租户自己的目录」或「共享的目录」，二选一，切换立即生效；自己的目录配置和数据保留，可随时切回。使用共享目录的租户能查询共享的人员、部门和岗位，看不到对方的同步 SQL 和数据源。其他租户正在使用时不能取消共享，也不能删除共享目录所属的租户。
 - **DataSkill Studio**：`/open/dataskill/*` 是平台唯一的入口，只能在默认空间配置，不能共享。
 
 **升级后所有已有用户都是平台管理员**，也是默认空间的管理员，与升级前「所有用户权限相同」一致。需要收紧权限时，在「账号」页取消其平台管理员身份，再由租户管理员在「成员」页按需添加。
@@ -71,6 +72,7 @@ cat /data/initial-admin-password
 
 - 平台管理员：`GET/POST /admin/tenants`；`PUT /admin/tenants/:id` 接收 `{"name","maxConcurrentQueries","version"}`；`POST /admin/tenants/:id/enable`、`/disable`；`DELETE /admin/tenants/:id`。新建时提交 `{"code":"sales","name":"销售部","adminUsername":"zhangsan"}`。`GET /admin/users`；`POST /admin/users` 接收 `{"username","password","platformAdmin"}`；`PUT /admin/users/:username/password`、`PUT /admin/users/:username/platform-admin`；`DELETE /admin/users/:username`。
 - 连接：保存连接时提交 `"shared": true` 共享给所有租户（仅平台管理员，DataSkill Studio 连接除外）。`GET /admin/connections` 同时列出其他租户共享的连接，`owned: false` 表示只能选用；连接所属租户看到的 `usedByOtherTenants` 是其他租户的使用数量，不含接口名称。
+- 人员目录：`PUT /admin/directory/sharing` 接收 `{"shared":true}`，共享当前租户的目录（仅平台管理员）；`PUT /admin/directory/source` 接收 `{"useShared":true}`，改用共享目录（租户管理员）。`GET /admin/directory` 返回 `usingShared`、`sharedDirectory`（共享目录的名称、人数和版本，不含配置）、`shared` 和 `usedByOtherTenants`。
 - 租户管理员：`GET/POST /admin/members`（`{"username","role":"ADMIN|MEMBER"}`）、`PUT/DELETE /admin/members/:username`。
 - 操作记录：`GET /admin/audit?username=&before=&limit=` 返回当前租户的 `{items, nextBefore}`；平台管理员加 `all=true` 查看全部。`before` 传上一页的 `nextBefore`，`limit` 最大 500。
 - `GET /auth/session` 返回当前账号、是否平台管理员，以及可进入的租户和角色。
@@ -368,7 +370,7 @@ API 编辑页将诊断收在「身份服务诊断」和「测试请求详情」�
 
 DataSkill 在连接编辑器中为提交反馈、查询状态、撤回、检查 Skill、下载 Skill 分别配置规则，复用连接工号映射。旧连接缺少规则时兼容原行为，新建连接默认各动作开启授权；任务正文和服务凭据不写入新增授权诊断。
 
-人员目录按租户分别配置和同步，接口只使用所属租户的目录。管理 API（读取要求租户成员会话，修改要求租户管理员；写操作要求 CSRF Header）：`GET/PUT /admin/directory`、`POST /admin/directory/preview`、`POST /admin/directory/sync`、`GET /admin/directory/members?search=&page=1`、`GET /admin/directory/options`、`GET /admin/directory/history?before=`、`GET /admin/directory/history/:id/candidate?page=1`、`POST /admin/directory/history/:id/force`、`POST /admin/access/preview`。配置保存需要 `version`，强制覆盖绑定候选批次与基线版本。API 配置新增 `accessPolicy`（`enabled`、`staffBinding`、`allow`、`deny`）；更新省略时保留已保存策略，新建 EXTERNAL 时需选择工号映射或明确提交 `enabled: false`。
+人员目录按租户分别配置和同步，接口按所属租户选择的目录（自己的或共享的）判断人员授权；人员查询和规则选项也来自该目录。管理 API（读取要求租户成员会话，修改要求租户管理员；写操作要求 CSRF Header）：`GET/PUT /admin/directory`、`POST /admin/directory/preview`、`POST /admin/directory/sync`、`GET /admin/directory/members?search=&page=1`、`GET /admin/directory/options`、`GET /admin/directory/history?before=`、`GET /admin/directory/history/:id/candidate?page=1`、`POST /admin/directory/history/:id/force`、`POST /admin/access/preview`。配置保存需要 `version`，强制覆盖绑定候选批次与基线版本。API 配置新增 `accessPolicy`（`enabled`、`staffBinding`、`allow`、`deny`）；更新省略时保留已保存策略，新建 EXTERNAL 时需选择工号映射或明确提交 `enabled: false`。
 
 ## 接口规则
 
