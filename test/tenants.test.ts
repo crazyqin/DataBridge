@@ -229,11 +229,13 @@ test('members work on APIs while administrators manage connections, keys and mem
       ['POST', '/admin/datasources', datasource], ['GET', `/admin/connections/${identity.id}`],
       ['POST', '/admin/connections', { name: 'x', kind: 'XINGCHEN', config: { baseUrl: 'https://agent.example.invalid/v1' } }],
       ['PUT', '/admin/directory', {}], ['POST', '/admin/directory/sync'],
-      // Inline settings would create or extend shared connections, or send requests to any address.
-      ['POST', '/admin/apis', { ...manual('/open/sales/inline'), auth: 'EXTERNAL', externalAuth: { url: 'https://elsewhere.example.invalid' } }],
+      // Testing inline identity settings would send requests to any address.
       ['POST', '/admin/external-auth/test', { externalAuth: { url: 'https://elsewhere.example.invalid' } }],
       ['GET', '/admin/users'], ['GET', '/admin/tenants'], ['GET', '/admin/exports'],
     ] as const) assert.equal((await c(method, path, body)).status, 403, `${method} ${path}`)
+    // APIs only reference connections; inline identity settings are refused for everyone.
+    const inline = { ...manual('/open/sales/inline'), auth: 'EXTERNAL', externalAuth: { url: 'https://elsewhere.example.invalid' } }
+    assert.equal((await c('POST', '/admin/apis', inline)).status, 400)
     // Members choose connections but never see their settings, which hold verifier secrets.
     const guarded = (await bob('POST', '/admin/apis', { ...manual('/open/sales/guarded'), auth: 'EXTERNAL', authConnectionId: identity.id,
       accessPolicy: { enabled: false } }, 'sales')).json

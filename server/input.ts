@@ -61,3 +61,25 @@ export function id(value: string | undefined): number {
   if (!value || !/^\d{1,15}$/.test(value)) throw bad('ID 无效')
   return Number(value)
 }
+
+export interface Cursor { before: number | undefined; limit: number }
+export interface Page { page: number; pageSize: number }
+
+/** Reads an optional positive integer from a query string; anything else is rejected rather than ignored. */
+function queryNumber(query: Record<string, string | undefined>, key: string, minimum: number, maximum: number): number | undefined {
+  const value = query[key]
+  if (value === undefined || value === '') return undefined
+  const number = /^\d{1,15}$/.test(value) ? Number(value) : NaN
+  if (!(number >= minimum && number <= maximum)) throw bad(`${key} 必须是 ${minimum} 到 ${maximum} 之间的整数`)
+  return number
+}
+
+/** Lists newest first: before is the previous page's nextBefore. The response is {items, nextBefore}. */
+export function cursor(query: Record<string, string | undefined>, maximum: number, fallback: number): Cursor {
+  return { before: queryNumber(query, 'before', 1, Number.MAX_SAFE_INTEGER), limit: queryNumber(query, 'limit', 1, maximum) ?? fallback }
+}
+
+/** Numbered pages from 1. The response is {items, total, page, pageSize}. */
+export function paging(query: Record<string, string | undefined>, maximum: number, fallback: number): Page {
+  return { page: queryNumber(query, 'page', 1, 1_000_000) ?? 1, pageSize: queryNumber(query, 'pageSize', 1, maximum) ?? fallback }
+}

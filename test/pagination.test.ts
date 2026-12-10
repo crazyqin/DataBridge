@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { Apis } from '../server/apis.ts'
 import { createApp } from '../server/app.ts'
@@ -12,40 +11,6 @@ import { openDb } from '../server/db.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
-
-test('existing row databases gain an empty remark without losing records', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'databridge-migrate-'))
-  const file = join(dir, 'old.db')
-  const old = new DatabaseSync(file)
-  try {
-    old.exec(`CREATE TABLE admin (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, updated_at TEXT NOT NULL);
-      CREATE TABLE api (id INTEGER PRIMARY KEY, name TEXT, auth TEXT);
-      CREATE TABLE api_key (id INTEGER PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL,
-        hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT);
-      CREATE TABLE api_row (api_id INTEGER, row_key TEXT, data TEXT, position INTEGER,
-      sort INTEGER, version INTEGER DEFAULT 1, updated_at TEXT);
-      CREATE TABLE request_log (id INTEGER PRIMARY KEY, at TEXT, api_id INTEGER, mode TEXT);
-      CREATE TABLE datasource (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL,
-        database TEXT NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL, ssl TEXT NOT NULL, enabled INTEGER NOT NULL,
-        version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); PRAGMA user_version = 1;`)
-    old.prepare("INSERT INTO api (id, name, auth) VALUES (1, 'old', 'PUBLIC')").run()
-    old.prepare('INSERT INTO api_row (api_id, row_key, data, position, updated_at) VALUES (?, ?, ?, ?, ?)')
-      .run(1, 'old', '{"name":"kept"}', 0, '2026-01-01')
-  } finally {
-    old.close()
-  }
-  const upgraded = openDb(file)
-  try {
-    assert.deepEqual({ ...upgraded.prepare('SELECT row_key, data, remark FROM api_row').get() },
-      { row_key: 'old', data: '{"name":"kept"}', remark: '' })
-    assert.ok(upgraded.prepare('PRAGMA table_info(api)').all().some((column: any) => column.name === 'cron_timezone'))
-    assert.ok(upgraded.prepare('PRAGMA table_info(api)').all().some((column: any) => column.name === 'external_auth'))
-    assert.ok(upgraded.prepare("SELECT name FROM sqlite_master WHERE name = 'sync_log'").get())
-  } finally {
-    upgraded.close()
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
 
 test('stored search and sorting use global positions; open API pages large manual data', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-page-'))

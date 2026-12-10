@@ -8,8 +8,8 @@ import { validatePolicy, type AccessPolicy } from './access.ts'
 import { decrypt, encrypt, type Config } from './config.ts'
 import { now, transaction, type Db } from './db.ts'
 import { bad, conflict, forbidden, HttpError, notFound } from './errors.ts'
-import { AUTH_PARAM_PREFIX, validateExternalAuth, type ExternalAuthConfig, type QueryIdentity } from './external-auth.ts'
-import { choice, flag, integer, list, NAME, names, text } from './input.ts'
+import { AUTH_PARAM_PREFIX, type ExternalAuthConfig, type QueryIdentity } from './external-auth.ts'
+import { choice, flag, integer, list, NAME, names, text, type Cursor } from './input.ts'
 import { isObject, parse, stringify, type Json, type JsonObject } from './json.ts'
 import { runQuery, runStatements, SourceError } from './query.ts'
 import type { Sources } from './sources.ts'
@@ -76,7 +76,7 @@ interface ApiRow {
   access_policy: string
   project_version: number
   id: number; tenant_id: number; name: string; code: string; path: string; method: Api['method']; auth: Api['auth']; user_agents: string
-  external_auth: string | null; xingchen: string | null; auth_connection_id: number | null; xingchen_connection_id: number | null
+  xingchen: string | null; auth_connection_id: number | null; xingchen_connection_id: number | null
   mode: Mode; datasource_id: number | null; sql_text: string | null; params: string; fields: string; filters: string
   key_fields: string; cron: string | null; cron_timezone: string | null; allow_empty: number; timeout_seconds: number; max_rows: number; enabled: number
   version: number; sync_at: string | null; sync_status: string | null; sync_count: number | null; sync_error: string | null
@@ -168,7 +168,6 @@ export class Apis {
     this.tenants = new Tenants(db)
     this.directory = new Directory(db, sources, config)
     this.store = new RowStore(db, config.dbFile)
-    this.connections.migrateLegacy()
   }
 
   // ---- configuration ----
@@ -206,10 +205,9 @@ export class Apis {
       : api
   }
 
-  syncHistory(tenantId: number, id: number, before?: number) {
+  syncHistory(tenantId: number, id: number, { before, limit }: Cursor = { before: undefined, limit: 50 }) {
     const api = this.get(tenantId, id)
     if (api.mode !== 'SNAPSHOT') throw bad('只有定时同步模式的 API 有同步记录')
-    const limit = 50
     const items = this.db.prepare(`SELECT id, started_at AS startedAt, finished_at AS finishedAt,
       trigger, status, row_count AS rowCount, error FROM sync_log WHERE api_id = ? AND id < ?
       ORDER BY id DESC LIMIT ?`).all(id, before ?? Number.MAX_SAFE_INTEGER, limit + 1) as {
@@ -230,10 +228,13 @@ export class Apis {
     const mode = choice(input, 'mode', '数据模式', MODES)
     const sourced = mode === 'REALTIME' || mode === 'SNAPSHOT'
     const parameters = mode === 'REALTIME' || mode === 'XINGCHEN'
-    const authConnectionId = input.auth === 'EXTERNAL' && input.authConnectionId != null
-      ? integer(input, 'authConnectionId', '身份服务连接', 1, Number.MAX_SAFE_INTEGER) : null
-    const xingchenConnectionId = mode === 'XINGCHEN' && input.xingchenConnectionId != null
-      ? integer(input, 'xingchenConnectionId', '星辰平台连接', 1, Number.MAX_SAFE_INTEGER) : null
+    // Identity and platform settings come from shared connections only.
+    const connection = (key: string, label: string) => {
+      if (input[key] == null) throw bad(`请选择${label}`)
+      return integer(input, key, label, 1, Number.MAX_SAFE_INTEGER)
+    }
+    const authConnectionId = input.auth === 'EXTERNAL' ? connection('authConnectionId', '身份服务连接') : null
+    const xingchenConnectionId = mode === 'XINGCHEN' ? connection('xingchenConnectionId', '星辰平台连接') : null
     const values = {
       name: text(input, 'name', '接口名称', { max: 100 }),
       code: text(input, 'code', '接口编码', { max: 100, pattern: /^[A-Za-z][A-Za-z0-9_]*$/ }),
@@ -241,7 +242,7 @@ export class Apis {
       method: choice(input, 'method', '请求方式', ['GET', 'POST'] as const, 'GET'),
       auth: choice(input, 'auth', '访问方式', ['API_KEY', 'PUBLIC', 'EXTERNAL'] as const, 'API_KEY'),
       authConnectionId, xingchenConnectionId,
-      externalAuth: input.auth === 'EXTERNAL' ? authConnectionId ? this.connections.auth(tenantId, authConnectionId) : validateExternalAuth(input.externalAuth) : null,
+      externalAuth: authConnectionId ? this.connections.auth(tenantId, authConnectionId) : null,
       userAgents: userAgentRules(input),
       mode,
       datasourceId: sourced ? integer(input, 'datasourceId', '数据源', 1, Number.MAX_SAFE_INTEGER) : null,
@@ -259,10 +260,9 @@ export class Apis {
       enabled: flag(input, 'enabled', '启用状态', false),
     }
     if (mode === 'XINGCHEN' && values.auth !== 'EXTERNAL') throw bad('星辰转发必须使用外部身份验证获取工号')
-    const xingchenInput = xingchenConnectionId ? { ...(isObject(input.xingchen) ? input.xingchen : {}), ...this.connections.platform(tenantId, xingchenConnectionId) } : input.xingchen
-    const xingchen = mode === 'XINGCHEN' ? validateXingchen(xingchenInput, values.params, values.externalAuth) : null
+    const xingchen = xingchenConnectionId ? validateXingchen({ ...(isObject(input.xingchen) ? input.xingchen : {}),
+      ...this.connections.platform(tenantId, xingchenConnectionId) }, values.params, values.externalAuth) : null
     const authBindings = values.externalAuth?.bindings ?? []
-    if (authBindings.length && !parameters && !authConnectionId && !(isObject(input.accessPolicy) && input.accessPolicy.enabled)) throw bad('身份参数映射只支持实时查询或星辰转发；其他模式可仅验证身份')
     if (values.auth === 'EXTERNAL' && values.params.some(param => param.name.startsWith(AUTH_PARAM_PREFIX))) {
       throw bad(`${AUTH_PARAM_PREFIX} 开头的参数由外部身份验证提供，不能声明为请求参数`)
     }
@@ -272,7 +272,8 @@ export class Apis {
       const declared = [...values.params, ...(mode === 'REALTIME' ? authBindings : [])].map(param => param.name)
       const undeclared = used.find(name => !declared.includes(name))
       if (undeclared) throw bad(mode === 'SNAPSHOT' ? '定时同步的 SQL 不能包含参数' : `SQL 使用了未定义的参数 :${undeclared}`)
-      const unused = (authConnectionId ? values.params.map(param => param.name) : declared).find(name => !used.includes(name) && !(isObject(input.accessPolicy) && input.accessPolicy.enabled && input.accessPolicy.staffBinding === name))
+      // A shared identity service offers more fields than one API uses; only request parameters must all be used.
+      const unused = values.params.map(param => param.name).find(name => !used.includes(name) && !(isObject(input.accessPolicy) && input.accessPolicy.enabled && input.accessPolicy.staffBinding === name))
       if (unused) throw bad(`参数 ${unused} 没有在 SQL 中使用`)
     }
     if (mode === 'MANUAL' && !values.fields.length) throw bad('手工维护模式需要至少一个字段')
@@ -314,21 +315,19 @@ export class Apis {
       if (id !== undefined) {
         if (this.load(id).version !== integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)) throw conflict('API 配置已被修改，请刷新后再保存')
       }
-      const authId = v.externalAuth ? v.authConnectionId ?? this.connections.reuse(tenantId, 'EXTERNAL_AUTH', v.externalAuth) : null
-      const platformId = v.xingchen ? v.xingchenConnectionId ?? this.connections.reuse(tenantId, 'XINGCHEN', { baseUrl: v.xingchen.baseUrl }) : null
       const application = v.xingchen ? (({ baseUrl: _baseUrl, ...app }) => app)(v.xingchen) : null
       const columns = [v.name, v.code, v.path, v.method, v.auth, stringify(v.userAgents), v.mode, v.datasourceId, v.sql,
         stringify(v.params), stringify(v.fields), stringify(v.filters), stringify(v.keyFields), v.cron, v.cronTimezone, v.allowEmpty ? 1 : 0,
-        v.timeoutSeconds, v.maxRows, v.enabled ? 1 : 0, null,
-        application ? encrypt(this.config.secretKey, stringify(application)) : null, authId, platformId]
+        v.timeoutSeconds, v.maxRows, v.enabled ? 1 : 0,
+        application ? encrypt(this.config.secretKey, stringify(application)) : null, v.authConnectionId, v.xingchenConnectionId]
       if (this.db.prepare('SELECT 1 FROM api WHERE code = ? AND id IS NOT ?').get(v.code, id ?? null)) throw conflict('接口编码已存在')
       if (this.db.prepare('SELECT 1 FROM api WHERE path = ? AND method = ? AND id IS NOT ?').get(v.path, v.method, id ?? null)) {
         throw conflict('相同路径和请求方式的接口已存在')
       }
       if (id === undefined) {
         const result = this.db.prepare(`INSERT INTO api (name, code, path, method, auth, user_agents, mode, datasource_id, sql_text,
-          params, fields, filters, key_fields, cron, cron_timezone, allow_empty, timeout_seconds, max_rows, enabled, external_auth, xingchen, auth_connection_id, xingchen_connection_id, created_at, updated_at, tenant_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...columns, time, time, tenantId)
+          params, fields, filters, key_fields, cron, cron_timezone, allow_empty, timeout_seconds, max_rows, enabled, xingchen, auth_connection_id, xingchen_connection_id, created_at, updated_at, tenant_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...columns, time, time, tenantId)
         const apiId = Number(result.lastInsertRowid)
         this.db.prepare('UPDATE api SET access_policy = ?, row_filters = ? WHERE id = ?')
           .run(JSON.stringify(v.accessPolicy), filterSignature(v.fields, v.filters), apiId)
@@ -341,7 +340,7 @@ export class Apis {
       if (input.projectIds !== undefined) this.projects.assign(tenantId, id, input.projectIds, integer(input, 'projectVersion', '项目归类版本', 1, Number.MAX_SAFE_INTEGER))
       this.db.prepare(`UPDATE api SET name = ?, code = ?, path = ?, method = ?, auth = ?, user_agents = ?, mode = ?,
         datasource_id = ?, sql_text = ?, params = ?, fields = ?, filters = ?, key_fields = ?, cron = ?, cron_timezone = ?, allow_empty = ?,
-        timeout_seconds = ?, max_rows = ?, enabled = ?, external_auth = ?, xingchen = ?, auth_connection_id = ?, xingchen_connection_id = ?, version = version + 1, updated_at = ? WHERE id = ?`).run(...columns, time, id)
+        timeout_seconds = ?, max_rows = ?, enabled = ?, xingchen = ?, auth_connection_id = ?, xingchen_connection_id = ?, version = version + 1, updated_at = ? WHERE id = ?`).run(...columns, time, id)
       const stored: IndexedApi = { id, fields: v.fields, filters: v.filters }
       const filtersChanged = filterSignature(current.fields, current.filters) !== filterSignature(v.fields, v.filters)
       if (current.mode !== v.mode) {

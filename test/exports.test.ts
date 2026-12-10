@@ -14,7 +14,7 @@ import { Auth } from '../server/auth.ts'
 import { loadConfig } from '../server/config.ts'
 import { openDb, transaction } from '../server/db.ts'
 import { HttpError } from '../server/errors.ts'
-import { Exports } from '../server/exports.ts'
+import { Exports, type ExportOwner } from '../server/exports.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
@@ -29,9 +29,9 @@ function fixture() {
   } }
 }
 const status = (expected: number) => (error: unknown) => error instanceof HttpError && error.status === expected
-async function completed(exports: Exports, id: string) {
+async function completed(exports: Exports, id: string, owner: ExportOwner = null) {
   for (let i = 0; i < 1000; i++) {
-    const job = exports.get(id)
+    const job = exports.get(owner, id)
     if (job.status !== 'RUNNING') return job
     await delay(10)
   }
@@ -50,8 +50,8 @@ function unpack(buffer: Buffer) {
   return { entries, json: (path: string) => JSON.parse(entries.get(path)!.toString()),
     lines: (path: string): any[] => entries.get(path)!.toString().trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) }
 }
-async function download(exports: Exports, id: string) {
-  const { stream } = await exports.download(id)
+async function download(exports: Exports, id: string, owner: ExportOwner = null) {
+  const { stream } = await exports.download(owner, id)
   return Buffer.from(await new Response(stream).arrayBuffer())
 }
 function seedLogs(f: ReturnType<typeof fixture>, n: number) {
@@ -84,9 +84,9 @@ test('full export includes every table, raw credentials, exact JSON, diagnostic 
     const external = { redacted: false, request: { headers: { Cookie: 'original-session-cookie' } } }
     f.db.prepare('INSERT INTO request_detail_log VALUES (?, ?)').run(1, JSON.stringify(trace))
     f.db.prepare('INSERT INTO request_auth_log VALUES (?, ?)').run(1, JSON.stringify(external))
-    const job = await f.exports.start()
-    await assert.rejects(f.exports.start(), status(409))
-    await assert.rejects(f.exports.download(job.id), status(409))
+    const job = await f.exports.start(null)
+    await assert.rejects(f.exports.start(null), status(409))
+    await assert.rejects(f.exports.download(null, job.id), status(409))
     const ready = await completed(f.exports, job.id)
     assert.equal(ready.status, 'READY', ready.error)
     assert.equal(ready.tableCounts!.request_log, 501)
@@ -136,27 +136,27 @@ test('full export includes every table, raw credentials, exact JSON, diagnostic 
       assert.equal(snapshot.prepare('SELECT hash FROM api_key').get()!.hash, f.db.prepare('SELECT hash FROM api_key').get()!.hash)
     } finally { snapshot.close() }
     // An already-open download remains readable if its temporary job is deleted.
-    const opened = await f.exports.download(job.id)
-    await f.exports.remove(job.id)
+    const opened = await f.exports.download(null, job.id)
+    await f.exports.remove(null, job.id)
     assert.equal(Buffer.from(await new Response(opened.stream).arrayBuffer()).length, compressed.length)
-    assert.throws(() => f.exports.get(job.id), status(404))
+    assert.throws(() => f.exports.get(null, job.id), status(404))
   } finally { await f.close() }
 })
 
 test('empty databases export valid files and null latency statistics, retain at most three jobs and clean cancellation', async () => {
   const f = fixture()
   try {
-    const cancelled = await f.exports.start()
-    await f.exports.remove(cancelled.id)
+    const cancelled = await f.exports.start(null)
+    await f.exports.remove(null, cancelled.id)
     assert.deepEqual(await readdir(join(f.dir, '.exports')), [])
     const ids: string[] = []
     for (let i = 0; i < 4; i++) {
-      const job = await f.exports.start(); ids.push(job.id)
+      const job = await f.exports.start(null); ids.push(job.id)
       const ready = await completed(f.exports, job.id)
       assert.equal(ready.status, 'READY', ready.error)
     }
-    assert.equal(f.exports.list().length, 3)
-    assert.throws(() => f.exports.get(ids[0]), status(404))
+    assert.equal(f.exports.list(null).length, 3)
+    assert.throws(() => f.exports.get(null, ids[0]), status(404))
     const archive = unpack(await download(f.exports, ids[3]))
     assert.equal(archive.lines('analysis/requests.jsonl').length, 0)
     const summary = archive.json('analysis/summary.json')
@@ -175,7 +175,7 @@ test('exports capture a consistent WAL snapshot while calls continue to be recor
     writer = setInterval(() => {
       f.logs.write({ tenantId: DEFAULT_TENANT, requestId: 'concurrent-' + written++, at: new Date().toISOString(), apiId: null, mode: null, elapsedMs: 5, rowCount: 0, ok: true, error: null })
     }, 1)
-    const ready = await completed(f.exports, (await f.exports.start()).id)
+    const ready = await completed(f.exports, (await f.exports.start(null)).id)
     clearInterval(writer)
     assert.equal(ready.status, 'READY', ready.error)
     assert.ok(written > 0)
@@ -192,10 +192,10 @@ test('worker failures clean partial files and do not expose server paths', async
   const f = fixture()
   const broken = new Exports({ ...f.config, dbFile: join(f.dir, 'missing.sqlite') })
   try {
-    const job = await completed(broken, (await broken.start()).id)
+    const job = await completed(broken, (await broken.start(null)).id)
     assert.equal(job.status, 'FAILED')
     assert.ok(!JSON.stringify(job).includes(f.dir))
-    await assert.rejects(broken.download(job.id), status(409))
+    await assert.rejects(broken.download(null, job.id), status(409))
     // Filesystem cleanup follows the failure notification.
     await broken.close()
     assert.deepEqual(await readdir(join(f.dir, '.exports')), [])
@@ -233,17 +233,79 @@ test('restart clears old job files and expiration rejects downloads', async t =>
   const f = fixture()
   const next = new Exports(f.config)
   try {
-    const ready = await completed(f.exports, (await f.exports.start()).id)
+    const ready = await completed(f.exports, (await f.exports.start(null)).id)
     assert.equal(ready.status, 'READY')
     // The service owns one process; reinitialization models the next process starting.
     await next.initialize()
     assert.deepEqual(await readdir(join(f.dir, '.exports')), [])
-    await assert.rejects(f.exports.download(ready.id), status(404))
-    const current = await completed(next, (await next.start()).id)
+    await assert.rejects(f.exports.download(null, ready.id), status(404))
+    const current = await completed(next, (await next.start(null)).id)
     assert.equal(current.status, 'READY')
     t.mock.timers.enable({ apis: ['Date'], now: Date.parse(current.expiresAt!) + 1 })
-    assert.throws(() => next.get(current.id), status(404))
-    await assert.rejects(next.download(current.id), status(404))
+    assert.throws(() => next.get(null, current.id), status(404))
+    await assert.rejects(next.download(null, current.id), status(404))
     t.mock.timers.reset()
   } finally { await next.close(); await f.close() }
+})
+
+test('a tenant export holds only the tenant\'s own data, without what others share with it or the platform key', async () => {
+  const f = fixture()
+  try {
+    await f.auth.bootstrap()
+    const sales = f.apis.tenants.create({ code: 'sales', name: '销售部' })
+    // The default tenant shares an identity service and its staff directory with sales.
+    const uap = f.apis.connections.save(DEFAULT_TENANT, undefined, { kind: 'EXTERNAL_AUTH', name: 'UAP', shared: true, config: {
+      url: 'https://uap.example.invalid/verify', method: 'GET', inputHeader: 'Authorization', inputPrefix: 'Bearer ', tokenLocation: 'header',
+      tokenName: 'Authorization', headers: { 'X-Service-Key': 'default-shared-secret' }, successPath: 'active', successValue: true, bindings: [] } }, { platformAdmin: true })
+    f.sources.save(DEFAULT_TENANT, undefined, { name: 'hq', host: '127.0.0.1', port: 1, database: 'hq', username: 'hq', password: 'default-db-password' })
+    const hq = f.apis.save(DEFAULT_TENANT, undefined, { name: 'hq', code: 'hq', path: '/open/hq', mode: 'MANUAL', auth: 'PUBLIC', enabled: true, fields: [{ name: 'id', type: 'string' }] })
+    f.apis.createRow(DEFAULT_TENANT, hq.id, { id: 'default-row' })
+    f.db.prepare("INSERT INTO staff_directory (tenant_id, config, snapshot_version, shared) VALUES (1, 'x', 1, 1)").run()
+    f.db.prepare("INSERT INTO staff_member (tenant_id, staff_no, data) VALUES (1, 'HQ0001', '{}')").run()
+    // Sales has its own data and uses both shared items.
+    f.apis.directory.useShared(sales.id, { useShared: true })
+    f.sources.save(sales.id, undefined, { name: 'crm', host: '127.0.0.1', port: 1, database: 'crm', username: 'crm', password: 'sales-db-password' })
+    const orders = f.apis.save(sales.id, undefined, { name: 'orders', code: 'orders', path: '/open/sales/orders', mode: 'MANUAL', auth: 'EXTERNAL',
+      authConnectionId: uap.id, accessPolicy: { enabled: false }, enabled: true, fields: [{ name: 'id', type: 'string' }] })
+    f.apis.createRow(sales.id, orders.id, { id: 'sales-row' })
+    await f.auth.createUser({ username: 'bob', password: 'bob-password-12' })
+    f.apis.tenants.addMember(sales.id, { username: 'bob', role: 'ADMIN' })
+    for (const [tenantId, path] of [[sales.id, '/open/sales/orders'], [DEFAULT_TENANT, '/open/hq'], [null, '/open/unmatched']] as const) {
+      f.logs.write({ tenantId, requestId: path, at: new Date().toISOString(), apiId: tenantId === sales.id ? orders.id : null, mode: null, elapsedMs: 1,
+        rowCount: 0, ok: true, error: null, requestTrace: { method: 'GET', path } as never,
+        // Stored details of a verification by the shared service (as older releases logged them) stay out of the export.
+        ...(tenantId === sales.id ? { externalAuthTrace: { request: { url: 'https://uap.example.invalid/verify' } } as never } : {}) })
+    }
+
+    const owner = { tenantId: sales.id, code: 'sales' }
+    const job = await f.exports.start(owner)
+    assert.match(job.filename, /^databridge-sales-export-/)
+    assert.throws(() => f.exports.get(null, job.id), status(404), 'a complete export\'s owner does not see it')
+    assert.equal((await completed(f.exports, job.id, owner)).status, 'READY')
+    const archive = unpack(await download(f.exports, job.id, owner))
+    assert.equal(archive.entries.has('raw/secret.key'), false)
+    const everything = [...archive.entries.values()].map(entry => entry.toString('latin1')).join('\n')
+    const text = [...archive.entries.entries()].filter(([name]) => !name.endsWith('.sqlite')).map(([, entry]) => entry.toString()).join('\n')
+    for (const foreign of ['default-shared-secret', 'default-db-password', 'default-row', 'HQ0001', '/open/hq', '/open/unmatched', 'uap.example']) {
+      assert.ok(!text.includes(foreign), foreign)
+    }
+    assert.ok(!everything.includes('default-row') && !everything.includes('HQ0001'), 'not in the raw snapshot either')
+    assert.ok(text.includes('sales-row') && text.includes('sales-db-password') && text.includes('/open/sales/orders'))
+    assert.equal(archive.json('manifest.json').format, 'databridge-tenant-export')
+    assert.deepEqual(archive.lines('tables/tenant.jsonl').map(row => row.code), ['sales'])
+    assert.deepEqual(archive.lines('tables/admin.jsonl').map(row => [row.username, row.password_hash]), [['bob', '']])
+    assert.deepEqual(archive.lines('tables/connection.jsonl'), [])
+    assert.equal(archive.lines('configuration/apis.jsonl')[0].auth_connection_id, uap.id, 'the reference to the shared service stays as an ID')
+
+    // Over HTTP: tenant administrators export their own tenant; members cannot.
+    const login = async (username: string, password: string) => (await f.app.request('/auth/login', { method: 'POST',
+      headers: { 'X-Requested-With': 'DataBridge', 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) })).headers.get('set-cookie')!.split(';')[0]
+    const bob = await login('bob', 'bob-password-12')
+    const listed = await f.app.request('/admin/tenant-exports', { headers: { 'X-Requested-With': 'DataBridge', 'X-DataBridge-Tenant': 'sales', cookie: bob } })
+    assert.deepEqual((await listed.json()).map((item: { id: string }) => item.id), [job.id])
+    assert.equal((await f.app.request('/admin/exports', { headers: { 'X-Requested-With': 'DataBridge', cookie: bob } })).status, 403)
+    f.apis.tenants.addMember(sales.id, { username: 'admin', role: 'ADMIN' })
+    f.apis.tenants.updateMember(sales.id, 'bob', { role: 'MEMBER' })
+    assert.equal((await f.app.request('/admin/tenant-exports', { headers: { 'X-Requested-With': 'DataBridge', 'X-DataBridge-Tenant': 'sales', cookie: bob } })).status, 403)
+  } finally { await f.close() }
 })

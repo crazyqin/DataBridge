@@ -1,5 +1,5 @@
 import type { Db } from './db.ts'
-import { bad } from './errors.ts'
+import { cursor } from './input.ts'
 
 export interface AuditEntry {
   /** null for sign-ins, accounts, tenants and complete exports. */
@@ -68,18 +68,14 @@ export class Audit {
     const args: (string | number)[] = []
     if (tenantId !== null) { where.push('tenant_id = ?'); args.push(tenantId) }
     if (query.username) { where.push('username = ?'); args.push(query.username) }
-    if (query.before) {
-      if (!/^\d{1,15}$/.test(query.before)) throw bad('查询条件无效')
-      where.push('id < ?')
-      args.push(Number(query.before))
-    }
-    const limit = Math.min(Math.max(Number(query.limit) || 100, 1), 500)
+    const { before, limit } = cursor(query as Record<string, string | undefined>, 500, 100)
+    if (before !== undefined) { where.push('id < ?'); args.push(before) }
     const items = this.db.prepare(`SELECT id, tenant_id AS tenantId, at, username, action, target, method, path, status, ok = 1 AS ok, error, client,
       request_id AS requestId FROM audit_log ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-      ORDER BY id DESC LIMIT ?`).all(...args, limit) as unknown as (Omit<AuditEntry, 'ok'> & { id: number; ok: number })[]
+      ORDER BY id DESC LIMIT ?`).all(...args, limit + 1) as unknown as (Omit<AuditEntry, 'ok'> & { id: number; ok: number })[]
     return {
-      items: items.map(item => ({ ...item, ok: item.ok === 1 })),
-      nextBefore: items.length === limit ? items[items.length - 1].id : null,
+      items: items.slice(0, limit).map(item => ({ ...item, ok: item.ok === 1 })),
+      nextBefore: items.length > limit ? items[limit - 1].id : null,
     }
   }
 

@@ -1,19 +1,18 @@
+import { mkdirSync, readdirSync, rmSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-const MIGRATIONS: Migration[] = [
-  `
+/** The oldest schema this release upgrades: DataBridge 1.10.0. Older databases go through 1.12.0 first. */
+const BASELINE_VERSION = 13
+
+/** The 1.10.0 schema; a new database starts here and then takes every migration, like an upgraded one. */
+const BASELINE = `
   CREATE TABLE admin (
     username TEXT PRIMARY KEY,
     password_hash TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE api_key (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    prefix TEXT NOT NULL,
-    hash TEXT NOT NULL UNIQUE,
-    created_at TEXT NOT NULL,
-    last_used_at TEXT
+    updated_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT '',
+    last_login_at TEXT
   );
   CREATE TABLE datasource (
     id INTEGER PRIMARY KEY,
@@ -28,6 +27,10 @@ const MIGRATIONS: Migration[] = [
     version INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  );
+  CREATE TABLE connection (
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL UNIQUE, config TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
   CREATE TABLE api (
     id INTEGER PRIMARY KEY,
@@ -56,119 +59,22 @@ const MIGRATIONS: Migration[] = [
     sync_error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    cron_timezone TEXT,
+    external_auth TEXT,
+    xingchen TEXT,
+    auth_connection_id INTEGER REFERENCES connection(id) ON DELETE RESTRICT,
+    xingchen_connection_id INTEGER REFERENCES connection(id) ON DELETE RESTRICT,
+    project_version INTEGER NOT NULL DEFAULT 1,
+    access_policy TEXT NOT NULL DEFAULT '{"enabled":false,"staffBinding":"","allow":[],"deny":[]}',
+    row_generation INTEGER NOT NULL DEFAULT 0,
+    row_filters TEXT,
     UNIQUE (path, method)
   );
+  CREATE INDEX api_auth_connection ON api (auth_connection_id);
+  CREATE INDEX api_xingchen_connection ON api (xingchen_connection_id);
+  -- Stored rows are kept per generation: a sync writes a new generation in short transactions and then switches
+  -- api.row_generation to it. api_row_filter holds each filter field's comparison key per row.
   CREATE TABLE api_row (
-    api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
-    row_key TEXT NOT NULL,
-    data TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    sort INTEGER,
-    version INTEGER NOT NULL DEFAULT 1,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (api_id, row_key)
-  );
-  CREATE INDEX api_row_order ON api_row (api_id, sort, position);
-  CREATE TABLE request_log (
-    id INTEGER PRIMARY KEY,
-    request_id TEXT NOT NULL,
-    at TEXT NOT NULL,
-    api_id INTEGER,
-    mode TEXT,
-    elapsed_ms INTEGER NOT NULL,
-    row_count INTEGER NOT NULL,
-    ok INTEGER NOT NULL,
-    error TEXT
-  );
-  CREATE INDEX request_log_at ON request_log (at);
-  `,
-  `ALTER TABLE api_row ADD COLUMN remark TEXT NOT NULL DEFAULT '';`,
-  `
-  ALTER TABLE api ADD COLUMN cron_timezone TEXT;
-  CREATE TABLE sync_log (
-    id INTEGER PRIMARY KEY,
-    api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
-    started_at TEXT NOT NULL,
-    finished_at TEXT,
-    trigger TEXT NOT NULL,
-    status TEXT NOT NULL,
-    row_count INTEGER,
-    error TEXT
-  );
-  CREATE INDEX sync_log_api_id ON sync_log (api_id, id DESC);
-  `,
-  `ALTER TABLE api ADD COLUMN external_auth TEXT;`,
-  `CREATE TABLE request_auth_log (
-    log_id INTEGER PRIMARY KEY REFERENCES request_log(id) ON DELETE CASCADE,
-    detail TEXT NOT NULL
-  );`,
-  `ALTER TABLE api ADD COLUMN xingchen TEXT;`,
-  `CREATE TABLE connection (
-    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL UNIQUE, config TEXT NOT NULL,
-    version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-  );
-  ALTER TABLE api ADD COLUMN auth_connection_id INTEGER REFERENCES connection(id) ON DELETE RESTRICT;
-  ALTER TABLE api ADD COLUMN xingchen_connection_id INTEGER REFERENCES connection(id) ON DELETE RESTRICT;
-  CREATE INDEX api_auth_connection ON api(auth_connection_id);
-  CREATE INDEX api_xingchen_connection ON api(xingchen_connection_id);`,
-  `ALTER TABLE request_log ADD COLUMN method TEXT;
-  ALTER TABLE request_log ADD COLUMN path TEXT;
-  ALTER TABLE request_log ADD COLUMN status INTEGER;
-  CREATE TABLE request_detail_log (
-    log_id INTEGER PRIMARY KEY REFERENCES request_log(id) ON DELETE CASCADE,
-    detail TEXT NOT NULL
-  );`,
-  `CREATE TABLE project (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    description TEXT NOT NULL DEFAULT '',
-    version INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-  );
-  ALTER TABLE api ADD COLUMN project_version INTEGER NOT NULL DEFAULT 1;
-  CREATE TABLE api_project (
-    api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
-    project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
-    PRIMARY KEY (api_id, project_id)
-  );
-  CREATE INDEX api_project_project ON api_project(project_id);`,
-  `CREATE TABLE api_key_scoped (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL, prefix TEXT NOT NULL, hash TEXT NOT NULL UNIQUE,
-    created_at TEXT NOT NULL, last_used_at TEXT,
-    version INTEGER NOT NULL DEFAULT 1
-  );
-  INSERT INTO api_key_scoped (id, name, prefix, hash, created_at, last_used_at)
-    SELECT id, name, prefix, hash, created_at, last_used_at FROM api_key;
-  DROP TABLE api_key;
-  ALTER TABLE api_key_scoped RENAME TO api_key;
-  CREATE TABLE api_key_access (
-    key_id INTEGER NOT NULL REFERENCES api_key(id) ON DELETE CASCADE,
-    api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
-    PRIMARY KEY (key_id, api_id)
-  );
-  CREATE INDEX api_key_access_api ON api_key_access(api_id);
-  CREATE TRIGGER api_key_access_delete BEFORE DELETE ON api BEGIN
-    UPDATE api_key SET version = version + 1 WHERE id IN (SELECT key_id FROM api_key_access WHERE api_id = OLD.id);
-  END;
-  CREATE TRIGGER api_key_access_auth BEFORE UPDATE OF auth ON api WHEN OLD.auth = 'API_KEY' AND NEW.auth <> 'API_KEY' BEGIN
-    UPDATE api_key SET version = version + 1 WHERE id IN (SELECT key_id FROM api_key_access WHERE api_id = OLD.id);
-    DELETE FROM api_key_access WHERE api_id = OLD.id;
-  END;`,
-  `ALTER TABLE api ADD COLUMN access_policy TEXT NOT NULL DEFAULT '{"enabled":false,"staffBinding":"","allow":[],"deny":[]}';
-  CREATE TABLE staff_directory (
-    id INTEGER PRIMARY KEY CHECK (id = 1), config TEXT NOT NULL,
-    version INTEGER NOT NULL DEFAULT 1, snapshot_version INTEGER NOT NULL DEFAULT 0, synced_at TEXT
-  );
-  CREATE TABLE staff_member (staff_no TEXT PRIMARY KEY, data TEXT NOT NULL);
-  CREATE TABLE directory_sync (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, finished_at TEXT,
-    trigger TEXT NOT NULL, status TEXT NOT NULL, summary TEXT, error TEXT, candidate TEXT,
-    config_version INTEGER NOT NULL, source_version INTEGER NOT NULL, baseline_version INTEGER NOT NULL
-  );`,
-  // Stored rows are kept per generation: a sync writes a new generation in short transactions and then
-  // switches api.row_generation to it. api_row_filter holds each filter field's comparison key per row.
-  `CREATE TABLE api_row_generation (
     api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
     generation INTEGER NOT NULL DEFAULT 0,
     row_key TEXT NOT NULL,
@@ -180,13 +86,6 @@ const MIGRATIONS: Migration[] = [
     remark TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (api_id, generation, row_key)
   );
-  -- Rows of a missing API cannot be read and would fail the new foreign key. Copied in key order, so the new
-  -- primary key is filled sequentially (about twice as fast for large tables).
-  INSERT INTO api_row_generation (api_id, row_key, data, position, sort, version, updated_at, remark)
-    SELECT api_id, row_key, data, position, sort, version, updated_at, remark FROM api_row WHERE api_id IN (SELECT id FROM api)
-    ORDER BY api_id, row_key;
-  DROP TABLE api_row;
-  ALTER TABLE api_row_generation RENAME TO api_row;
   CREATE INDEX api_row_order ON api_row (api_id, generation, sort IS NULL, sort, position);
   CREATE TABLE api_row_filter (
     api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
@@ -196,13 +95,83 @@ const MIGRATIONS: Migration[] = [
     row_key TEXT NOT NULL,
     PRIMARY KEY (api_id, generation, name, value, row_key)
   ) WITHOUT ROWID;
-  ALTER TABLE api ADD COLUMN row_generation INTEGER NOT NULL DEFAULT 0;
-  ALTER TABLE api ADD COLUMN row_filters TEXT;`,
-  // Every account in admin has the same rights; audit_log records who did what. Usernames are kept as plain
-  // text, so the history survives deleting the account.
-  `ALTER TABLE admin ADD COLUMN created_at TEXT NOT NULL DEFAULT '';
-  ALTER TABLE admin ADD COLUMN last_login_at TEXT;
-  UPDATE admin SET created_at = updated_at;
+  CREATE TABLE sync_log (
+    id INTEGER PRIMARY KEY,
+    api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    trigger TEXT NOT NULL,
+    status TEXT NOT NULL,
+    row_count INTEGER,
+    error TEXT
+  );
+  CREATE INDEX sync_log_api_id ON sync_log (api_id, id DESC);
+  CREATE TABLE project (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE api_project (
+    api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
+    project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    PRIMARY KEY (api_id, project_id)
+  );
+  CREATE INDEX api_project_project ON api_project (project_id);
+  CREATE TABLE api_key (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL, prefix TEXT NOT NULL, hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL, last_used_at TEXT,
+    version INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE TABLE api_key_access (
+    key_id INTEGER NOT NULL REFERENCES api_key(id) ON DELETE CASCADE,
+    api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
+    PRIMARY KEY (key_id, api_id)
+  );
+  CREATE INDEX api_key_access_api ON api_key_access (api_id);
+  CREATE TRIGGER api_key_access_delete BEFORE DELETE ON api BEGIN
+    UPDATE api_key SET version = version + 1 WHERE id IN (SELECT key_id FROM api_key_access WHERE api_id = OLD.id);
+  END;
+  CREATE TRIGGER api_key_access_auth BEFORE UPDATE OF auth ON api WHEN OLD.auth = 'API_KEY' AND NEW.auth <> 'API_KEY' BEGIN
+    UPDATE api_key SET version = version + 1 WHERE id IN (SELECT key_id FROM api_key_access WHERE api_id = OLD.id);
+    DELETE FROM api_key_access WHERE api_id = OLD.id;
+  END;
+  CREATE TABLE staff_directory (
+    id INTEGER PRIMARY KEY CHECK (id = 1), config TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1, snapshot_version INTEGER NOT NULL DEFAULT 0, synced_at TEXT
+  );
+  CREATE TABLE staff_member (staff_no TEXT PRIMARY KEY, data TEXT NOT NULL);
+  CREATE TABLE directory_sync (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, finished_at TEXT,
+    trigger TEXT NOT NULL, status TEXT NOT NULL, summary TEXT, error TEXT, candidate TEXT,
+    config_version INTEGER NOT NULL, source_version INTEGER NOT NULL, baseline_version INTEGER NOT NULL
+  );
+  CREATE TABLE request_log (
+    id INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    at TEXT NOT NULL,
+    api_id INTEGER,
+    mode TEXT,
+    elapsed_ms INTEGER NOT NULL,
+    row_count INTEGER NOT NULL,
+    ok INTEGER NOT NULL,
+    error TEXT,
+    method TEXT,
+    path TEXT,
+    status INTEGER
+  );
+  CREATE INDEX request_log_at ON request_log (at);
+  CREATE TABLE request_auth_log (
+    log_id INTEGER PRIMARY KEY REFERENCES request_log(id) ON DELETE CASCADE,
+    detail TEXT NOT NULL
+  );
+  CREATE TABLE request_detail_log (
+    log_id INTEGER PRIMARY KEY REFERENCES request_log(id) ON DELETE CASCADE,
+    detail TEXT NOT NULL
+  );
+  -- Usernames are kept as plain text, so the history survives deleting the account.
   CREATE TABLE audit_log (
     id INTEGER PRIMARY KEY,
     at TEXT NOT NULL,
@@ -218,7 +187,10 @@ const MIGRATIONS: Migration[] = [
     request_id TEXT NOT NULL
   );
   CREATE INDEX audit_log_at ON audit_log (at);
-  CREATE INDEX audit_log_user ON audit_log (username, id);`,
+  CREATE INDEX audit_log_user ON audit_log (username, id);`
+
+/** Migration i takes the schema from version BASELINE_VERSION + i to BASELINE_VERSION + i + 1. */
+const MIGRATIONS: Migration[] = [
   // Tenants. Everything that existed belongs to the default tenant 1, and every existing user becomes a platform
   // administrator and an administrator of it, so nobody loses access. Tables whose names were globally unique are
   // rebuilt with the uniqueness per tenant; the others only gain a column. Child tables (rows, logs of an API,
@@ -403,6 +375,8 @@ const MIGRATIONS: Migration[] = [
   CREATE TRIGGER staff_directory_delete BEFORE DELETE ON staff_directory
   WHEN EXISTS (SELECT 1 FROM tenant WHERE directory_tenant_id = OLD.tenant_id)
   BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;`,
+  // Identity and platform settings live only in shared connections; 1.10.0 had already moved the per-API copies there.
+  `ALTER TABLE api DROP COLUMN external_auth;`,
 ]
 
 /**
@@ -418,12 +392,31 @@ export function openDb(file: string): Db {
   const db = new DatabaseSync(file)
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
   const { user_version: current } = db.prepare('PRAGMA user_version').get() as { user_version: number }
-  if (current > MIGRATIONS.length) {
+  const latest = BASELINE_VERSION + MIGRATIONS.length
+  const fail = (message: string) => {
     db.close()
-    throw new Error(`${file} has schema version ${current}, newer than this build supports (${MIGRATIONS.length}); run a newer DataBridge release`)
+    throw new Error(message)
   }
-  for (let version = current; version < MIGRATIONS.length; version++) {
-    const migration = MIGRATIONS[version]
+  if (current > latest) fail(`${file} has schema version ${current}, newer than this build supports (${latest}); run a newer DataBridge release`)
+  if (current === 0 && db.prepare('SELECT 1 FROM sqlite_schema').get()) fail(`${file} is not a DataBridge database`)
+  if (current > 0 && current < BASELINE_VERSION) {
+    fail(`${file} has schema version ${current}, from a DataBridge release before 1.10.0; upgrade to 1.12.0 first, then to this release`)
+  }
+  if (current > 0 && current < latest) {
+    try {
+      backup(db, file, current)
+    } catch (error) {
+      fail(`could not back up ${file} before upgrading it, so it was left unchanged: ${(error as Error).message}`)
+    }
+  }
+  if (current === 0) {
+    transaction(db, () => {
+      db.exec(BASELINE)
+      db.exec(`PRAGMA user_version = ${BASELINE_VERSION}`)
+    })
+  }
+  for (let version = Math.max(current, BASELINE_VERSION); version < latest; version++) {
+    const migration = MIGRATIONS[version - BASELINE_VERSION]
     const { sql, check } = typeof migration === 'string' ? { sql: migration, check: undefined } : migration
     if (check) db.exec('PRAGMA foreign_keys = OFF')
     try {
@@ -439,6 +432,29 @@ export function openDb(file: string): Db {
     }
   }
   return db
+}
+
+/** Backups kept in DATA_DIR/backups, besides the newest one of each schema version; older ones are removed. */
+const BACKUPS_KEPT = 5
+
+/**
+ * Copies the database before a schema upgrade: an upgraded database cannot be opened by the release it came from,
+ * so this copy is the way back. VACUUM INTO writes a consistent, compact copy; a failure stops the upgrade.
+ */
+function backup(db: Db, file: string, version: number) {
+  const directory = join(dirname(file), 'backups')
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  // Milliseconds keep a quick restart after a failed upgrade from colliding with the previous copy.
+  const stamp = new Date().toISOString().replaceAll(/[-:.]/g, '').replace('Z', '')
+  const target = join(directory, `${basename(file, '.db')}-${stamp}-schema${version}.db`)
+  db.exec(`VACUUM INTO '${target.replaceAll("'", "''")}'`)
+  console.log(`Schema version ${version} backed up to ${target} before upgrading`)
+  // Named by time first, so name order is age order. A failing upgrade retried many times must not push out the only
+  // copy an older release can open, so the newest backup of every schema version stays too.
+  const backups = readdirSync(directory).filter(name => /^.+-\d{8}T\d{6,9}-schema\d+\.db$/.test(name)).sort()
+  const newestPerVersion = new Map(backups.map(name => [name.match(/schema(\d+)\.db$/)![1], name]))
+  const keep = new Set([...backups.slice(-BACKUPS_KEPT), ...newestPerVersion.values()])
+  for (const name of backups.filter(name => !keep.has(name))) rmSync(join(directory, name), { force: true })
 }
 
 /** Runs fn atomically. SQLite calls are synchronous, so nothing else interleaves with it. */

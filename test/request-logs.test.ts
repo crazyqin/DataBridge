@@ -7,13 +7,12 @@ import { Apis } from '../server/apis.ts'
 import { createApp } from '../server/app.ts'
 import { Auth } from '../server/auth.ts'
 import { loadConfig } from '../server/config.ts'
-import { now, openDb } from '../server/db.ts'
+import { openDb } from '../server/db.ts'
 import { validateExternalAuth } from '../server/external-auth.ts'
 import { Logs } from '../server/logs.ts'
 import { callDiagnostics } from '../server/request-diagnostics.ts'
 import { Sources } from '../server/sources.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
-import { undoTenants } from './legacy.ts'
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-request-log-'))
@@ -49,7 +48,8 @@ test('24-hour stats count every recorded outcome across pagination and preserve 
     f.apis.remove(DEFAULT_TENANT, api.id)
     for (let i = 0; i < 600; i++) write(end - 1, true)
     assert.ok(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, { limit: '8' }).items.every(item => item.ok))
-    assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, { limit: '1000' }).items.length, 500)
+    // Out-of-range paging is refused rather than quietly changed.
+    assert.throws(() => f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, { limit: '1000' }), /limit 必须是 1 到 500/)
     const stats = f.logs.stats({ tenantId: DEFAULT_TENANT, unrouted: true })
     assert.deepEqual(stats, { from: new Date(start).toISOString(), to: new Date(end).toISOString(), total: 604, failed: 3 })
     const failures = f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, { from: stats.from, to: stats.to, ok: 'false' })
@@ -237,29 +237,6 @@ test('call details require admin access, remain readable after API deletion and 
     f.logs.prune(30)
     assert.equal(f.db.prepare('SELECT count(*) AS n FROM request_detail_log').get()!.n, 0)
     assert.equal((await f.app.request(path, { headers })).status, 404)
-  } finally { await f.close() }
-})
-
-test('v1.2.1 logs upgrade without losing summaries and remain explicitly without input previews', async () => {
-  const f = fixture()
-  try {
-    f.logs.write({ tenantId: DEFAULT_TENANT, requestId: 'legacy-request', at: now(), apiId: null, mode: 'MANUAL', elapsedMs: 3, rowCount: 2, ok: true, error: null })
-    undoTenants(f.db)
-    f.db.exec(`DROP TRIGGER api_key_access_delete; DROP TRIGGER api_key_access_auth; DROP TABLE api_key_access;
-      DROP TABLE api_project; DROP TABLE project; ALTER TABLE api DROP COLUMN project_version;
-      DROP TABLE request_detail_log; ALTER TABLE request_log DROP COLUMN method;
-      ALTER TABLE request_log DROP COLUMN path; ALTER TABLE request_log DROP COLUMN status; ALTER TABLE api DROP COLUMN access_policy; DROP TABLE staff_directory; DROP TABLE staff_member; DROP TABLE directory_sync; DROP TABLE api_row_filter; ALTER TABLE api DROP COLUMN row_generation; ALTER TABLE api DROP COLUMN row_filters; ALTER TABLE admin DROP COLUMN created_at; ALTER TABLE admin DROP COLUMN last_login_at; DROP TABLE audit_log; PRAGMA user_version = 7;`)
-    const upgraded = openDb(f.config.dbFile)
-    try {
-      const logs = new Logs(upgraded), item = logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0]
-      assert.equal(item.requestId, 'legacy-request')
-      assert.equal(item.rowCount, 2)
-      assert.equal(item.hasRequest, false)
-      assert.equal(item.status, null)
-      assert.deepEqual(logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, item.id), { request: null, externalAuth: null })
-    } finally { upgraded.close() }
-    assert.equal((await f.app.request('/open/new-request')).status, 404)
-    assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].hasRequest, true)
   } finally { await f.close() }
 })
 

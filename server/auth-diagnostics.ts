@@ -15,6 +15,15 @@ export interface ExternalAuthTrace {
   checks: { path: string; expected: Json; actual: Json | null; exists: boolean; matched: boolean }[]
 }
 
+/**
+ * A verification through an identity service another tenant shares: the outcome without its address, headers or
+ * responses, which belong to the sharing tenant.
+ */
+export function outcomeOnly(trace: ExternalAuthTrace): ExternalAuthTrace {
+  return { at: trace.at, elapsedMs: trace.elapsedMs, ok: trace.ok, error: trace.error, redacted: true,
+    detail: '身份服务由其他租户共享，请求和响应详情仅平台管理员测试时可见', request: null, response: null, checks: [] }
+}
+
 export const AUTH_PREVIEW_BYTES = 8192
 const REDACTED = '[REDACTED]'
 export const sensitiveName = (name: string) => /authorization|cookie|token|secret|password|passwd|credential|digest|signature|(?:api|service)[_-]?key/i.test(name)

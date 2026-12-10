@@ -1,5 +1,6 @@
 import { transaction, type Db } from './db.ts'
 import { bad, notFound } from './errors.ts'
+import { cursor } from './input.ts'
 import { parse, stringify } from './json.ts'
 import type { ExternalAuthTrace } from './auth-diagnostics.ts'
 import type { CallRequestTrace } from './request-diagnostics.ts'
@@ -73,20 +74,20 @@ export class Logs {
     if (query.ok === 'true' || query.ok === 'false') { where.push('ok = ?'); args.push(query.ok === 'true' ? 1 : 0) }
     if (query.from) { where.push('at >= ?'); args.push(instant(query.from, '开始时间')) }
     if (query.to) { where.push('at <= ?'); args.push(instant(query.to, '结束时间')) }
-    if (query.before) { where.push('id < ?'); args.push(Number(query.before)) }
+    const { before, limit } = cursor(query as Record<string, string | undefined>, 500, 100)
+    if (before !== undefined) { where.push('id < ?'); args.push(before) }
     if (args.some(arg => typeof arg === 'number' && !Number.isSafeInteger(arg))) throw bad('查询条件无效')
-    const limit = Math.min(Math.max(Number(query.limit) || 100, 1), 500)
     const items = this.db.prepare(`SELECT id, request_id AS requestId, at, api_id AS apiId, mode, elapsed_ms AS elapsedMs,
       row_count AS rowCount, ok = 1 AS ok, error, method, path, status,
       EXISTS (SELECT 1 FROM request_auth_log WHERE log_id = request_log.id) AS hasExternalAuth,
       EXISTS (SELECT 1 FROM request_detail_log WHERE log_id = request_log.id) AS hasRequest
       FROM request_log WHERE ${where.join(' AND ')}
-      ORDER BY id DESC LIMIT ?`).all(...args, limit) as (Omit<LogEntry, 'externalAuthTrace' | 'requestTrace' | 'ok'> & {
+      ORDER BY id DESC LIMIT ?`).all(...args, limit + 1) as (Omit<LogEntry, 'externalAuthTrace' | 'requestTrace' | 'ok'> & {
         id: number; ok: number; hasExternalAuth: number; hasRequest: number; method: string | null; path: string | null; status: number | null
       })[]
     return {
-      items: items.map(item => ({ ...item, ok: item.ok === 1, hasExternalAuth: item.hasExternalAuth === 1, hasRequest: item.hasRequest === 1 })),
-      nextBefore: items.length === limit ? items[items.length - 1].id : null,
+      items: items.slice(0, limit).map(item => ({ ...item, ok: item.ok === 1, hasExternalAuth: item.hasExternalAuth === 1, hasRequest: item.hasRequest === 1 })),
+      nextBefore: items.length > limit ? items[limit - 1].id : null,
     }
   }
 

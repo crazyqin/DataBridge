@@ -2,6 +2,7 @@ import { now, transaction, type Db } from './db.ts'
 import { bad, conflict, notFound } from './errors.ts'
 import { choice, integer, text } from './input.ts'
 import type { JsonObject } from './json.ts'
+import { insertAccount, type NewAccount } from './auth.ts'
 
 /** The tenant everything belonged to before tenants existed; its API paths need no tenant prefix. */
 export const DEFAULT_TENANT = 1
@@ -74,12 +75,14 @@ export class Tenants {
     }
   }
 
-  create(input: JsonObject): Tenant {
+  /** Creates the tenant with its first administrator: an existing account (adminUsername) or a new one, all or nothing. */
+  create(input: JsonObject, newAdmin?: NewAccount): Tenant {
     const code = text(input, 'code', '租户编码', { max: 32 })
     if (!CODE.test(code)) throw bad('租户编码需以小写字母开头，只含小写字母、数字和 -，长度 2 到 32 个字符')
     if (RESERVED.includes(code)) throw bad(`租户编码 ${code} 为系统保留`)
     const { name, maxConcurrentQueries } = this.settings(input)
     const adminUsername = input.adminUsername == null || input.adminUsername === '' ? null : text(input, 'adminUsername', '租户管理员', { max: 50 })
+    if (adminUsername && newAdmin) throw bad('租户管理员请选择已有账号或新建账号，二者只能选一个')
     return transaction(this.db, () => {
       if (this.db.prepare('SELECT 1 FROM tenant WHERE code = ?').get(code)) throw conflict('租户编码已存在')
       if (this.db.prepare('SELECT 1 FROM tenant WHERE name = ?').get(name)) throw conflict('租户名称已存在')
@@ -90,7 +93,8 @@ export class Tenants {
       const at = now()
       const id = Number(this.db.prepare('INSERT INTO tenant (code, name, max_concurrent_queries, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
         .run(code, name, maxConcurrentQueries, at, at).lastInsertRowid)
-      if (adminUsername) this.insertMember(id, adminUsername, 'ADMIN')
+      if (newAdmin) insertAccount(this.db, newAdmin)
+      if (newAdmin || adminUsername) this.insertMember(id, newAdmin?.username ?? adminUsername!, 'ADMIN')
       return this.get(id)
     })
   }

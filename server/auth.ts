@@ -49,6 +49,16 @@ function newPassword(value: unknown): string {
   return value
 }
 
+export interface NewAccount { username: string; passwordHash: string; platformAdmin: boolean }
+
+/** Inserts a prepared account; usernames are unique regardless of case. */
+export function insertAccount(db: Db, account: NewAccount) {
+  if (db.prepare('SELECT 1 FROM admin WHERE username = ? COLLATE NOCASE').get(account.username)) throw conflict('用户名已存在')
+  const time = now()
+  db.prepare('INSERT INTO admin (username, password_hash, platform_admin, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+    .run(account.username, account.passwordHash, account.platformAdmin ? 1 : 0, time, time)
+}
+
 interface ApiKey {
   id: number; name: string; prefix: string; createdAt: string; lastUsedAt: string | null; version: number; apiIds: number[]
 }
@@ -161,15 +171,18 @@ export class Auth {
     return this.user(row)
   }
 
-  async createUser(input: JsonObject): Promise<User> {
+  /** Checks a new account and hashes its password; the caller inserts it, possibly together with other changes. */
+  async prepareUser(input: JsonObject): Promise<NewAccount> {
     const username = text(input, 'username', '用户名', { max: 50, pattern: USERNAME })
     const platformAdmin = flag(input, 'platformAdmin', '平台管理员', false)
-    const hash = await hashPassword(newPassword(input.password))
-    if (this.db.prepare('SELECT 1 FROM admin WHERE username = ? COLLATE NOCASE').get(username)) throw conflict('用户名已存在')
-    const time = now()
-    this.db.prepare('INSERT INTO admin (username, password_hash, platform_admin, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
-      .run(username, hash, platformAdmin ? 1 : 0, time, time)
-    return this.getUser(username)
+    const passwordHash = await hashPassword(newPassword(input.password))
+    return { username, passwordHash, platformAdmin }
+  }
+
+  async createUser(input: JsonObject): Promise<User> {
+    const account = await this.prepareUser(input)
+    insertAccount(this.db, account)
+    return this.getUser(account.username)
   }
 
   /** Grants or withdraws platform administration; nobody withdraws their own, so one administrator always remains. */

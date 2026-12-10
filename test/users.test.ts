@@ -11,7 +11,6 @@ import { loadConfig } from '../server/config.ts'
 import { openDb } from '../server/db.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
-import { DEFAULT_TENANT } from '../server/tenants.ts'
 
 describe('users and operation records', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'databridge-users-'))

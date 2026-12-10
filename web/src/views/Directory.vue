@@ -11,7 +11,7 @@ interface SyncRecord { id: number; startedAt: string; finishedAt: string | null;
 const state = ref<DirectoryState>()
 const form = ref<DirectoryConfig>({ datasourceId: 0, sql: '', cron: '0 0 2 * * *', timezone: 'Asia/Shanghai', scheduled: true, timeoutSeconds: 60, maxRows: 100000, changeThreshold: 20,
   mapping: { staffNo: '工号', name: '姓名', departments: ['org_name_lv1', 'org_name_lv2', 'org_name_lv3', 'org_name_lv4'], employmentUnified: '用工方式_统一工号', employmentLocal: '用工方式_本地', posts: ['岗位1', '岗位2'] } })
-const sources = ref<Datasource[]>([]), history = ref<SyncRecord[]>([]), members = ref<StaffMember[]>([])
+const sources = ref<Datasource[]>([]), history = ref<SyncRecord[]>([]), historyNext = ref<number | null>(null), members = ref<StaffMember[]>([])
 const total = ref(0), page = ref(1), search = ref(''), busy = ref(false), previewRows = ref<StaffMember[]>()
 const tab = ref('members'), previewOpen = ref(false), previewTruncated = ref(false)
 const candidate = ref<{ id: number; total: number; items: { kind: string; person: StaffMember; previous: StaffMember | null }[] }>()
@@ -19,12 +19,12 @@ const candidatePage = ref(1), candidateOpen = ref(false)
 const statuses: Record<string, string> = { RUNNING: '同步中', SUCCESS: '成功覆盖', FORCED: '已强制覆盖', PENDING: '差异过大，待处理', FAILED: '失败，保留原目录', SUPERSEDED: '候选批次已失效' }
 const stamp = (value: string | null | undefined) => value ? new Date(value).toLocaleString() : '—'
 async function loadMembers() {
-  const result = await request<{ total: number; items: StaffMember[] }>(`/admin/directory/members?page=${page.value}&search=${encodeURIComponent(search.value)}`)
+  const result = await request<{ total: number; items: StaffMember[] }>(`/admin/directory/members?page=${page.value}&pageSize=50&search=${encodeURIComponent(search.value)}`)
   members.value = result.items; total.value = result.total
 }
 async function refresh() {
   await Promise.all([request<DirectoryState>('/admin/directory').then(value => { state.value = value }),
-    request<SyncRecord[]>('/admin/directory/history').then(value => { history.value = value }), loadMembers()])
+    request<{ items: SyncRecord[]; nextBefore: number | null }>('/admin/directory/history').then(value => { history.value = value.items; historyNext.value = value.nextBefore }), loadMembers()])
 }
 async function save() {
   busy.value = true
@@ -60,7 +60,7 @@ async function setShared(shared: boolean) {
   finally { busy.value = false }
 }
 async function inspect(id: number, nextPage = 1) {
-  const result = await request<{ total: number; items: { kind: string; person: StaffMember; previous: StaffMember | null }[] }>(`/admin/directory/history/${id}/candidate?page=${nextPage}`)
+  const result = await request<{ total: number; items: { kind: string; person: StaffMember; previous: StaffMember | null }[] }>(`/admin/directory/history/${id}/candidate?page=${nextPage}&pageSize=50`)
   candidate.value = { id, ...result }; candidatePage.value = nextPage; candidateOpen.value = true
 }
 async function force(id: number) {
@@ -71,8 +71,10 @@ async function force(id: number) {
   finally { busy.value = false }
 }
 async function older() {
-  const last = history.value.at(-1)
-  if (last) history.value.push(...await request<SyncRecord[]>(`/admin/directory/history?before=${last.id}`))
+  if (historyNext.value === null) return
+  const page = await request<{ items: SyncRecord[]; nextBefore: number | null }>(`/admin/directory/history?before=${historyNext.value}`)
+  history.value.push(...page.items)
+  historyNext.value = page.nextBefore
 }
 onMounted(async () => {
   await Promise.all([refresh(), request<Datasource[]>('/admin/datasources').then(value => { sources.value = value })])
@@ -122,7 +124,7 @@ onMounted(async () => {
     </el-tab-pane>
     <el-tab-pane label="同步历史" name="history">
       <el-table :data="history"><el-table-column prop="id" label="批次" width="80" /><el-table-column label="开始时间" min-width="180"><template #default="{ row }">{{ stamp(row.startedAt) }}</template></el-table-column><el-table-column label="触发" width="80"><template #default="{ row }">{{ row.trigger === 'MANUAL' ? '手动' : '定时' }}</template></el-table-column><el-table-column label="结果" min-width="170"><template #default="{ row }">{{ statuses[row.status] || row.status }}</template></el-table-column><el-table-column label="差异 / 原因" min-width="320"><template #default="{ row }"><span v-if="row.summary">{{ row.summary.before }} → {{ row.summary.after }} 人；新增 {{ row.summary.added }}，移除 {{ row.summary.removed }}，变更 {{ row.summary.updated }}；数量变化 {{ row.summary.changePercent.toFixed(1) }}%</span><span v-else>{{ row.error || '—' }}</span></template></el-table-column><el-table-column label="操作" width="140"><template #default="{ row }"><el-button v-if="row.status === 'PENDING'" link type="primary" @click="inspect(row.id)">查看差异与覆盖</el-button></template></el-table-column></el-table>
-      <el-button v-if="history.length >= 50" @click="older">加载更早记录</el-button>
+      <el-button v-if="historyNext !== null" @click="older">加载更早记录</el-button>
     </el-tab-pane>
   </el-tabs></el-card>
   <el-dialog v-model="previewOpen" title="同步预览（不会覆盖目录）" width="min(1000px, 95vw)"><p>最多预览 20 人{{ previewTruncated ? '，还有更多结果' : '' }}。</p><el-table :data="previewRows"><el-table-column prop="staffNo" label="工号" /><el-table-column prop="name" label="姓名" /><el-table-column label="部门" min-width="250"><template #default="{ row }">{{ row.department.filter(Boolean).join(' / ') }}</template></el-table-column><el-table-column label="岗位"><template #default="{ row }">{{ row.posts.join('、') }}</template></el-table-column><el-table-column prop="employmentUnified" label="统一用工" /><el-table-column prop="employmentLocal" label="本地用工" /></el-table></el-dialog>

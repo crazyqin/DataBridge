@@ -4,6 +4,8 @@ import { body as object, choice, integer, list, NAME, text } from './input.ts'
 import { isObject, parse, stringify, type Json, type JsonObject } from './json.ts'
 import { convert, FIELD_TYPES, identity, type FieldType } from './values.ts'
 import { AUTH_PREVIEW_BYTES, authRedactor, maskCredential, plainDiagnostics, sensitiveName, readAuthResponse, transportDetail, type ExternalAuthTrace } from './auth-diagnostics.ts'
+import { TenantSlots } from './slots.ts'
+import { DEFAULT_TENANT } from './tenants.ts'
 
 export const AUTH_PARAM_PREFIX = '_auth_'
 export const TEST_CREDENTIAL_HEADER = 'X-DataBridge-Test-Credential'
@@ -195,15 +197,16 @@ function serviceRequest(config: ExternalAuthConfig, headers: Headers, outgoing: 
 }
 
 export class ExternalAuth {
-  private active = 0
-  private readonly maxConcurrent: number
+  private readonly slots: TenantSlots
 
-  constructor(maxConcurrent: number) {
-    this.maxConcurrent = maxConcurrent
+  /** maxConcurrent applies to each tenant separately. */
+  constructor(maxConcurrent: number | ((tenantId: number) => number)) {
+    this.slots = new TenantSlots(maxConcurrent)
   }
 
+  /** tenantId is whose share of concurrent verifications the call uses. */
   async verify(config: ExternalAuthConfig | null, credential: string | undefined,
-    diagnostic?: (trace: ExternalAuthTrace) => void, options: { redact?: boolean | 'credentials' } = {}): Promise<QueryIdentity> {
+    diagnostic?: (trace: ExternalAuthTrace) => void, options: { redact?: boolean | 'credentials'; tenantId?: number } = {}): Promise<QueryIdentity> {
     const started = performance.now()
     // 'credentials' keeps original values but hides the token and secret headers sent to the service.
     const redact = options.redact ?? true
@@ -212,7 +215,7 @@ export class ExternalAuth {
     const preview = trace.redacted ? authRedactor(config, credential) : plainDiagnostics
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
-    let active = false
+    let release: (() => void) | undefined
     let response: Response | undefined
     try {
       if (!config) throw new HttpError(503, '尚未配置外部身份验证')
@@ -222,9 +225,8 @@ export class ExternalAuth {
       }
       const token = credential.slice(config.inputPrefix.length)
       if (!token || token.length > 4096 || /[\s,\x00-\x1f\x7f]/.test(token)) throw unauthorized('缺少或无效的身份凭证')
-      if (this.active >= this.maxConcurrent) throw new HttpError(503, '身份验证繁忙，请稍后再试')
-      this.active++
-      active = true
+      release = this.slots.take(options.tenantId ?? DEFAULT_TENANT)
+      if (!release) throw new HttpError(503, '身份验证繁忙，请稍后再试')
       timer = setTimeout(() => controller.abort(), config.timeoutSeconds * 1000)
       const headers = new Headers(config.headers)
       const now = Date.now()
@@ -338,7 +340,7 @@ export class ExternalAuth {
     } finally {
       if (response?.body && !response.body.locked) await response.body.cancel().catch(() => {})
       clearTimeout(timer)
-      if (active) this.active--
+      release?.()
       trace.elapsedMs = Math.round(performance.now() - started)
       diagnostic?.(trace)
     }

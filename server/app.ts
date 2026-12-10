@@ -7,19 +7,19 @@ import { bodyLimit } from 'hono/body-limit'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import type { Api, Apis, Row } from './apis.ts'
 import { userAgentAllowed } from './apis.ts'
-import { Exports } from './exports.ts'
+import { Exports, type ExportOwner } from './exports.ts'
 import type { Auth } from './auth.ts'
 import { Audit, type AuditResource } from './audit.ts'
 import type { Config } from './config.ts'
 import { now, type Db } from './db.ts'
 import { bad, forbidden, HttpError, notFound, unauthorized } from './errors.ts'
-import { body, id, integer } from './input.ts'
+import { body, cursor, id, integer, paging } from './input.ts'
 import { parse, stringify, stringifyForBrowser, type Json, type JsonObject } from './json.ts'
 import type { Logs, LogView } from './logs.ts'
 import { SourceError } from './query.ts'
 import type { Sources } from './sources.ts'
 import { ExternalAuth, TEST_CREDENTIAL_HEADER, validateExternalAuth } from './external-auth.ts'
-import type { ExternalAuthTrace } from './auth-diagnostics.ts'
+import { outcomeOnly, type ExternalAuthTrace } from './auth-diagnostics.ts'
 import { Xingchen } from './xingchen.ts'
 import { DataSkill } from './dataskill.ts'
 import { callDiagnostics, dataPreview } from './request-diagnostics.ts'
@@ -27,6 +27,8 @@ import { pause } from './row-store.ts'
 import type { OpenResult } from './row-worker.ts'
 import { validatePolicy, type AccessDecision } from './access.ts'
 import { DEFAULT_TENANT, type Scope } from './tenants.ts'
+import { TenantSlots } from './slots.ts'
+import { openApi } from './openapi.ts'
 
 type Env = { Variables: { requestId: string; user: string; scope: Scope | undefined; externalAuthTrace: ExternalAuthTrace | undefined;
   authorization: AccessDecision | undefined; audit: { action: string; target: string | null } | undefined;
@@ -87,13 +89,14 @@ function withDetail(error: unknown): never {
 
 export function createApp({ config, db, auth, sources, apis, logs, audit = new Audit(db), exports = new Exports(config) }: Services) {
   const app = new Hono<Env>()
-  const externalAuth = new ExternalAuth(config.maxConcurrentQueries)
-  const dataskill = new DataSkill(config, apis.connections, externalAuth, apis.directory)
-  const xingchen = new Xingchen(config.maxConcurrentQueries)
   const tenants = apis.tenants
-  let activeQueries = 0
-  /** Calls in progress per tenant; a tenant with its own limit cannot take all realtime query slots. */
-  const activeByTenant = new Map<number, number>()
+  // Each tenant has its own share of realtime queries, identity verifications and Xingchen forwards: its own limit,
+  // else MAX_CONCURRENT_QUERIES. A tenant whose database or upstream is slow cannot turn other tenants' calls away.
+  const tenantLimit = (tenantId: number) => tenants.queryLimit(tenantId) ?? config.maxConcurrentQueries
+  const externalAuth = new ExternalAuth(tenantLimit)
+  const dataskill = new DataSkill(config, apis.connections, externalAuth, apis.directory)
+  const xingchen = new Xingchen(tenantLimit)
+  const queries = new TenantSlots(tenantLimit)
 
   const isHttps = (c: Ctx) => config.secureCookies === 'auto'
     ? config.trustProxy > 0 && c.req.header('X-Forwarded-Proto') === 'https'
@@ -212,7 +215,9 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     c.set('user', user)
     if (!PLATFORM_ROUTE.test(c.req.path)) {
       // Membership is read on every request, so removing a member takes effect at once.
-      const scope = tenants.resolve(user, c.req.header(TENANT_HEADER) || 'default')
+      // Download links cannot send headers, so a GET may name the tenant in the query instead.
+      const code = c.req.header(TENANT_HEADER) || (c.req.method === 'GET' ? c.req.query('tenant') : undefined) || 'default'
+      const scope = tenants.resolve(user, code)
       if (!scope) throw notFound('租户不存在或没有访问权限')
       if (scope.status !== 'ACTIVE' && c.req.method !== 'GET') throw forbidden('租户已停用，只能查看')
       c.set('scope', scope)
@@ -248,13 +253,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       xingchen: api.xingchen && (member || foreign(api.xingchenConnectionId) ? { ...api.xingchen, baseUrl: '' } : api.xingchen) }
   }
   const connectionActor = (c: Ctx) => ({ platformAdmin: c.get('scope')!.platformAdmin })
-  /** Saving an API with inline identity or platform settings creates or extends shared connections. */
-  const rejectInlineConnections = (c: Ctx, input: JsonObject) => {
-    if (c.get('scope')?.role === 'ADMIN') return
-    if ((input.auth === 'EXTERNAL' && input.authConnectionId == null && input.externalAuth != null)
-      || (input.mode === 'XINGCHEN' && input.xingchenConnectionId == null)) throw forbidden('只有租户管理员可以新建或修改连接，请选择已有连接')
-  }
-
+  /** Whether a test's identity service belongs to another tenant and its details must stay hidden; platform administrators see them. */
+  const sharedFrom = (c: Ctx, owner: number | undefined) => owner !== c.get('scope')!.tenantId && !c.get('scope')!.platformAdmin
   app.post('/admin/password', audited('修改密码'), async c => {
     const input = await readJson(c)
     await auth.changePassword(c.get('user'), input.currentPassword, input.newPassword)
@@ -278,7 +278,15 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   })
 
   app.get('/admin/tenants', platformAdmin, c => admin(c, tenants.list()))
-  app.post('/admin/tenants', audited('新建租户', 'tenant'), platformAdmin, async c => admin(c, tenants.create(await readJson(c)), 201))
+  app.post('/admin/tenants', audited('新建租户', 'tenant'), platformAdmin, async c => {
+    const input = await readJson(c)
+    // newAdmin creates the tenant administrator's account in the same step.
+    const newAdmin = input.newAdmin == null ? undefined : await auth.prepareUser({ ...body(input.newAdmin), platformAdmin: false })
+    const tenant = tenants.create(input, newAdmin)
+    // One request creates two things; the operation record names both.
+    if (newAdmin) c.get('audit')!.action = `新建租户并新增用户 ${newAdmin.username}`
+    return admin(c, tenant, 201)
+  })
   app.put('/admin/tenants/:id', audited('修改租户', 'tenant'), platformAdmin, async c => admin(c, tenants.update(id(c.req.param('id')), await readJson(c))))
   app.post('/admin/tenants/:id/enable', audited('启用租户', 'tenant'), platformAdmin, c => admin(c, apis.setTenantStatus(id(c.req.param('id')), 'ACTIVE')))
   app.post('/admin/tenants/:id/disable', audited('停用租户', 'tenant'), platformAdmin, c => admin(c, apis.setTenantStatus(id(c.req.param('id')), 'DISABLED')))
@@ -287,18 +295,23 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     return c.body(null, 202)
   })
 
-  app.get('/admin/exports', platformAdmin, c => admin(c, exports.list()))
-  app.post('/admin/exports', audited('生成完整导出', 'export'), platformAdmin, async c => admin(c, await exports.start(), 202))
-  app.get('/admin/exports/:id', platformAdmin, c => admin(c, exports.get(c.req.param('id'))))
-  app.get('/admin/exports/:id/download', audited('下载完整导出', 'export'), platformAdmin, async c => {
-    const { job, stream } = await exports.download(c.req.param('id'))
-    return c.body(stream, 200, { 'Content-Type': 'application/gzip', 'Content-Length': String(job.bytes),
-      'Content-Disposition': `attachment; filename="${job.filename}"`, 'Cache-Control': 'private, no-store' })
-  })
-  app.delete('/admin/exports/:id', audited('删除完整导出', 'export'), platformAdmin, async c => {
-    await exports.remove(c.req.param('id'))
-    return c.body(null, 204)
-  })
+  // Complete exports hold every tenant's data and the encryption key; tenant exports hold one tenant's own data.
+  const exportRoutes = (path: string, guard: MiddlewareHandler<Env>, owner: (c: Ctx) => ExportOwner) => {
+    app.get(path, guard, c => admin(c, exports.list(owner(c))))
+    app.post(path, audited('生成数据导出', 'export'), guard, async c => admin(c, await exports.start(owner(c)), 202))
+    app.get(`${path}/:id`, guard, c => admin(c, exports.get(owner(c), c.req.param('id'))))
+    app.get(`${path}/:id/download`, audited('下载数据导出', 'export'), guard, async c => {
+      const { job, stream } = await exports.download(owner(c), c.req.param('id'))
+      return c.body(stream, 200, { 'Content-Type': 'application/gzip', 'Content-Length': String(job.bytes),
+        'Content-Disposition': `attachment; filename="${job.filename}"`, 'Cache-Control': 'private, no-store' })
+    })
+    app.delete(`${path}/:id`, audited('删除数据导出', 'export'), guard, async c => {
+      await exports.remove(owner(c), c.req.param('id'))
+      return c.body(null, 204)
+    })
+  }
+  exportRoutes('/admin/exports', platformAdmin, () => null)
+  exportRoutes('/admin/tenant-exports', tenantAdmin, c => ({ tenantId: tenantOf(c), code: c.get('scope')!.code }))
 
   // ---- tenant: members and operation records ----
 
@@ -348,11 +361,10 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.put('/admin/directory/source', audited('切换人员目录来源'), tenantAdmin, async c => admin(c, apis.directory.useShared(tenantOf(c), await readJson(c))))
   app.post('/admin/directory/preview', audited('预览人员目录'), tenantAdmin, async c => admin(c, await apis.directory.preview(tenantOf(c), await readJson(c)).catch(withDetail)))
   app.post('/admin/directory/sync', audited('同步人员目录'), tenantAdmin, async c => admin(c, await apis.directory.sync(tenantOf(c)).catch(withDetail)))
-  app.get('/admin/directory/history', c => admin(c, apis.directory.history(tenantOf(c), c.req.query('before') === undefined ? undefined : id(c.req.query('before')))))
-  const directoryPage = (c: Ctx) => integer({ page: Number(c.req.query('page') ?? 1) }, 'page', '页码', 1, 1_000_000)
-  app.get('/admin/directory/members', c => admin(c, apis.directory.members(tenantOf(c), (c.req.query('search') ?? '').slice(0, 200), directoryPage(c))))
+  app.get('/admin/directory/history', c => admin(c, apis.directory.history(tenantOf(c), cursor(c.req.query(), 200, 50))))
+  app.get('/admin/directory/members', c => admin(c, apis.directory.members(tenantOf(c), (c.req.query('search') ?? '').slice(0, 200), paging(c.req.query(), 200, 50))))
   app.get('/admin/directory/options', c => admin(c, apis.directory.options(tenantOf(c))))
-  app.get('/admin/directory/history/:id/candidate', c => admin(c, apis.directory.candidate(tenantOf(c), id(c.req.param('id')), directoryPage(c))))
+  app.get('/admin/directory/history/:id/candidate', c => admin(c, apis.directory.candidate(tenantOf(c), id(c.req.param('id')), paging(c.req.query(), 200, 50))))
   app.post('/admin/directory/history/:id/force', audited('强制覆盖人员目录'), tenantAdmin, c => admin(c, apis.directory.force(tenantOf(c), id(c.req.param('id')))))
   app.post('/admin/access/preview', audited('预览人员授权'), async c => {
     const input = await readJson(c)
@@ -383,10 +395,12 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   })
   app.patch('/admin/projects/:id/apis', audited('调整项目接口', 'project'), async c => admin(c, apis.projects.changeMembers(tenantOf(c), id(c.req.param('id')), await readJson(c))))
 
+  // The tenant's enabled open APIs for callers, as OpenAPI 3.0; only signed-in members can read it.
+  app.get('/admin/api-docs', c => admin(c, openApi(apis.list(tenantOf(c)),
+    { tenant: tenants.get(tenantOf(c)).name, origin: new URL(c.req.url).origin })))
   app.get('/admin/apis', c => admin(c, apis.list(tenantOf(c)).map(api => ({ ...api, externalAuth: null, xingchen: null }))))
   app.post('/admin/apis', audited('新建接口', 'api'), async c => {
     const input = await readJson(c)
-    rejectInlineConnections(c, input)
     return admin(c, apiView(c, apis.save(tenantOf(c), undefined, input)), 201)
   })
   /** Verify the edited identity configuration without requiring a data source or SQL. */
@@ -397,7 +411,9 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     const settings = input.connectionId != null
       ? apis.connections.auth(tenantOf(c), integer(input, 'connectionId', '身份服务连接', 1, Number.MAX_SAFE_INTEGER))
       : validateExternalAuth(input.externalAuth)
-    await externalAuth.verify(settings, c.req.header(TEST_CREDENTIAL_HEADER), trace => c.set('externalAuthTrace', trace)).catch(error => {
+    const foreign = input.connectionId != null && sharedFrom(c, apis.connections.owner(Number(input.connectionId)))
+    await externalAuth.verify(settings, c.req.header(TEST_CREDENTIAL_HEADER), trace => c.set('externalAuthTrace', foreign ? outcomeOnly(trace) : trace),
+      { tenantId: tenantOf(c) }).catch(error => {
       if (error instanceof HttpError && error.status === 401) throw bad(error.message)
       throw error
     })
@@ -407,7 +423,6 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.post('/admin/apis/test', audited('测试接口'), async c => {
     const input = await readJson(c)
     const api = body(input.api ?? null)
-    rejectInlineConnections(c, api)
     const tenantId = tenantOf(c)
     const local = api.mode === 'MANUAL'
     // Names and routes may still be unfilled; validate the selected execution mode.
@@ -418,7 +433,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     })
     const started = performance.now()
     const identity = draft.auth === 'EXTERNAL' ? await externalAuth.verify(apis.identityConfig(draft), c.req.header(TEST_CREDENTIAL_HEADER),
-      trace => c.set('externalAuthTrace', trace)).catch(error => {
+      trace => c.set('externalAuthTrace', sharedFrom(c, draft.authConnectionId === null ? tenantId : apis.connections.owner(draft.authConnectionId)) ? outcomeOnly(trace) : trace),
+      { tenantId }).catch(error => {
       // A bad test token does not mean the administrator's own session has expired.
       if (error instanceof HttpError && error.status === 401) throw bad(error.message)
       throw error
@@ -426,7 +442,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     if (draft.auth === 'EXTERNAL') apis.directory.authorize(tenantId, draft.accessPolicy, identity, null, value => c.set('authorization', value))
     if (local) return admin(c, { elapsedMs: Math.round(performance.now() - started), authorization: c.get('authorization'), externalAuthTrace: c.get('externalAuthTrace') })
     if (draft.mode === 'XINGCHEN') {
-      const response = await xingchen.forward(draft, body(input.params ?? {}), identity, { signal: c.req.raw.signal, blocking: true })
+      const response = await xingchen.forward(draft, body(input.params ?? {}), identity, { tenantId, signal: c.req.raw.signal, blocking: true })
       return admin(c, { elapsedMs: Math.round(performance.now() - started), response: parse(await response.text()),
         externalAuthTrace: c.get('externalAuthTrace'), authorization: c.get('authorization') })
     }
@@ -437,7 +453,6 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.get('/admin/apis/:id', c => admin(c, apiView(c, apis.get(tenantOf(c), id(c.req.param('id'))))))
   app.put('/admin/apis/:id', audited('修改接口', 'api'), async c => {
     const input = await readJson(c)
-    rejectInlineConnections(c, input)
     return admin(c, apiView(c, apis.save(tenantOf(c), id(c.req.param('id')), input)))
   })
   app.delete('/admin/apis/:id', audited('删除接口', 'api'), c => {
@@ -448,20 +463,12 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.post('/admin/apis/:id/disable', audited('停用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), id(c.req.param('id')), false))))
   app.post('/admin/apis/:id/copy', audited('复制接口', 'api'), c => admin(c, apiView(c, apis.copy(tenantOf(c), id(c.req.param('id')))), 201))
   app.post('/admin/apis/:id/sync', audited('立即同步', 'api'), async c => admin(c, await apis.sync(tenantOf(c), id(c.req.param('id'))).catch(withDetail)))
-  app.get('/admin/apis/:id/sync-history', c => {
-    const before = c.req.query('before')
-    if (before !== undefined && (!/^\d+$/.test(before) || !Number.isSafeInteger(Number(before)) || Number(before) < 1)) {
-      throw bad('同步记录游标无效')
-    }
-    return admin(c, apis.syncHistory(tenantOf(c), id(c.req.param('id')), before === undefined ? undefined : Number(before)))
-  })
+  app.get('/admin/apis/:id/sync-history', c => admin(c, apis.syncHistory(tenantOf(c), id(c.req.param('id')), cursor(c.req.query(), 200, 50))))
 
   // ---- stored rows ----
 
   app.get('/admin/apis/:id/rows', async c => {
-    const query = { page: Number(c.req.query('page') ?? 1), pageSize: Number(c.req.query('pageSize') ?? 50) }
-    const page = integer(query, 'page', '页码', 1, 1_000_000)
-    const pageSize = integer(query, 'pageSize', '每页条数', 1, 200)
+    const { page, pageSize } = paging(c.req.query(), 200, 50)
     return admin(c, await apis.rows(tenantOf(c), id(c.req.param('id')), page, pageSize, c.req.query('search') ?? ''))
   })
   app.post('/admin/apis/:id/rows', audited('新增数据行', 'api'), async c => admin(c, apis.createRow(tenantOf(c), id(c.req.param('id')), await readJson(c)), 201))
@@ -574,7 +581,9 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       if (api.auth === 'EXTERNAL') diagnostic.stage('identity')
       const identity = api.auth === 'EXTERNAL'
         ? await externalAuth.verify(apis.identityConfig(api), api.externalAuth ? c.req.header(api.externalAuth.inputHeader) : undefined,
-          trace => { externalAuthTrace = trace }, { redact: 'credentials' }) : undefined
+          // Stored with the tenant's call log: another tenant's shared service is recorded by its outcome only.
+          trace => { externalAuthTrace = api.authConnectionId !== null && apis.connections.owner(api.authConnectionId) !== api.tenantId ? outcomeOnly(trace) : trace },
+          { redact: 'credentials', tenantId: api.tenantId }) : undefined
       if (api.auth === 'EXTERNAL') {
         diagnostic.stage('authorization')
         apis.directory.authorize(api.tenantId, api.accessPolicy, identity, api.version, value => { diagnostic.trace.authorization = value })
@@ -584,7 +593,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       if (api.mode === 'XINGCHEN') {
         diagnostic.parameters(input)
         if (api.auth !== 'EXTERNAL') throw new HttpError(503, '星辰转发必须使用外部身份验证')
-        const response = await xingchen.forward(api, input, identity, { signal: c.req.raw.signal,
+        const response = await xingchen.forward(api, input, identity, { tenantId: api.tenantId, signal: c.req.raw.signal,
           onResponseBody: diagnostic.captureResponseBody, onStreamDone: (failure, summary) => {
             diagnostic.captureStream(summary)
             streamOutcome = { failure }
@@ -596,13 +605,9 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       }
       const paging = pagination(api, input)
       diagnostic.parameters(paging.input, paging.page, paging.pageSize)
-      const tenantLimit = tenants.queryLimit(api.tenantId)
-      const tenantActive = activeByTenant.get(api.tenantId) ?? 0
-      if (api.mode === 'REALTIME' && (activeQueries >= config.maxConcurrentQueries || (tenantLimit !== null && tenantActive >= tenantLimit))) {
-        throw new HttpError(503, '服务繁忙，请稍后再试')
-      }
-      activeQueries++
-      activeByTenant.set(api.tenantId, tenantActive + 1)
+      // Stored rows are read by the row workers; only queries against the tenant's databases take a slot.
+      const release = api.mode === 'REALTIME' ? queries.take(api.tenantId) : () => {}
+      if (!release) throw new HttpError(503, '服务繁忙，请稍后再试')
       let rows: Row[] | undefined
       let stored: OpenResult | undefined
       let total: number | undefined
@@ -618,10 +623,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
           rows = await apis.query(api, paging.input, identity)
         }
       } finally {
-        activeQueries--
-        const remaining = (activeByTenant.get(api.tenantId) ?? 1) - 1
-        if (remaining) activeByTenant.set(api.tenantId, remaining)
-        else activeByTenant.delete(api.tenantId)
+        release()
       }
       count = stored ? stored.count : rows!.length
       const meta: Record<string, Json> = { count, source: api.mode, request_id: requestId }

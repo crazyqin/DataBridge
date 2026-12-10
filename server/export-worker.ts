@@ -8,7 +8,8 @@ import { decrypt } from './config.ts'
 import { archiveFiles } from './export-archive.ts'
 import { parse, stringify } from './json.ts'
 
-interface Input { dbFile: string; directory: string; secretKey: Uint8Array; timezone: string; logRetentionDays: number; filename: string }
+/** tenantId null exports everything; a number exports only that tenant's own data. */
+interface Input { dbFile: string; directory: string; secretKey: Uint8Array; timezone: string; logRetentionDays: number; filename: string; tenantId: number | null }
 const input = workerData as Input
 const secretKey = Buffer.from(input.secretKey)
 const files: { path: string; bytes: number; sha256: string; rows?: number }[] = []
@@ -66,6 +67,54 @@ const metrics = `COUNT(*) AS calls, SUM(ok) AS successes, SUM(1 - ok) AS failure
   MAX(CASE WHEN rank = (n * 95 + 99) / 100 THEN elapsed_ms END) AS p95_ms,
   MAX(CASE WHEN rank = (n * 99 + 99) / 100 THEN elapsed_ms END) AS p99_ms`
 
+/** Tables that have no tenant column: what decides whether their rows belong to the exported tenant. */
+const BY_PARENT: Record<string, string> = {
+  api_row: 'api_id IN (SELECT id FROM api)',
+  api_row_filter: 'api_id IN (SELECT id FROM api)',
+  sync_log: 'api_id IN (SELECT id FROM api)',
+  api_project: 'api_id IN (SELECT id FROM api) AND project_id IN (SELECT id FROM project)',
+  api_key_access: 'key_id IN (SELECT id FROM api_key) AND api_id IN (SELECT id FROM api)',
+  // Calls through another tenant's shared identity service: its address, headers and responses stay out.
+  request_auth_log: `log_id IN (SELECT l.id FROM request_log l LEFT JOIN api a ON a.id = l.api_id
+    WHERE a.auth_connection_id IS NULL OR a.auth_connection_id IN (SELECT id FROM connection))`,
+  request_detail_log: 'log_id IN (SELECT id FROM request_log)',
+  admin: 'username IN (SELECT username FROM tenant_member)',
+}
+
+/**
+ * Reduces the snapshot copy to one tenant's own data. Rows of other tenants go, including connections and a staff
+ * directory they share with this tenant, calls that matched no API and platform records; account password hashes are
+ * blanked. Tables with a tenant column are filtered by it; a table this function does not know fails the export
+ * rather than leaving its rows in.
+ */
+function keepTenant(file: string, tenantId: number) {
+  const db = new DatabaseSync(file)
+  try {
+    db.exec('PRAGMA foreign_keys = OFF')
+    // Triggers guard cross-tenant references in the live database; in this copy they would refuse the deletions.
+    const triggers = db.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'").all() as { name: string; sql: string }[]
+    db.exec('BEGIN')
+    for (const trigger of triggers) db.exec(`DROP TRIGGER ${quote(trigger.name)}`)
+    const tables = (db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[]).map(row => row.name)
+    const columns = (table: string) => (db.prepare(`PRAGMA table_info(${quote(table)})`).all() as { name: string }[]).map(column => column.name)
+    db.prepare('DELETE FROM tenant WHERE id != ?').run(tenantId)
+    // NULL tenants (unmatched calls, platform records) are not this tenant's either.
+    for (const table of tables.filter(name => name !== 'tenant' && columns(name).includes('tenant_id'))) {
+      db.prepare(`DELETE FROM ${quote(table)} WHERE tenant_id IS NOT ?`).run(tenantId)
+    }
+    for (const table of tables.filter(name => name !== 'tenant' && !columns(name).includes('tenant_id'))) {
+      if (!BY_PARENT[table]) throw new Error(`No tenant rule for table ${table}`)
+      db.exec(`DELETE FROM ${quote(table)} WHERE NOT (${BY_PARENT[table]})`)
+    }
+    db.exec("UPDATE admin SET password_hash = ''")
+    // The ID counters are the platform's; they would tell how many tenants, projects and keys exist.
+    db.exec('DELETE FROM sqlite_sequence')
+    for (const trigger of triggers) db.exec(trigger.sql)
+    db.exec('COMMIT')
+    db.exec('VACUUM')
+  } finally { db.close() }
+}
+
 async function main() {
   for (const folder of ['raw', 'tables', 'configuration', 'analysis']) await mkdir(join(input.directory, folder), { mode: 0o700 })
   progress('snapshot', '正在创建一致性数据库快照')
@@ -78,8 +127,13 @@ async function main() {
     await backup(source, join(input.directory, 'raw/databridge.sqlite'))
   } finally { source.close() }
   await chmod(join(input.directory, 'raw/databridge.sqlite'), 0o600)
+  if (input.tenantId !== null) {
+    progress('snapshot', '正在筛选本租户的数据')
+    keepTenant(join(input.directory, 'raw/databridge.sqlite'), input.tenantId)
+  }
   await register('raw/databridge.sqlite')
-  await write('raw/secret.key', secretKey.toString('base64') + '\n')
+  // The key decrypts every tenant's settings; only a complete export carries it.
+  if (input.tenantId === null) await write('raw/secret.key', secretKey.toString('base64') + '\n')
   const db = new DatabaseSync(join(input.directory, 'raw/databridge.sqlite'), { readOnly: true })
   try {
     const tables = db.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as { name: string; sql: string }[]
@@ -103,7 +157,7 @@ async function main() {
         yield row
       }
     }
-    await writeRows('configuration/apis.jsonl', decoded('api', ['user_agents', 'params', 'fields', 'filters', 'key_fields', 'external_auth', 'xingchen', 'access_policy'], ['external_auth', 'xingchen']))
+    await writeRows('configuration/apis.jsonl', decoded('api', ['user_agents', 'params', 'fields', 'filters', 'key_fields', 'xingchen', 'access_policy'], ['xingchen']))
     await writeRows('configuration/connections.jsonl', decoded('connection', ['config'], ['config']))
     await writeRows('configuration/datasources.jsonl', decoded('datasource', [], ['password']))
     await writeRows('configuration/directory.jsonl', decoded('staff_directory', ['config'], ['config']))
@@ -146,9 +200,16 @@ async function main() {
     ['day_utc', 'calls', 'successes', 'failures', 'success_rate', 'failure_rate', 'mean_ms'])
     await writeRows('analysis/sync_history.csv', rows(db, 'SELECT * FROM sync_log ORDER BY id'),
       ['id', 'api_id', 'started_at', 'finished_at', 'trigger', 'status', 'row_count', 'error'])
-    await write('README.txt', `DataBridge 完整原始导出（格式版本 1）\n快照时间：${snapshotAt}\n\n` +
-      '导出内容\n- raw/databridge.sqlite：完整 SQLite 一致性快照，包含全部表、索引、触发器和原始字段。\n' +
-      '- raw/secret.key：该快照使用的加密密钥；configuration/ 下已提供解密后的完整连接、数据源和接口配置。\n' +
+    const tenant = input.tenantId === null ? undefined : db.prepare('SELECT code, name FROM tenant WHERE id = ?').get(input.tenantId) as { code: string; name: string }
+    await write('README.txt', (tenant
+      ? `DataBridge 租户数据导出（格式版本 1）\n租户：${tenant.name}（${tenant.code}）\n快照时间：${snapshotAt}\n\n` +
+        '导出范围\n只包含本租户自己的数据：接口、数据、项目、数据源、连接、调用密钥、人员目录、成员、调用日志和操作记录。\n' +
+        '其他租户的数据不在其中，包括其他租户共享给本租户的连接和人员目录：引用共享连接的接口只保留连接 ID；使用共享目录时只保留目录来源 ID。\n' +
+        '账号只包含本租户成员，不含密码哈希；未匹配任何接口的调用和平台级操作记录不在其中。不包含平台加密密钥，raw/databridge.sqlite 中的加密字段无法解密，解密后的本租户配置见 configuration/。\n\n' +
+        '导出内容\n- raw/databridge.sqlite：筛选为本租户数据后的 SQLite 一致性快照。\n'
+      : `DataBridge 完整原始导出（格式版本 1）\n快照时间：${snapshotAt}\n\n` +
+        '导出内容\n- raw/databridge.sqlite：完整 SQLite 一致性快照，包含全部表、索引、触发器和原始字段。\n' +
+        '- raw/secret.key：该快照使用的加密密钥；configuration/ 下已提供解密后的完整连接、数据源和接口配置。\n') +
       '- tables/*.jsonl：所有业务表逐行导出，字段名与原数据库一致；JSON 文本字段保留原始字符串。\n' +
       '- schema.json：各表建表语句、字段类型、主键和外键。\n' +
       '- analysis/requests.jsonl：每次调用摘要、请求响应详情和外部身份验证详情，通过日志 ID 关联；详情缺失时为 null。\n' +
@@ -159,7 +220,7 @@ async function main() {
       '范围与解释\n所有内容不脱敏，包括凭据、内部地址、SQL 和业务原始值。导出不是当前页面的一页，也不应用日志列表筛选。\n' +
       '范围限于 DataBridge 当前已保存的数据；不连接外部数据库执行查询，不抓取外部服务的数据、服务器控制台日志、源码或环境变量。\n' +
       `日志保留配置为 ${input.logRetentionDays} 天；已清理的记录无法补回。响应预览此前被截断、脱敏或未保存的部分（例如完整 SSE 流）无法恢复，原有 truncated/redacted/note 标记保留。\n` +
-      '管理员密码和调用 API Key 原值从未保存，导出保留其哈希；公开密钥前缀不能用于恢复完整 Key。\n' +
+      '管理员密码和调用 API Key 原值从未保存，导出只有其哈希（租户导出不含密码哈希）；公开密钥前缀不能用于恢复完整 Key。\n' +
       'api_id 可以为空或指向已删除的接口。api_name_current 表示导出时名称；调用时接口快照在 requests.jsonl 的 request.api 中。ok=1/0 表示调用成功/失败，包括 SSE 流内结果，不能仅用 HTTP 状态替代。\n' +
       'JSONL 一行一个对象，使用支持大整数和精确小数的读取器；CSV 导入 Excel 时将标识符设为文本以保留前导零。\n\n' +
       'Python 读取（无需第三方库）\n' +
@@ -168,10 +229,11 @@ async function main() {
       '  db = sqlite3.connect("file:raw/databridge.sqlite?mode=ro", uri=True)\n' +
       '  print(db.execute("SELECT mode, COUNT(*), AVG(elapsed_ms) FROM request_log GROUP BY mode").fetchall())\n')
     const app = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }
-    const manifest = { format: 'databridge-full-export', formatVersion: 1, appVersion: app.version,
+    const manifest = { format: tenant ? 'databridge-tenant-export' : 'databridge-full-export', formatVersion: 1, appVersion: app.version,
+      ...(tenant ? { tenant: { id: input.tenantId, ...tenant } } : {}),
       snapshotAt, generatedAt: new Date().toISOString(), schemaVersion: db.prepare('PRAGMA user_version').get()!.user_version,
       redacted: false, timezone: input.timezone, logRetentionDays: input.logRetentionDays,
-      scope: 'all persisted DataBridge data', tableCounts: counts, files }
+      scope: tenant ? 'the tenant\'s own persisted data' : 'all persisted DataBridge data', tableCounts: counts, files }
     await writeFile(join(input.directory, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 })
   } finally { db.close() }
   progress('archive', '正在压缩并校验导出包')

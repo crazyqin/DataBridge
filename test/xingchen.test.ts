@@ -41,13 +41,20 @@ function fixture() {
     apis.stopSchedules(); await sources.closeAll(); db.close(); rmSync(dir, { recursive: true, force: true })
   } }
 }
-const definition = (url: string): JsonObject => ({
-  name: 'test-agent', code: 'test_agent', path: '/open/test-agent', method: 'POST', mode: 'XINGCHEN', auth: 'EXTERNAL', accessPolicy: { enabled: false }, enabled: true,
-  externalAuth: { url: `${url}/identity`, method: 'GET', inputHeader: 'Authorization', inputPrefix: 'Bearer ',
+type ConnectionIds = { authConnectionId: number; xingchenConnectionId: number }
+/** Saves the identity service and the Xingchen platform at `url` as connections. */
+function connections(f: ReturnType<typeof fixture>, url: string): ConnectionIds {
+  const identity = f.apis.connections.save(DEFAULT_TENANT, undefined, { name: 'identity', kind: 'EXTERNAL_AUTH', config: {
+    url: `${url}/identity`, method: 'GET', inputHeader: 'Authorization', inputPrefix: 'Bearer ',
     tokenLocation: 'header', tokenName: 'Authorization', tokenPrefix: 'Bearer ', successPath: 'active', successValue: true,
-    bindings: [{ name: '_auth_staff_code', path: 'data.staffCode', type: 'string' }] },
-  params: [{ name: 'q', type: 'string', required: true }, { name: 'conversation_id', type: 'string', required: false }],
-  xingchen: { baseUrl: `${url}/v1`, appId: 'test-app', apiKey: 'synthetic-platform-key', publicKey: keys.publicKey,
+    bindings: [{ name: '_auth_staff_code', path: 'data.staffCode', type: 'string' }] } })
+  const platform = f.apis.connections.save(DEFAULT_TENANT, undefined, { name: 'platform', kind: 'XINGCHEN', config: { baseUrl: `${url}/v1` } })
+  return { authConnectionId: identity.id, xingchenConnectionId: platform.id }
+}
+const definition = (ids: ConnectionIds): JsonObject => ({
+  name: 'test-agent', code: 'test_agent', path: '/open/test-agent', method: 'POST', mode: 'XINGCHEN', auth: 'EXTERNAL', accessPolicy: { enabled: false }, enabled: true,
+  ...ids, params: [{ name: 'q', type: 'string', required: true }, { name: 'conversation_id', type: 'string', required: false }],
+  xingchen: { appId: 'test-app', apiKey: 'synthetic-platform-key', publicKey: keys.publicKey,
     staffCodeBinding: '_auth_staff_code', inputMappings: [{ parameter: 'q', variable: 'q' }], queryParam: 'q',
     conversationParam: 'conversation_id', responseMode: 'blocking' },
 })
@@ -106,20 +113,21 @@ test('saved and draft forwarding authenticate first, encrypt trusted staff, and 
     })
   })
   const f = fixture()
-  const api = f.apis.save(DEFAULT_TENANT, undefined, definition(upstream.url))
   const call = (input: unknown, token = 'Bearer user-test-token') => f.app.request('/open/test-agent', {
     method: 'POST', headers: { Authorization: token, 'Content-Type': 'application/json' }, body: JSON.stringify(input),
   })
   try {
+    const ids = connections(f, upstream.url)
+    const api = f.apis.save(DEFAULT_TENANT, undefined, definition(ids))
     await t.test('encrypted persistence, round trip, updates and stale versions', () => {
       const stored = f.db.prepare('SELECT xingchen FROM api WHERE id = ?').get(api.id) as { xingchen: string }
       for (const secret of [upstream.url, 'synthetic-platform-key', keys.publicKey, 'test-app']) assert.ok(!stored.xingchen.includes(secret))
       assert.deepEqual(f.apis.get(DEFAULT_TENANT, api.id).xingchen, api.xingchen)
       assert.equal(api.datasourceId, null)
       assert.equal(api.sql, null)
-      const updated = f.apis.save(DEFAULT_TENANT, api.id, { ...definition(upstream.url), version: api.version })
+      const updated = f.apis.save(DEFAULT_TENANT, api.id, { ...definition(ids), version: api.version })
       assert.equal(updated.version, api.version + 1)
-      assert.throws(() => f.apis.save(DEFAULT_TENANT, api.id, { ...definition(upstream.url), version: api.version }), status(409))
+      assert.throws(() => f.apis.save(DEFAULT_TENANT, api.id, { ...definition(ids), version: api.version }), status(409))
     })
     await t.test('blocking response and multi-turn conversation are preserved without platform headers', async () => {
       const response = await call({ q: '示例查询', conversation_id: 'previous-test' })
@@ -179,7 +187,7 @@ test('saved and draft forwarding authenticate first, encrypt trusted staff, and 
       assert.equal((await call({ q: 'test' })).status, 502)
     })
     await t.test('GET forwards query parameters and empty search results', async () => {
-      const get = { ...definition(upstream.url), code: 'get_agent', path: '/open/get-agent', method: 'GET' }
+      const get = { ...definition(ids), code: 'get_agent', path: '/open/get-agent', method: 'GET' }
       f.apis.save(DEFAULT_TENANT, undefined, get)
       upstreamBody = '{"event":"message","answer":"[]"}'
       const response = await f.app.request('/open/get-agent?q=test', { headers: { Authorization: 'Bearer user-test-token' } })
@@ -189,7 +197,7 @@ test('saved and draft forwarding authenticate first, encrypt trusted staff, and 
     await t.test('admin test works on unsaved forwarding config and uses blocking without a datasource', async () => {
       await f.auth.bootstrap()
       const login = await f.app.request('/auth/login', { method: 'POST', headers: { 'X-Requested-With': 'DataBridge', 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'test-admin-password' }) })
-      const draft = definition(upstream.url)
+      const draft = definition(ids)
       ;(draft.xingchen as JsonObject).responseMode = 'streaming'
       const response = await f.app.request('/admin/apis/test', { method: 'POST', headers: {
         Cookie: login.headers.get('set-cookie')!.split(';')[0], 'X-Requested-With': 'DataBridge', 'Content-Type': 'application/json',
@@ -202,7 +210,7 @@ test('saved and draft forwarding authenticate first, encrypt trusted staff, and 
       assert.equal(received.at(-1)!.body.mode, 'blocking')
     })
     await t.test('SSE bytes and error events are passed through and final logs reflect stream outcome', async () => {
-      const draft = definition(upstream.url)
+      const draft = definition(ids)
       ;(draft.xingchen as JsonObject).responseMode = 'streaming'
       f.apis.save(DEFAULT_TENANT, api.id, { ...draft, version: f.apis.get(DEFAULT_TENANT, api.id).version })
       upstreamType = 'text/event-stream'
@@ -234,12 +242,15 @@ test('saved and draft forwarding authenticate first, encrypt trusted staff, and 
 test('forwarding validates public keys, identity and parameter mappings without accepting a public API', async () => {
   const f = fixture()
   try {
-    const draft = definition('http://127.0.0.1')
+    const draft = definition(connections(f, 'http://127.0.0.1'))
+    assert.equal(f.apis.validate(DEFAULT_TENANT, draft).xingchen!.baseUrl, 'http://127.0.0.1/v1')
     assert.throws(() => f.apis.validate(DEFAULT_TENANT, { ...draft, auth: 'PUBLIC' }), status(400))
+    for (const baseUrl of ['https://user:pass@example.com/v1', 'file:///tmp/test']) {
+      assert.throws(() => f.apis.connections.save(DEFAULT_TENANT, undefined, { name: 'invalid', kind: 'XINGCHEN', config: { baseUrl } }), status(400))
+    }
     const change = (value: JsonObject) => ({ ...draft, xingchen: { ...draft.xingchen as JsonObject, ...value } })
     for (const value of [
-      { publicKey: '04' + '0'.repeat(128) }, { publicKey: keys.publicKey.slice(2) }, { baseUrl: 'https://user:pass@example.com/v1' },
-      { baseUrl: 'file:///tmp/test' }, { appId: '../test' }, { apiKey: 'key\r\ninjected: yes' }, { staffCodeBinding: 'q' },
+      { publicKey: '04' + '0'.repeat(128) }, { publicKey: keys.publicKey.slice(2) }, { appId: '../test' }, { apiKey: 'key\r\ninjected: yes' }, { staffCodeBinding: 'q' },
       { queryParam: 'unknown' }, { inputMappings: [{ parameter: 'unknown', variable: 'q' }] },
       { inputMappings: [{ parameter: 'q', variable: 'q' }, { parameter: 'q', variable: 'q' }] },
     ] as JsonObject[]) assert.throws(() => f.apis.validate(DEFAULT_TENANT, change(value)), status(400))
@@ -257,7 +268,7 @@ test('timeouts, cancellation and response bounds release forwarding capacity', a
     res.setHeader('Content-Type', 'application/json'); res.end('{"event":"message","answer":"[]"}')
   })
   try {
-    const api = f.apis.validate(DEFAULT_TENANT, definition(upstream.url))
+    const api = f.apis.validate(DEFAULT_TENANT, definition(connections(f, upstream.url)))
     const forward = new Xingchen(1)
     const identity = { _auth_staff_code: '00042' }
     await t.test('timeout and abort during headers', async () => {

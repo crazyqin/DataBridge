@@ -39,7 +39,7 @@ export class DataSkill {
     const auth = this.connections.auth(DEFAULT_TENANT, config.authConnectionId)
     const binding = auth.bindings.find(b => b.name === config.staffCodeBinding && b.type === 'string')
     if (!binding) throw new HttpError(503, '反馈身份服务缺少 string 工号映射')
-    const identity = await this.auth.verify({ ...auth, bindings: [binding] }, request.headers.get(auth.inputHeader) ?? undefined)
+    const identity = await this.auth.verify({ ...auth, bindings: [binding] }, request.headers.get(auth.inputHeader) ?? undefined, undefined, { tenantId: DEFAULT_TENANT })
     const staff = identity[config.staffCodeBinding]
     if (typeof staff !== 'string' || !staff.trim() || staff.length > 64) throw new HttpError(502, '身份服务返回无效工号')
     const action: StudioAction = target.endsWith('/status') ? 'status' : target.endsWith('/withdraw') ? 'withdraw'

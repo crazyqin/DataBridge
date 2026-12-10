@@ -2,7 +2,7 @@ import { Cron } from 'croner'
 import { encrypt, decrypt, type Config } from './config.ts'
 import { now, transaction, type Db } from './db.ts'
 import { bad, conflict, forbidden, HttpError } from './errors.ts'
-import { body, flag, integer, list, text } from './input.ts'
+import { body, flag, integer, list, text, type Cursor, type Page } from './input.ts'
 import type { JsonObject } from './json.ts'
 import { runQuery, SourceError } from './query.ts'
 import { parseSql, positional } from './sql.ts'
@@ -245,12 +245,13 @@ export class Directory {
     transaction(this.db, () => this.publish(tenantId, id, true))
     return this.get(tenantId)
   }
-  history(tenantId: number, before = Number.MAX_SAFE_INTEGER) {
-    return this.db.prepare(`SELECT id, started_at AS startedAt, finished_at AS finishedAt, trigger, status, summary, error FROM directory_sync
-      WHERE tenant_id = ? AND id < ? ORDER BY id DESC LIMIT 50`)
-      .all(tenantId, before).map(row => ({ ...row, summary: row.summary ? JSON.parse(String(row.summary)) : null }))
+  history(tenantId: number, { before, limit }: Cursor = { before: undefined, limit: 50 }) {
+    const rows = this.db.prepare(`SELECT id, started_at AS startedAt, finished_at AS finishedAt, trigger, status, summary, error FROM directory_sync
+      WHERE tenant_id = ? AND id < ? ORDER BY id DESC LIMIT ?`).all(tenantId, before ?? Number.MAX_SAFE_INTEGER, limit + 1)
+    return { items: rows.slice(0, limit).map(row => ({ ...row, summary: row.summary ? JSON.parse(String(row.summary)) : null })),
+      nextBefore: rows.length > limit ? Number(rows[limit - 1].id) : null }
   }
-  candidate(tenantId: number, id: number, page = 1) {
+  candidate(tenantId: number, id: number, { page, pageSize }: Page = { page: 1, pageSize: 50 }) {
     const row = this.db.prepare('SELECT candidate FROM directory_sync WHERE id = ? AND tenant_id = ? AND status = ?').get(id, tenantId, 'PENDING')
     if (!row?.candidate) throw bad('该批次没有待覆盖数据')
     const people = JSON.parse(String(row.candidate)) as StaffMember[]
@@ -259,19 +260,19 @@ export class Directory {
     const changes = people.flatMap<{ kind: string; person: StaffMember; previous: StaffMember | null }>(person => !previous.has(person.staffNo) ? [{ kind: '新增', person, previous: null }]
       : JSON.stringify(previous.get(person.staffNo)) !== JSON.stringify(person) ? [{ kind: '变更', person, previous: previous.get(person.staffNo)! }] : [])
     changes.push(...[...previous.values()].filter(person => !ids.has(person.staffNo)).map(person => ({ kind: '移除', person, previous: person })))
-    return { total: changes.length, items: changes.slice((page - 1) * 50, page * 50) }
+    return { items: changes.slice((page - 1) * pageSize, page * pageSize), total: changes.length, page, pageSize }
   }
   /** Staff of a directory itself; members and options below follow the directory the tenant decides access by. */
   private all(tenantId: number): StaffMember[] {
     return this.db.prepare('SELECT data FROM staff_member WHERE tenant_id = ? ORDER BY staff_no').all(tenantId).map(row => JSON.parse(String(row.data)))
   }
-  members(tenantId: number, search = '', page = 1) {
+  members(tenantId: number, search = '', { page, pageSize }: Page = { page: 1, pageSize: 50 }) {
     const directory = this.source(tenantId)
     const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`
     const where = "tenant_id = ? AND (staff_no LIKE ? ESCAPE '\\' OR json_extract(data, '$.name') LIKE ? ESCAPE '\\')"
-    return { total: Number(this.db.prepare(`SELECT count(*) AS n FROM staff_member WHERE ${where}`).get(directory, pattern, pattern)!.n),
-      items: this.db.prepare(`SELECT data FROM staff_member WHERE ${where} ORDER BY staff_no LIMIT 50 OFFSET ?`).all(directory, pattern, pattern, (page - 1) * 50)
-        .map(row => JSON.parse(String(row.data)) as StaffMember) }
+    return { items: this.db.prepare(`SELECT data FROM staff_member WHERE ${where} ORDER BY staff_no LIMIT ? OFFSET ?`)
+        .all(directory, pattern, pattern, pageSize, (page - 1) * pageSize).map(row => JSON.parse(String(row.data)) as StaffMember),
+      total: Number(this.db.prepare(`SELECT count(*) AS n FROM staff_member WHERE ${where}`).get(directory, pattern, pattern)!.n), page, pageSize }
   }
   options(tenantId: number) {
     const departments = new Map<string, (string | null)[]>(), unified = new Set<string>(), local = new Set<string>(), posts = new Set<string>()

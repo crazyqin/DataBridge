@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { formatTime, request } from '../api'
+import { formatTime, request, session } from '../api'
 import UiIcon from '../components/UiIcon.vue'
+/** tenant: export only the current tenant's own data (tenant administrators); otherwise everything (platform). */
+const props = defineProps<{ tenant?: boolean }>()
+const base = props.tenant ? '/admin/tenant-exports' : '/admin/exports'
 
 interface ExportJob {
   id: string; filename: string; status: 'RUNNING' | 'READY' | 'FAILED'; stage: string; detail: string
@@ -27,7 +30,7 @@ async function load(quiet = false) {
   if (loading.value) return
   loading.value = true
   try {
-    jobs.value = await request<ExportJob[]>('/admin/exports', { silent: quiet })
+    jobs.value = await request<ExportJob[]>(base, { silent: quiet })
     connectionError.value = false
   } catch { connectionError.value = true }
   finally { loading.value = false }
@@ -42,10 +45,11 @@ async function download(job: ExportJob) {
   if (downloading.value) return
   downloading.value = job.id
   try {
-    const current = await request<ExportJob>(`/admin/exports/${job.id}`)
+    const current = await request<ExportJob>(`${base}/${job.id}`)
     if (current.status !== 'READY') return ElMessage.warning('导出尚未完成')
     const link = document.createElement('a')
-    link.href = `/admin/exports/${job.id}/download`
+    // A link sends no tenant header; the tenant goes in the query.
+    link.href = `${base}/${job.id}/download${props.tenant ? `?tenant=${encodeURIComponent(session.tenant!.code)}` : ''}`
     link.download = job.filename
     document.body.appendChild(link)
     link.click()
@@ -56,7 +60,7 @@ async function start() {
   if (starting.value || running.value) return
   starting.value = true
   try {
-    const job = await request<ExportJob>('/admin/exports', { method: 'POST' })
+    const job = await request<ExportJob>(base, { method: 'POST' })
     jobs.value = [job, ...jobs.value.filter(item => item.id !== job.id)].slice(0, 3)
     ElMessage.success('导出任务已创建，可在本页查看进度并下载')
     if (timer) clearTimeout(timer)
@@ -67,7 +71,7 @@ async function remove(job: ExportJob) {
   if (removing.value) return
   removing.value = job.id
   try {
-    await request(`/admin/exports/${job.id}`, { method: 'DELETE' })
+    await request(`${base}/${job.id}`, { method: 'DELETE' })
     jobs.value = jobs.value.filter(item => item.id !== job.id)
     ElMessage.success(job.status === 'RUNNING' ? '导出已取消' : '导出文件已删除')
   } finally { removing.value = undefined }
@@ -78,10 +82,11 @@ onUnmounted(() => { disposed = true; if (timer) clearTimeout(timer) })
 
 <template>
   <div class="page-head">
-    <div><h2>完整导出</h2><p>打包下载全部配置、业务数据和调用日志，附 CSV / JSONL / SQLite 及分析示例</p></div>
-    <el-button type="primary" :loading="starting" :disabled="running" @click="start"><UiIcon name="exports" />生成完整导出包</el-button>
+    <div v-if="props.tenant"><h2>导出本租户数据</h2><p>打包下载「{{ session.tenant?.name }}」自己的配置、业务数据、调用日志和操作记录；其他租户共享给本租户的连接和人员目录不在其中</p></div>
+    <div v-else><h2>完整导出</h2><p>打包下载全部租户的配置、业务数据和调用日志，附 CSV / JSONL / SQLite 及分析示例</p></div>
+    <el-button type="primary" :loading="starting" :disabled="running" @click="start"><UiIcon name="exports" />{{ props.tenant ? '生成导出包' : '生成完整导出包' }}</el-button>
   </div>
-  <el-alert title="导出包不做脱敏，包含已保存的凭据、内部地址和数据库加密密钥，请妥善保管。" description="生成后可下载 1 小时，最多保留最近 3 个任务，服务重启后需重新生成。" type="warning" :closable="false" class="export-notice" />
+  <el-alert :title="props.tenant ? '导出包不做脱敏，包含本租户已保存的凭据、内部地址和数据库密码，请妥善保管。' : '导出包不做脱敏，包含已保存的凭据、内部地址和数据库加密密钥，请妥善保管。'" description="生成后可下载 1 小时，最多保留最近 3 个任务，服务重启后需重新生成。" type="warning" :closable="false" class="export-notice" />
   <el-alert v-if="connectionError" title="暂时无法更新导出状态，正在重试。可点击刷新重新获取。" type="warning" :closable="false" class="export-notice" />
   <el-card shadow="never">
     <template #header><div class="export-heading"><strong>导出任务</strong><el-button text :loading="loading" @click="load()"><UiIcon name="refresh" />刷新</el-button></div></template>

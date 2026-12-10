@@ -13,7 +13,6 @@ import type { JsonObject } from '../server/json.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
-import { undoTenants } from './legacy.ts'
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-projects-'))
@@ -154,24 +153,3 @@ test('project endpoints require admin and CSRF, expose counts and apply membersh
   } finally { await f.close() }
 })
 
-test('v1.2.8 databases upgrade with ungrouped APIs and retain rows and open routes', async () => {
-  const f = fixture()
-  try {
-    const original = f.apis.save(DEFAULT_TENANT, undefined, definition)
-    f.apis.createRow(DEFAULT_TENANT, original.id, { id: 'legacy-row' })
-    undoTenants(f.db)
-    f.db.exec(`DROP TRIGGER api_key_access_delete; DROP TRIGGER api_key_access_auth; DROP TABLE api_key_access;
-      DROP TABLE api_project; DROP TABLE project; ALTER TABLE api DROP COLUMN project_version; ALTER TABLE api DROP COLUMN access_policy; DROP TABLE staff_directory; DROP TABLE staff_member; DROP TABLE directory_sync; DROP TABLE api_row_filter; ALTER TABLE api DROP COLUMN row_generation; ALTER TABLE api DROP COLUMN row_filters; ALTER TABLE admin DROP COLUMN created_at; ALTER TABLE admin DROP COLUMN last_login_at; DROP TABLE audit_log; PRAGMA user_version = 8;`)
-    const upgraded = openDb(f.config.dbFile)
-    try {
-      const apis = new Apis(upgraded, f.sources, f.config)
-      const api = apis.get(DEFAULT_TENANT, original.id)
-      assert.deepEqual(api.projectIds, [])
-      assert.equal(api.projectVersion, 1)
-      assert.equal(api.version, original.version)
-      assert.equal(apis.findOpen(api.path, api.method)!.id, api.id)
-      assert.deepEqual((await apis.rows(DEFAULT_TENANT, api.id, 1, 10)).items[0].data, { id: 'legacy-row' })
-      assert.deepEqual(apis.projects.list(DEFAULT_TENANT), [])
-    } finally { upgraded.close() }
-  } finally { await f.close() }
-})

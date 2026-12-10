@@ -7,6 +7,8 @@ import type { ExternalAuthConfig, QueryIdentity } from './external-auth.ts'
 import { body, choice, list, NAME, text } from './input.ts'
 import { isObject, parse, stringify, type Json, type JsonObject } from './json.ts'
 import { convertOptional, type Field } from './values.ts'
+import { TenantSlots } from './slots.ts'
+import { DEFAULT_TENANT } from './tenants.ts'
 
 export interface XingchenConfig {
   baseUrl: string
@@ -91,20 +93,21 @@ const MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 /** Streams with backpressure; capacity and deadlines cover the entire body, including slow SSE responses. */
 export class Xingchen {
-  private active = 0
-  private readonly maxConcurrent: number
-  constructor(maxConcurrent: number) { this.maxConcurrent = maxConcurrent }
+  private readonly slots: TenantSlots
+  /** maxConcurrent applies to each tenant separately. */
+  constructor(maxConcurrent: number | ((tenantId: number) => number)) { this.slots = new TenantSlots(maxConcurrent) }
 
+  /** tenantId is whose share of concurrent forwards the call, including its stream, uses. */
   async forward(api: ForwardApi, input: JsonObject, identity: QueryIdentity | undefined,
-    options: { signal?: AbortSignal; blocking?: boolean; onResponseBody?: (body: string) => void;
+    options: { tenantId?: number; signal?: AbortSignal; blocking?: boolean; onResponseBody?: (body: string) => void;
       onStreamDone?: (error: string | null, summary: CallStreamSummary) => void } = {}): Promise<Response> {
     const config = api.xingchen
     if (!config) throw new HttpError(503, '尚未配置星辰转发')
     const staff = identity && Object.hasOwn(identity, config.staffCodeBinding) ? identity[config.staffCodeBinding] : undefined
     if (typeof staff !== 'string' || !staff.trim() || staff.length > 256) throw forbidden('缺少有效的已验证工号')
     const outgoing = xingchenBody(config, api.params, input, options.blocking ? 'blocking' : config.responseMode)
-    if (this.active >= this.maxConcurrent) throw new HttpError(503, '星辰转发繁忙，请稍后再试')
-    this.active++
+    const slot = this.slots.take(options.tenantId ?? DEFAULT_TENANT)
+    if (!slot) throw new HttpError(503, '星辰转发繁忙，请稍后再试')
     const controller = new AbortController()
     const abort = () => controller.abort()
     options.signal?.addEventListener('abort', abort, { once: true })
@@ -116,7 +119,7 @@ export class Xingchen {
       released = true
       clearTimeout(timer)
       options.signal?.removeEventListener('abort', abort)
-      this.active--
+      slot()
     }
     let response: Response | undefined
     let streaming = false

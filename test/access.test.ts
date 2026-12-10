@@ -15,7 +15,6 @@ import { matchesRule, validatePolicy, type StaffMember, type AccessRule, type Ac
 import { normalizeStaff } from '../server/directory.ts'
 import type { JsonObject } from '../server/json.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
-import { undoTenants } from './legacy.ts'
 
 const rule = (values: Partial<AccessRule> = {}): AccessRule => ({ staffNos: [], departments: [], posts: [], employmentUnified: [], employmentLocal: [], ...values })
 const policy = (allow: AccessRule[] = [], deny: AccessRule[] = []) => ({ enabled: true, staffBinding: '_auth_staff', allow, deny }) as AccessPolicy & JsonObject
@@ -118,9 +117,10 @@ test('open queries and streams stop before business execution; previews, logs, c
     assert.equal(queries, 1)
 
     const key = sm2.generateKeyPairHex()
+    const platform = f.apis.connections.save(DEFAULT_TENANT, undefined, { name: 'platform', kind: 'XINGCHEN', config: { baseUrl: 'https://agent.example.invalid/v1' } })
     for (const responseMode of ['blocking', 'streaming']) {
       const star = f.apis.save(DEFAULT_TENANT, undefined, { ...base, name: responseMode, code: responseMode, path: '/open/' + responseMode, mode: 'XINGCHEN', method: 'POST', accessPolicy: deniedPolicy,
-        xingchen: { baseUrl: 'https://agent.example.invalid/v1', appId: 'synthetic', apiKey: 'synthetic', publicKey: key.publicKey,
+        xingchenConnectionId: platform.id, xingchen: { appId: 'synthetic', apiKey: 'synthetic', publicKey: key.publicKey,
           staffCodeBinding: '_auth_staff', queryParam: 'q', conversationParam: 'conversation_id', responseMode, inputMappings: [] },
         params: [{ name: 'q', type: 'string', required: true }, { name: 'conversation_id', type: 'string' }] })
       assert.equal((await f.app.request(star.path, { method: 'POST', headers: { Authorization: 'synthetic-token' }, body: '{"q":"hello"}' })).status, 403)
@@ -162,24 +162,15 @@ test('Studio action policies share authorization and do not log task bodies', as
   } finally { await f.close() }
 })
 
-test('v1.6.1 upgrade preserves existing external access and requires an initial directory for new controlled APIs', async () => {
+test('a controlled API can be enabled only once the staff directory exists', async () => {
   const f = fixture()
   try {
     const identity = f.apis.connections.save(DEFAULT_TENANT, undefined, { name: 'identity', kind: 'EXTERNAL_AUTH', config: verifier })
-    const base = { name: 'legacy', code: 'legacy', path: '/open/legacy', mode: 'MANUAL', auth: 'EXTERNAL', authConnectionId: identity.id,
+    const base = { name: 'open', code: 'open', path: '/open/uncontrolled', mode: 'MANUAL', auth: 'EXTERNAL', authConnectionId: identity.id,
       enabled: true, fields: [{ name: 'n', type: 'integer' }], accessPolicy: { enabled: false } }
-    const api = f.apis.save(DEFAULT_TENANT, undefined, base)
+    f.apis.save(DEFAULT_TENANT, undefined, base)
     assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, code: 'new', path: '/open/new', accessPolicy: policy() }), /先成功同步/)
-    undoTenants(f.db)
-    f.db.exec('ALTER TABLE api DROP COLUMN access_policy; DROP TABLE staff_directory; DROP TABLE staff_member; DROP TABLE directory_sync; DROP TABLE api_row_filter; ALTER TABLE api DROP COLUMN row_generation; ALTER TABLE api DROP COLUMN row_filters; ALTER TABLE admin DROP COLUMN created_at; ALTER TABLE admin DROP COLUMN last_login_at; DROP TABLE audit_log; PRAGMA user_version = 10;')
-    const reopened = openDb(f.config.dbFile)
-    try {
-      const apis = new Apis(reopened, f.sources, f.config)
-      assert.equal(apis.get(DEFAULT_TENANT, api.id).accessPolicy.enabled, false)
-      assert.equal(apis.get(DEFAULT_TENANT, api.id).enabled, true)
-      assert.equal(apis.get(DEFAULT_TENANT, api.id).authConnectionId, identity.id)
-      assert.equal(apis.directory.get(DEFAULT_TENANT).snapshotVersion, 0)
-    } finally { reopened.close() }
+    assert.equal(f.apis.save(DEFAULT_TENANT, undefined, { ...base, code: 'draft', path: '/open/draft', enabled: false, accessPolicy: policy() }).enabled, false)
   } finally { await f.close() }
 })
 

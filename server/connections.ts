@@ -4,9 +4,8 @@ import { now, transaction, type Db } from './db.ts'
 import { bad, conflict, forbidden, notFound } from './errors.ts'
 import { validateExternalAuth, type ExternalAuthConfig } from './external-auth.ts'
 import { choice, flag, integer, text } from './input.ts'
-import { parse, stringify, type Json, type JsonObject } from './json.ts'
+import { parse, stringify, type JsonObject } from './json.ts'
 import { parseSql } from './sql.ts'
-import { identity } from './values.ts'
 import { validatePlatform } from './xingchen.ts'
 import { validateDataSkill, type DataSkillConfig } from './dataskill-config.ts'
 import { DEFAULT_TENANT } from './tenants.ts'
@@ -200,50 +199,5 @@ export class Connections {
     if (connection.usedByConnections.length) throw conflict('连接正在被 DataSkill Studio 使用，请先更换身份服务连接')
     if (connection.usedBy.length) throw conflict('连接正在被 API 使用，请先更换这些 API 的连接')
     this.db.prepare('DELETE FROM connection WHERE id = ?').run(id)
-  }
-
-  /** Used inside the API save/migration transaction; identical verifier settings share one connection. */
-  reuse(tenantId: number, kind: 'EXTERNAL_AUTH' | 'XINGCHEN', config: ExternalAuthConfig | { baseUrl: string }): number {
-    const canonical = (value: unknown) => identity(value as Json)
-    // A shared connection is never extended this way: that would change it for every tenant.
-    const rows = this.db.prepare('SELECT * FROM connection WHERE tenant_id = ? AND kind = ? AND shared = 0 ORDER BY id').all(tenantId, kind) as unknown as StoredConnection[]
-    for (const row of rows) {
-      const old = this.decode(row, tenantId).config
-      if (kind === 'XINGCHEN') { if (canonical(old) === canonical(config)) return row.id; continue }
-      const before = old as ExternalAuthConfig, next = config as ExternalAuthConfig
-      if (canonical({ ...before, bindings: [] }) !== canonical({ ...next, bindings: [] })) continue
-      if (next.bindings.some(binding => before.bindings.some(item => item.name === binding.name && canonical(item) !== canonical(binding)))) continue
-      const bindings = [...before.bindings, ...next.bindings.filter(binding => !before.bindings.some(item => item.name === binding.name))]
-      if (bindings.length > 50) continue
-      if (bindings.length !== before.bindings.length) this.db.prepare('UPDATE connection SET config = ?, version = version + 1, updated_at = ? WHERE id = ?')
-        .run(encrypt(this.config.secretKey, stringify({ ...before, bindings })), now(), row.id)
-      return row.id
-    }
-    const prefix = kind === 'EXTERNAL_AUTH' ? '导入的身份服务' : '导入的星辰平台'
-    let index = 1
-    while (this.db.prepare('SELECT 1 FROM connection WHERE tenant_id = ? AND name = ?').get(tenantId, `${prefix} ${index}`)) index++
-    const at = now()
-    return Number(this.db.prepare('INSERT INTO connection (tenant_id, kind, name, config, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(tenantId, kind, `${prefix} ${index}`, encrypt(this.config.secretKey, stringify(config)), at, at).lastInsertRowid)
-  }
-
-  /** Idempotent, atomic migration of existing per-API settings, retaining application credentials per API. */
-  migrateLegacy() {
-    transaction(this.db, () => {
-      const rows = this.db.prepare('SELECT id, tenant_id, external_auth, xingchen, auth_connection_id, xingchen_connection_id FROM api WHERE external_auth IS NOT NULL OR (xingchen IS NOT NULL AND xingchen_connection_id IS NULL)').all() as
-        { id: number; tenant_id: number; external_auth: string | null; xingchen: string | null; auth_connection_id: number | null; xingchen_connection_id: number | null }[]
-      for (const row of rows) {
-        let authId = row.auth_connection_id, platformId = row.xingchen_connection_id, app = row.xingchen
-        if (!authId && row.external_auth) authId = this.reuse(row.tenant_id, 'EXTERNAL_AUTH', validateExternalAuth(parse(decrypt(this.config.secretKey, row.external_auth))))
-        if (!platformId && row.xingchen) {
-          const settings = parse(decrypt(this.config.secretKey, row.xingchen)) as JsonObject
-          platformId = this.reuse(row.tenant_id, 'XINGCHEN', validatePlatform(settings))
-          const { baseUrl: _baseUrl, ...application } = settings
-          app = encrypt(this.config.secretKey, stringify(application))
-        }
-        this.db.prepare('UPDATE api SET auth_connection_id = ?, xingchen_connection_id = ?, external_auth = NULL, xingchen = ?, version = version + 1 WHERE id = ?')
-          .run(authId, platformId, app, row.id)
-      }
-    })
   }
 }

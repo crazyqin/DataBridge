@@ -13,7 +13,6 @@ import type { JsonObject } from '../server/json.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
-import { undoTenants } from './legacy.ts'
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-key-access-'))
@@ -31,13 +30,6 @@ function fixture() {
 }
 const status = (expected: number) => (error: unknown) => error instanceof HttpError && error.status === expected
 const asJson = (value: unknown) => value as JsonObject
-
-// Older databases have no access table; migration must preserve the key but grant nothing.
-const legacyKeys = `DROP TRIGGER api_key_access_delete; DROP TRIGGER api_key_access_auth; DROP TABLE api_key_access;
-  CREATE TABLE legacy_api_key (id INTEGER PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL,
-    hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT);
-  INSERT INTO legacy_api_key SELECT id, name, prefix, hash, created_at, last_used_at FROM api_key;
-  DROP TABLE api_key; ALTER TABLE legacy_api_key RENAME TO api_key; ALTER TABLE api DROP COLUMN access_policy; DROP TABLE staff_directory; DROP TABLE staff_member; DROP TABLE directory_sync; DROP TABLE api_row_filter; ALTER TABLE api DROP COLUMN row_generation; ALTER TABLE api DROP COLUMN row_filters; ALTER TABLE admin DROP COLUMN created_at; ALTER TABLE admin DROP COLUMN last_login_at; DROP TABLE audit_log; PRAGMA user_version = 9;`
 
 test('keys authorize exact APIs and HTTP methods, deny missing grants before querying, and log 403', async () => {
   const f = fixture()
@@ -126,34 +118,6 @@ test('deletion and auth changes remove grants and invalidate stale permission ed
     f.apis.save(DEFAULT_TENANT, a.id, asJson({ ...changed, auth: 'API_KEY' }))
     assert.equal((await f.call(a.path, key.key)).status, 403)
     assert.throws(() => f.auth.updateKey(DEFAULT_TENANT, key.id, { ...beforeChange, apiIds: [a.id] }), status(409))
-  } finally { await f.close() }
-})
-
-test('old keys retain their hashes but are denied until explicitly authorized, including after restart', async () => {
-  const f = fixture()
-  try {
-    const a = f.api('a')
-    const key = f.auth.createKey(DEFAULT_TENANT, { name: 'legacy', apiIds: [a.id] })
-    f.apis.createRow(DEFAULT_TENANT, a.id, { id: 'legacy-data' })
-    const hash = f.db.prepare('SELECT hash FROM api_key WHERE id = ?').get(key.id)!.hash
-    undoTenants(f.db)
-    f.db.exec(legacyKeys)
-    let upgraded = openDb(f.config.dbFile)
-    try {
-      let auth = new Auth(upgraded, f.config)
-      assert.equal(upgraded.prepare('SELECT hash FROM api_key WHERE id = ?').get(key.id)!.hash, hash)
-      const current = auth.listKeys(DEFAULT_TENANT)[0]
-      assert.deepEqual(current.apiIds, [])
-      assert.equal(current.prefix, key.prefix)
-      assert.throws(() => auth.authorizeKey(key.key, a.id), status(403))
-      auth.updateKey(DEFAULT_TENANT, key.id, { ...current, apiIds: [a.id] })
-      auth.authorizeKey(key.key, a.id)
-      upgraded.close(); upgraded = openDb(f.config.dbFile); auth = new Auth(upgraded, f.config)
-      auth.authorizeKey(key.key, a.id)
-      assert.deepEqual(auth.listKeys(DEFAULT_TENANT)[0].apiIds, [a.id])
-      assert.deepEqual((await f.apis.rows(DEFAULT_TENANT, a.id, 1, 10)).items[0].data, { id: 'legacy-data' })
-      assert.deepEqual(upgraded.prepare('PRAGMA foreign_key_check').all(), [])
-    } finally { upgraded.close() }
   } finally { await f.close() }
 })
 

@@ -3,6 +3,7 @@ import { ElMessage } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { DEFAULT_TENANT, request, session, type Account, type LogWindow, type TenantRef } from './api'
 import Apis from './views/Apis.vue'
+import ApiDocs from './views/ApiDocs.vue'
 import Keys from './views/Keys.vue'
 import Logs from './views/Logs.vue'
 import Rows from './views/Rows.vue'
@@ -16,15 +17,16 @@ import Members from './views/Members.vue'
 import Tenants from './views/Tenants.vue'
 import Users from './views/Users.vue'
 
-const pages = { overview: '工作台', apis: '接口管理', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', members: '成员', tenants: '租户', users: '账号', exports: '完整导出' } as const
+const pages = { overview: '工作台', apis: '接口管理', docs: '接口文档', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', members: '成员', tenants: '租户', users: '账号', exports: '完整导出', 'tenant-exports': '导出本租户数据' } as const
 type Page = keyof typeof pages
-const workspace = ['overview', 'apis', 'rows', 'logs'] as const
-const icons = { overview: 'overview', apis: 'apis', rows: 'rows', logs: 'logs', connections: 'connections', directory: 'user', keys: 'keys', members: 'users', tenants: 'tenants', users: 'shield', exports: 'exports' } as const
+const workspace = ['overview', 'apis', 'docs', 'rows', 'logs'] as const
+const icons = { overview: 'overview', apis: 'apis', docs: 'logs', rows: 'rows', logs: 'logs', connections: 'connections', directory: 'user', keys: 'keys', members: 'users', tenants: 'tenants', users: 'shield', exports: 'exports', 'tenant-exports': 'exports' } as const
 // Menus follow the role; the server checks every request anyway.
 const settings = computed(() => session.tenant?.role === 'ADMIN' ? ['connections', 'directory', 'keys', 'members'] as const : [])
 const platform = computed(() => session.account?.platformAdmin ? ['tenants', 'users'] as const : [])
 const allowed = computed<Page[]>(() => session.tenant
-  ? [...workspace, ...settings.value, ...platform.value, ...(session.account?.platformAdmin ? ['exports' as const] : [])]
+  ? [...workspace, ...settings.value, ...platform.value, ...(session.account?.platformAdmin ? ['exports' as const] : []),
+    ...(session.tenant.role === 'ADMIN' ? ['tenant-exports' as const] : [])]
   : [...platform.value])
 
 const username = computed(() => session.account?.username)
@@ -44,7 +46,7 @@ function showFailures(window: LogWindow) { failedWindow.value = window; page.val
 function startApi() { createApi.value = true; page.value = 'apis' }
 function userCommand(command: string) {
   if (command === 'password') password.open = true
-  else if (command === 'exports') navigate('exports')
+  else if (command === 'exports' || command === 'tenant-exports') navigate(command)
   else signOut()
 }
 const login = reactive({ username: '', password: '', busy: false })
@@ -68,6 +70,11 @@ function selectTenant(tenant: TenantRef | undefined) {
   createApi.value = false
   failedWindow.value = undefined
   if (!allowed.value.includes(page.value)) page.value = allowed.value[0] ?? 'overview'
+}
+/** From the tenant list: straight to that tenant's members. */
+function openMembers(code: string) {
+  selectTenant(session.account!.tenants.find(tenant => tenant.code === code))
+  page.value = 'members'
 }
 /** After tenants or memberships change: the switcher lists what the account can open now. */
 async function refreshAccount() {
@@ -156,28 +163,30 @@ onMounted(async () => {
         <el-menu-item v-for="key in platform" :key="key" :index="key"><UiIcon :name="icons[key]" />{{ pages[key] }}</el-menu-item>
       </el-menu>
       <div class="sidebar-footer">
-        <UserMenu :username="username" :exports="session.account!.platformAdmin" placement="top-start" @command="userCommand" />
+        <UserMenu :username="username" :exports="session.account!.platformAdmin" :tenant-exports="session.tenant?.role === 'ADMIN'" placement="top-start" @command="userCommand" />
         <span>v1.12.0</span>
       </div>
     </el-aside>
     <el-container>
       <el-header class="topbar">
         <el-select v-if="session.account!.tenants.length > 1" class="mobile-nav" :model-value="session.tenant?.code" aria-label="租户" @update:model-value="selectTenant(session.account!.tenants.find(t => t.code === $event))"><el-option v-for="tenant in session.account!.tenants" :key="tenant.code" :value="tenant.code" :label="tenant.name" /></el-select>
-        <el-select class="mobile-nav" :model-value="page" aria-label="导航" @update:model-value="navigate($event as Page)"><el-option v-for="key in allowed.filter(key => key !== 'exports')" :key="key" :value="key" :label="pages[key]" /></el-select>
-        <UserMenu :username="username" :exports="session.account!.platformAdmin" placement="bottom-end" @command="userCommand" />
+        <el-select class="mobile-nav" :model-value="page" aria-label="导航" @update:model-value="navigate($event as Page)"><el-option v-for="key in allowed.filter(key => key !== 'exports' && key !== 'tenant-exports')" :key="key" :value="key" :label="pages[key]" /></el-select>
+        <UserMenu :username="username" :exports="session.account!.platformAdmin" :tenant-exports="session.tenant?.role === 'ADMIN'" placement="bottom-end" @command="userCommand" />
       </el-header>
       <el-main :key="session.tenant?.code">
         <el-alert v-if="session.tenant?.status === 'DISABLED'" class="tenant-alert" type="warning" show-icon :closable="false" title="该租户已停用：开放接口暂停服务，配置只能查看。" />
         <el-empty v-if="!allowed.length" description="你还没有加入任何租户，请联系平台管理员把你添加为成员。" />
-        <Tenants v-else-if="page === 'tenants'" @changed="refreshAccount" />
+        <Tenants v-else-if="page === 'tenants'" @changed="refreshAccount" @members="openMembers" />
         <Users v-else-if="page === 'users'" :username="username!" />
         <Overview v-else-if="page === 'overview'" @navigate="navigate" @create="startApi" @failures="showFailures" />
         <Connections v-else-if="page === 'connections'" :databases="showDatabases" />
         <Directory v-else-if="page === 'directory'" />
         <Apis v-else-if="page === 'apis'" :initial-create="createApi" />
+        <ApiDocs v-else-if="page === 'docs'" />
         <Rows v-else-if="page === 'rows'" />
         <Logs v-else-if="page === 'logs'" :failed-window="failedWindow" />
         <Exports v-else-if="page === 'exports'" />
+        <Exports v-else-if="page === 'tenant-exports'" tenant />
         <Members v-else-if="page === 'members'" :username="username!" @changed="refreshAccount" />
         <Keys v-else />
       </el-main>
