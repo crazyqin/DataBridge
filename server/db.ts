@@ -396,6 +396,16 @@ const MIGRATIONS: Migration[] = [
   // An SQL API result is held in memory while it is sent; its size is limited as well as its rows.
   `ALTER TABLE sql_setting ADD COLUMN max_result_mb INTEGER NOT NULL DEFAULT 10;
   ALTER TABLE sql_setting ADD COLUMN max_row_mb INTEGER NOT NULL DEFAULT 2;`,
+  // API IDs are never handed out again: call logs keep the ID of a deleted API, and a new API with that ID would take
+  // over its history. INTEGER PRIMARY KEY reuses the largest ID after a delete, so new APIs take their ID from this
+  // counter, which starts above every ID the logs know (rebuilding api with AUTOINCREMENT would mean recreating its
+  // triggers and indexes). A snapshot also remembers the key fields its row keys were made with: after they change,
+  // the next sync carries no remarks or manual order over, since equal key values no longer mean the same record.
+  `CREATE TABLE api_sequence (id INTEGER PRIMARY KEY CHECK (id = 1), last_id INTEGER NOT NULL);
+  INSERT INTO api_sequence (id, last_id) SELECT 1, max(coalesce((SELECT max(id) FROM api), 0),
+    coalesce((SELECT max(api_id) FROM request_log), 0), coalesce((SELECT max(api_id) FROM sync_log), 0));
+  ALTER TABLE api ADD COLUMN row_key_fields TEXT;
+  UPDATE api SET row_key_fields = key_fields WHERE mode = 'SNAPSHOT';`,
 ]
 
 /**

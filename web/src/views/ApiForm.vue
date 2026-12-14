@@ -171,6 +171,9 @@ async function confirmDataChanges(next: Api): Promise<boolean> {
   if (before.mode !== next.mode) {
     return confirm(`切换数据模式会删除「${MODE_LABELS[before.mode]}」下已有的全部本地数据。`, '确认切换模式')
   }
+  // Equal key values no longer mean the same record, so remarks and manual order cannot follow the rows.
+  if (next.mode === 'SNAPSHOT' && before.keyFields.join('\n') !== next.keyFields.join('\n')
+    && !await confirm('修改唯一键（包括组合键的顺序）后，下次同步成功时快照按新唯一键重建，已有记录的备注和手工排序不再沿用。同步成功之前，原快照、备注和排序保持不变。', '确认修改唯一键')) return false
   const changed = before.fields.filter(old => !next.fields.some(field => field.name === old.name && field.type === old.type))
   if (next.mode !== 'MANUAL' || !changed.length) return true
   return confirm(`字段 ${changed.map(field => field.name).join('、')} 被删除或改了类型，已有记录会随之转换，删除字段的值会丢失。`, '确认修改字段')

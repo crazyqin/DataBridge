@@ -4,7 +4,7 @@ import { formatTime, MODE_LABELS, request, type Api, type CallDetails, type Call
 import ExternalAuthTrace from './ExternalAuthTrace.vue'
 import UiIcon from '../components/UiIcon.vue'
 
-interface LogItem { id: number; requestId: string; at: string; apiId: number | null; mode: string | null; elapsedMs: number; rowCount: number; ok: boolean; error: string | null; hasExternalAuth: boolean; hasRequest: boolean; method: string | null; path: string | null; status: number | null }
+interface LogItem { id: number; requestId: string; at: string; apiId: number | null; apiName: string | null; mode: string | null; elapsedMs: number; rowCount: number; ok: boolean; error: string | null; hasExternalAuth: boolean; hasRequest: boolean; method: string | null; path: string | null; status: number | null }
 
 const props = defineProps<{ failedWindow?: LogWindow }>()
 const apis = ref<Api[]>([])
@@ -87,7 +87,7 @@ onMounted(async () => {
   <el-card shadow="never" v-loading="loading">
     <el-table :data="items" empty-text="当前条件下没有调用记录">
       <el-table-column label="时间" min-width="165"><template #default="{ row }">{{ formatTime(row.at) }}</template></el-table-column>
-      <el-table-column label="API" min-width="130"><template #default="{ row }">{{ apiName(row.apiId) }}</template></el-table-column>
+      <el-table-column label="API" min-width="130"><template #default="{ row }">{{ row.apiName || apiName(row.apiId) }}</template></el-table-column>
       <el-table-column label="请求" width="90"><template #default="{ row }"><span v-if="row.method" class="method-badge">{{ row.method }}</span><span v-else class="muted" title="旧日志未记录请求方法">—</span></template></el-table-column>
       <el-table-column label="模式" width="145"><template #default="{ row }">{{ MODE_LABELS[row.mode as Api['mode']] || row.mode }}</template></el-table-column>
       <el-table-column prop="elapsedMs" label="耗时 (ms)" width="100" />

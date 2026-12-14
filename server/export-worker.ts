@@ -82,6 +82,8 @@ const BY_PARENT: Record<string, string> = {
   // Platform settings; the database limits name other tenants' servers.
   sql_setting: '0',
   sql_database_limit: '0',
+  // The platform's API ID counter would tell how many APIs exist.
+  api_sequence: '0',
 }
 
 /**

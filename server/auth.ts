@@ -6,7 +6,7 @@ import { now, transaction, type Db } from './db.ts'
 import { bad, conflict, forbidden, HttpError, notFound, unauthorized } from './errors.ts'
 import { flag, integer, text } from './input.ts'
 import type { JsonObject } from './json.ts'
-import { DEFAULT_TENANT } from './tenants.ts'
+import { DEFAULT_TENANT, unadministered } from './tenants.ts'
 
 const SESSION_IDLE_MS = 4 * 60 * 60 * 1000
 const LOGIN_WINDOW_MS = 15 * 60 * 1000
@@ -210,8 +210,17 @@ export class Auth {
   deleteUser(actor: string, username: string) {
     if (actor === username) throw bad('不能删除当前登录的用户')
     // Two users deleting each other at once must not leave nobody able to sign in.
-    if (!this.db.prepare('SELECT 1 FROM admin WHERE username = ?').get(actor)) throw unauthorized()
-    if (this.db.prepare('DELETE FROM admin WHERE username = ?').run(username).changes === 0) throw notFound('用户不存在，请刷新列表')
+    transaction(this.db, () => {
+      if (!this.db.prepare('SELECT 1 FROM admin WHERE username = ?').get(actor)) throw unauthorized()
+      const tenants = (this.db.prepare('SELECT tenant_id FROM tenant_member WHERE username = ?').all(username) as { tenant_id: number }[])
+        .map(row => row.tenant_id)
+      if (this.db.prepare('DELETE FROM admin WHERE username = ?').run(username).changes === 0) throw notFound('用户不存在，请刷新列表')
+      // Deleting the account removes its memberships, which may not leave a tenant without an administrator either.
+      const orphaned = unadministered(this.db, tenants)
+      if (orphaned.length) {
+        throw conflict(`该账号是租户${orphaned.map(name => `「${name}」`).join('、')}唯一的管理员，请先在这些租户的「成员」页指定其他管理员，再删除账号`)
+      }
+    })
     this.signOutUser(username)
   }
 

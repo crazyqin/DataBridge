@@ -19,10 +19,13 @@ export interface ExternalAuthTrace {
  * A verification through an identity service another tenant shares: the outcome without its address, headers or
  * responses, which belong to the sharing tenant.
  */
-export function outcomeOnly(trace: ExternalAuthTrace): ExternalAuthTrace {
+export function outcomeOnly(trace: ExternalAuthTrace, detail = '身份服务由其他租户共享，请求和响应详情仅平台管理员测试时可见'): ExternalAuthTrace {
   return { at: trace.at, elapsedMs: trace.elapsedMs, ok: trace.ok, error: trace.error, redacted: true,
-    detail: '身份服务由其他租户共享，请求和响应详情仅平台管理员测试时可见', request: null, response: null, checks: [] }
+    detail, request: null, response: null, checks: [] }
 }
+
+/** For tenant members, who may use an identity service but not see its address, headers or responses. */
+export const MEMBER_OUTCOME = '身份服务的请求和响应详情只有租户管理员可以查看'
 
 export const AUTH_PREVIEW_BYTES = 8192
 const REDACTED = '[REDACTED]'

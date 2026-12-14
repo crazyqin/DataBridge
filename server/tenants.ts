@@ -4,6 +4,17 @@ import { choice, integer, text } from './input.ts'
 import type { JsonObject } from './json.ts'
 import { insertAccount, type NewAccount } from './auth.ts'
 
+/**
+ * The names of those tenants that have members but no administrator among them; a change that leaves one so is undone.
+ * Tenants being deleted are left out: their members go with them.
+ */
+export function unadministered(db: Db, tenantIds: number[]): string[] {
+  const check = db.prepare(`SELECT name FROM tenant t WHERE id = ? AND status != 'DELETING'
+    AND EXISTS (SELECT 1 FROM tenant_member WHERE tenant_id = t.id)
+    AND NOT EXISTS (SELECT 1 FROM tenant_member WHERE tenant_id = t.id AND role = 'ADMIN')`)
+  return tenantIds.flatMap(id => (check.get(id) as { name: string } | undefined)?.name ?? [])
+}
+
 /** The tenant everything belonged to before tenants existed; its API paths need no tenant prefix. */
 export const DEFAULT_TENANT = 1
 
@@ -205,7 +216,6 @@ export class Tenants {
 
   /** Runs inside the change's transaction: a tenant with members keeps at least one administrator among them. */
   private keepAdministered(tenantId: number) {
-    const roles = this.db.prepare('SELECT role FROM tenant_member WHERE tenant_id = ?').all(tenantId) as { role: TenantRole }[]
-    if (roles.length && !roles.some(row => row.role === 'ADMIN')) throw conflict('租户至少需要一名管理员')
+    if (unadministered(this.db, [tenantId]).length) throw conflict('租户至少需要一名管理员')
   }
 }

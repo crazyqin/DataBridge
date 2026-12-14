@@ -21,7 +21,7 @@ import { emptySqlTrace, SqlRunner } from './sql-api.ts'
 import type { QueryIdentity } from './external-auth.ts'
 import type { Sources } from './sources.ts'
 import { ExternalAuth, TEST_CREDENTIAL_HEADER, validateExternalAuth } from './external-auth.ts'
-import { outcomeOnly, type ExternalAuthTrace } from './auth-diagnostics.ts'
+import { MEMBER_OUTCOME, outcomeOnly, type ExternalAuthTrace } from './auth-diagnostics.ts'
 import { Xingchen } from './xingchen.ts'
 import { DataSkill } from './dataskill.ts'
 import { callDiagnostics, dataPreview, withoutStatement } from './request-diagnostics.ts'
@@ -290,6 +290,13 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   const connectionActor = (c: Ctx) => ({ platformAdmin: c.get('scope')!.platformAdmin })
   /** Whether a test's identity service belongs to another tenant and its details must stay hidden; platform administrators see them. */
   const sharedFrom = (c: Ctx, owner: number | undefined) => owner !== c.get('scope')!.tenantId && !c.get('scope')!.platformAdmin
+  /**
+   * An identity service's diagnostics as the user may see them. Tenant members may use the tenant's connections but
+   * not see them, so they get the outcome and timing only; another tenant's shared service is hidden as before.
+   * Applied when reading, so logs written before this rule are covered too.
+   */
+  const visibleAuthTrace = (c: Ctx, trace: ExternalAuthTrace, owner: number | undefined): ExternalAuthTrace => sharedFrom(c, owner)
+    ? outcomeOnly(trace) : c.get('scope')!.role === 'ADMIN' ? trace : outcomeOnly(trace, MEMBER_OUTCOME)
   app.post('/admin/password', audited('修改密码'), async c => {
     const input = await readJson(c)
     await auth.changePassword(c.get('user'), input.currentPassword, input.newPassword)
@@ -460,7 +467,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       ? apis.connections.auth(tenantOf(c), integer(input, 'connectionId', '身份服务连接', 1, Number.MAX_SAFE_INTEGER))
       : validateExternalAuth(input.externalAuth)
     const foreign = input.connectionId != null && sharedFrom(c, apis.connections.owner(Number(input.connectionId)))
-    await externalAuth.verify(settings, c.req.header(TEST_CREDENTIAL_HEADER), trace => c.set('externalAuthTrace', foreign ? outcomeOnly(trace) : trace),
+    await externalAuth.verify(settings, c.req.header(TEST_CREDENTIAL_HEADER), trace => c.set('externalAuthTrace', foreign ? outcomeOnly(trace)
+      : visibleAuthTrace(c, trace, tenantOf(c))),
       { tenantId: tenantOf(c) }).catch(error => {
       if (error instanceof HttpError && error.status === 401) throw bad(error.message)
       throw error
@@ -483,7 +491,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     })
     const started = performance.now()
     const identity = draft.auth === 'EXTERNAL' ? await externalAuth.verify(apis.identityConfig(draft), c.req.header(TEST_CREDENTIAL_HEADER),
-      trace => c.set('externalAuthTrace', sharedFrom(c, draft.authConnectionId === null ? tenantId : apis.connections.owner(draft.authConnectionId)) ? outcomeOnly(trace) : trace),
+      trace => c.set('externalAuthTrace', visibleAuthTrace(c, trace, draft.authConnectionId === null ? tenantId : apis.connections.owner(draft.authConnectionId))),
       { tenantId }).catch(error => {
       // A bad test token does not mean the administrator's own session has expired.
       if (error instanceof HttpError && error.status === 401) throw bad(error.message)
@@ -567,11 +575,19 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   const logView = (c: Ctx): LogView => ({ tenantId: tenantOf(c), unrouted: c.get('scope')!.platformAdmin && tenantOf(c) === DEFAULT_TENANT })
   app.get('/admin/logs', c => admin(c, logs.list(logView(c), c.req.query())))
   app.get('/admin/logs/stats', c => admin(c, logs.stats(logView(c))))
-  app.get('/admin/logs/:id/external-auth', c => admin(c, logs.externalAuthDetail(logView(c), id(c.req.param('id')))))
+  // Tenant members see how a call went; the identity service's requests and responses, the statements of SQL APIs and
+  // the database's messages about them are for tenant administrators. (A shared service of another tenant was already
+  // recorded as its outcome only.)
+  const memberView = (c: Ctx) => c.get('scope')!.role !== 'ADMIN'
+  app.get('/admin/logs/:id/external-auth', c => {
+    const trace = logs.externalAuthDetail(logView(c), id(c.req.param('id')))
+    return admin(c, memberView(c) ? outcomeOnly(trace, MEMBER_OUTCOME) : trace)
+  })
   app.get('/admin/logs/:id/details', c => {
     const detail = logs.detail(logView(c), id(c.req.param('id')))
-    // The statements of SQL APIs, and the database's messages about them, are for tenant administrators.
-    return admin(c, c.get('scope')!.role === 'ADMIN' || !detail.request ? detail : { ...detail, request: withoutStatement(detail.request) })
+    if (!memberView(c)) return admin(c, detail)
+    return admin(c, { request: detail.request && withoutStatement(detail.request),
+      externalAuth: detail.externalAuth && outcomeOnly(detail.externalAuth, MEMBER_OUTCOME) })
   })
 
   // ---- open API ----

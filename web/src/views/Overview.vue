@@ -6,7 +6,7 @@ const emit = defineEmits<{ navigate: [page: 'apis' | 'connections' | 'sources' |
 const apis = ref<Api[]>([])
 const connections = ref<ConnectionSummary[]>([])
 const sources = ref<Datasource[]>([])
-const logs = ref<{ id: number; at: string; ok: boolean; apiId: number | null; elapsedMs: number; error: string | null }[]>([])
+const logs = ref<{ id: number; at: string; ok: boolean; apiId: number | null; apiName: string | null; elapsedMs: number; error: string | null }[]>([])
 const stats = ref<LogStats>()
 const failureRate = computed(() => stats.value?.total ? `${(stats.value.failed / stats.value.total * 100).toFixed(1)}%` : '—')
 const loading = ref(true)
@@ -50,7 +50,7 @@ onMounted(load)
     </section>
     <el-card shadow="never"><div class="section-heading"><h3>最近调用</h3><el-button text @click="emit('navigate', 'logs')">全部日志<UiIcon name="arrow" class="trailing-icon" /></el-button></div>
       <el-table :data="logs" empty-text="接口开始接收请求后，最近调用会显示在这里">
-        <el-table-column label="接口" min-width="160"><template #default="{ row }">{{ apiName(row.apiId) }}</template></el-table-column>
+        <el-table-column label="接口" min-width="160"><template #default="{ row }">{{ row.apiName || apiName(row.apiId) }}</template></el-table-column>
         <el-table-column label="时间" min-width="175"><template #default="{ row }">{{ formatTime(row.at) }}</template></el-table-column>
         <el-table-column label="结果" width="100"><template #default="{ row }"><el-tag :type="row.ok ? 'success' : 'danger'">{{ row.ok ? '成功' : '失败' }}</el-tag></template></el-table-column>
         <el-table-column label="耗时" width="110"><template #default="{ row }">{{ row.elapsedMs }} ms</template></el-table-column>

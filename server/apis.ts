@@ -50,6 +50,8 @@ export interface Api {
   fields: Field[]
   filters: string[]
   keyFields: string[]
+  /** The key fields the current snapshot's row keys were made with; null before the first sync. */
+  rowKeyFields: string[] | null
   cron: string | null
   cronTimezone: string | null
   allowEmpty: boolean
@@ -80,7 +82,7 @@ interface ApiRow {
   id: number; tenant_id: number; name: string; code: string; path: string; method: Api['method']; auth: Api['auth']; user_agents: string
   xingchen: string | null; auth_connection_id: number | null; xingchen_connection_id: number | null
   mode: Mode; datasource_id: number | null; sql_text: string | null; search_path: string | null; params: string; fields: string; filters: string
-  key_fields: string; cron: string | null; cron_timezone: string | null; allow_empty: number; timeout_seconds: number; max_rows: number; enabled: number
+  key_fields: string; row_key_fields: string | null; cron: string | null; cron_timezone: string | null; allow_empty: number; timeout_seconds: number; max_rows: number; enabled: number
   version: number; sync_at: string | null; sync_status: string | null; sync_count: number | null; sync_error: string | null
   created_at: string; updated_at: string
 }
@@ -99,7 +101,7 @@ const toApi = (row: ApiRow, config: Config, connections: Connections, projects: 
   xingchen: application ? { ...application, ...(platform?.config ?? {}) } : null,
   userAgents: JSON.parse(row.user_agents), mode: row.mode, datasourceId: row.datasource_id, sql: row.sql_text, searchPath: row.search_path,
   params: JSON.parse(row.params), fields: JSON.parse(row.fields), filters: JSON.parse(row.filters),
-  keyFields: JSON.parse(row.key_fields), cron: row.cron, cronTimezone: row.cron_timezone, allowEmpty: row.allow_empty === 1,
+  keyFields: JSON.parse(row.key_fields), rowKeyFields: row.row_key_fields === null ? null : JSON.parse(row.row_key_fields), cron: row.cron, cronTimezone: row.cron_timezone, allowEmpty: row.allow_empty === 1,
   timeoutSeconds: row.timeout_seconds, maxRows: row.max_rows, enabled: row.enabled === 1, version: row.version,
   syncAt: row.sync_at, syncStatus: row.sync_status, syncCount: row.sync_count, syncError: row.sync_error,
   createdAt: row.created_at, updatedAt: row.updated_at,
@@ -336,10 +338,12 @@ export class Apis {
         throw conflict('相同路径和请求方式的接口已存在')
       }
       if (id === undefined) {
-        const result = this.db.prepare(`INSERT INTO api (name, code, path, method, auth, user_agents, mode, datasource_id, sql_text,
+        // Above every ID ever used, including deleted APIs whose calls are still in the log (see migration 20).
+        const apiId = (this.db.prepare(`UPDATE api_sequence SET last_id = max(last_id, (SELECT coalesce(max(id), 0) FROM api)) + 1
+          WHERE id = 1 RETURNING last_id`).get() as { last_id: number }).last_id
+        this.db.prepare(`INSERT INTO api (id, name, code, path, method, auth, user_agents, mode, datasource_id, sql_text,
           params, fields, filters, key_fields, cron, cron_timezone, allow_empty, timeout_seconds, max_rows, enabled, xingchen, auth_connection_id, xingchen_connection_id, created_at, updated_at, tenant_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...columns, time, time, tenantId)
-        const apiId = Number(result.lastInsertRowid)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(apiId, ...columns, time, time, tenantId)
         this.db.prepare('UPDATE api SET access_policy = ?, row_filters = ?, search_path = ? WHERE id = ?')
           .run(JSON.stringify(v.accessPolicy), filterSignature(v.fields, v.filters), v.searchPath, apiId)
         if (input.projectIds !== undefined) this.projects.assign(tenantId, apiId, input.projectIds)
@@ -357,7 +361,7 @@ export class Apis {
       if (current.mode !== v.mode) {
         // Stored rows of the old mode are removed in the background.
         this.store.clear(stored)
-        this.db.prepare('UPDATE api SET sync_at = NULL, sync_status = NULL, sync_count = NULL, sync_error = NULL WHERE id = ?').run(id)
+        this.db.prepare('UPDATE api SET sync_at = NULL, sync_status = NULL, sync_count = NULL, sync_error = NULL, row_key_fields = NULL WHERE id = ?').run(id)
         rows = 'cleared'
       } else if (v.mode === 'MANUAL') {
         const fieldsChanged = stringify(current.fields) !== stringify(v.fields)
@@ -574,10 +578,16 @@ export class Apis {
       await this.stopRebuild(id)
       const previous = this.store.generation(id)
       const time = now()
-      // Manual order, remark and row version carry over from the row with the same key in the current snapshot.
-      const insert = this.db.prepare(`INSERT INTO api_row (api_id, generation, row_key, data, position, sort, remark, version, updated_at)
-        SELECT ?1, ?2, ?3, ?4, ?5, old.sort, coalesce(old.remark, ''), coalesce(old.version, 1), ?6
-        FROM (SELECT 1) LEFT JOIN api_row old ON old.api_id = ?1 AND old.generation = ?7 AND old.row_key = ?3`)
+      // Manual order, remark and row version carry over from the row with the same key in the current snapshot, but
+      // only while the key fields are those the snapshot was keyed by: a key is a hash of the key values alone, so
+      // after a change from cust_id to order_id, order_id = 100 would match the old record with cust_id = 100.
+      const carryOver = expected.rowKeyFields === null || stringify(expected.rowKeyFields) === stringify(expected.keyFields)
+      const insert = this.db.prepare(carryOver
+        ? `INSERT INTO api_row (api_id, generation, row_key, data, position, sort, remark, version, updated_at)
+          SELECT ?1, ?2, ?3, ?4, ?5, old.sort, coalesce(old.remark, ''), coalesce(old.version, 1), ?6
+          FROM (SELECT 1) LEFT JOIN api_row old ON old.api_id = ?1 AND old.generation = ?7 AND old.row_key = ?3`
+        : `INSERT INTO api_row (api_id, generation, row_key, data, position, sort, remark, version, updated_at)
+          VALUES (?1, ?2, ?3, ?4, ?5, NULL, '', 1, ?6)`)
       const remark = this.db.prepare('SELECT remark FROM api_row WHERE api_id = ? AND generation = ? AND row_key = ?')
       // Rows are written in key order (see RowStore.write).
       const generation = await this.store.write(expected, keys, values, () => {
@@ -586,10 +596,10 @@ export class Apis {
         for (let k = start; k < end; k++) {
           const index = order[k]
           const row = rows[index]
-          if (Object.hasOwn(row, REMARK_FIELD) && (remark.get(id, previous, keys[index]) as { remark: string } | undefined)?.remark) {
+          if (carryOver && Object.hasOwn(row, REMARK_FIELD) && (remark.get(id, previous, keys[index]) as { remark: string } | undefined)?.remark) {
             throw bad(`数据字段 ${REMARK_FIELD} 与平台备注冲突，已保留上一次快照`)
           }
-          insert.run(id, generation, keys[index], stringify(row), index, time, previous)
+          insert.run(id, generation, keys[index], stringify(row), index, time, ...(carryOver ? [previous] : []))
         }
       })
       try {
@@ -601,8 +611,8 @@ export class Apis {
           if (this.sources.load(source.id).version !== source.version) throw conflict('同步期间数据源配置已变更，快照未更新')
           this.store.switchTo(expected, generation)
           const finished = now()
-          this.db.prepare("UPDATE api SET sync_at = ?, sync_status = 'SUCCESS', sync_count = ?, sync_error = NULL WHERE id = ?")
-            .run(finished, rows.length, id)
+          this.db.prepare("UPDATE api SET sync_at = ?, sync_status = 'SUCCESS', sync_count = ?, sync_error = NULL, row_key_fields = ? WHERE id = ?")
+            .run(finished, rows.length, stringify(expected.keyFields), id)
           this.db.prepare("UPDATE sync_log SET status = 'SUCCESS', finished_at = ?, row_count = ? WHERE id = ?")
             .run(finished, rows.length, logId)
         })

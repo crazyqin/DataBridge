@@ -70,7 +70,11 @@ export class Logs {
     const scope = this.scope(view)
     const where: string[] = [scope.sql]
     const args: (string | number)[] = [...scope.args]
-    if (query.apiId) { where.push('api_id = ?'); args.push(Number(query.apiId)) }
+    // Before 2.1.3 the ID of a deleted API could be given to a new one; calls from before an API existed are not its own.
+    if (query.apiId) {
+      where.push("api_id = ? AND at >= coalesce((SELECT created_at FROM api WHERE id = ?), '')")
+      args.push(Number(query.apiId), Number(query.apiId))
+    }
     if (query.ok === 'true' || query.ok === 'false') { where.push('ok = ?'); args.push(query.ok === 'true' ? 1 : 0) }
     if (query.from) { where.push('at >= ?'); args.push(instant(query.from, '开始时间')) }
     if (query.to) { where.push('at <= ?'); args.push(instant(query.to, '结束时间')) }
@@ -79,11 +83,14 @@ export class Logs {
     if (args.some(arg => typeof arg === 'number' && !Number.isSafeInteger(arg))) throw bad('查询条件无效')
     const items = this.db.prepare(`SELECT id, request_id AS requestId, at, api_id AS apiId, mode, elapsed_ms AS elapsedMs,
       row_count AS rowCount, ok = 1 AS ok, error, method, path, status,
+      (SELECT json_extract(detail, '$.api.name') FROM request_detail_log WHERE log_id = request_log.id) AS apiName,
       EXISTS (SELECT 1 FROM request_auth_log WHERE log_id = request_log.id) AS hasExternalAuth,
       EXISTS (SELECT 1 FROM request_detail_log WHERE log_id = request_log.id) AS hasRequest
       FROM request_log WHERE ${where.join(' AND ')}
       ORDER BY id DESC LIMIT ?`).all(...args, limit + 1) as (Omit<LogEntry, 'externalAuthTrace' | 'requestTrace' | 'ok'> & {
         id: number; ok: number; hasExternalAuth: number; hasRequest: number; method: string | null; path: string | null; status: number | null
+        /** The API's name when it was called; null for calls that matched none and for logs that kept no details. */
+        apiName: string | null
       })[]
     return {
       items: items.slice(0, limit).map(item => ({ ...item, ok: item.ok === 1, hasExternalAuth: item.hasExternalAuth === 1, hasRequest: item.hasRequest === 1 })),
