@@ -16,14 +16,15 @@ import Directory from './views/Directory.vue'
 import Members from './views/Members.vue'
 import Tenants from './views/Tenants.vue'
 import Users from './views/Users.vue'
+import SqlSettings from './views/SqlSettings.vue'
 
-const pages = { overview: '工作台', apis: '接口管理', docs: '接口文档', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', members: '成员', tenants: '租户', users: '账号', exports: '完整导出', 'tenant-exports': '导出本租户数据' } as const
+const pages = { overview: '工作台', apis: '接口管理', docs: '接口文档', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', members: '成员', tenants: '租户', users: '账号', 'sql-settings': 'SQL 查询设置', exports: '完整导出', 'tenant-exports': '导出本租户数据' } as const
 type Page = keyof typeof pages
 const workspace = ['overview', 'apis', 'docs', 'rows', 'logs'] as const
-const icons = { overview: 'overview', apis: 'apis', docs: 'logs', rows: 'rows', logs: 'logs', connections: 'connections', directory: 'user', keys: 'keys', members: 'users', tenants: 'tenants', users: 'shield', exports: 'exports', 'tenant-exports': 'exports' } as const
+const icons = { overview: 'overview', apis: 'apis', docs: 'logs', rows: 'rows', logs: 'logs', connections: 'connections', directory: 'user', keys: 'keys', members: 'users', tenants: 'tenants', users: 'shield', 'sql-settings': 'sources', exports: 'exports', 'tenant-exports': 'exports' } as const
 // Menus follow the role; the server checks every request anyway.
 const settings = computed(() => session.tenant?.role === 'ADMIN' ? ['connections', 'directory', 'keys', 'members'] as const : [])
-const platform = computed(() => session.account?.platformAdmin ? ['tenants', 'users'] as const : [])
+const platform = computed(() => session.account?.platformAdmin ? ['tenants', 'users', 'sql-settings'] as const : [])
 const allowed = computed<Page[]>(() => session.tenant
   ? [...workspace, ...settings.value, ...platform.value, ...(session.account?.platformAdmin ? ['exports' as const] : []),
     ...(session.tenant.role === 'ADMIN' ? ['tenant-exports' as const] : [])]
@@ -178,6 +179,7 @@ onMounted(async () => {
         <el-empty v-if="!allowed.length" description="你还没有加入任何租户，请联系平台管理员把你添加为成员。" />
         <Tenants v-else-if="page === 'tenants'" @changed="refreshAccount" @members="openMembers" />
         <Users v-else-if="page === 'users'" :username="username!" />
+        <SqlSettings v-else-if="page === 'sql-settings'" />
         <Overview v-else-if="page === 'overview'" @navigate="navigate" @create="startApi" @failures="showFailures" />
         <Connections v-else-if="page === 'connections'" :databases="showDatabases" />
         <Directory v-else-if="page === 'directory'" />

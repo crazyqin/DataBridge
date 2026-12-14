@@ -18,12 +18,21 @@ const MODES: Record<Api['mode'], string> = {
   SNAPSHOT: '定时同步：返回最近一次同步的数据，meta.last_sync_time 为同步时间。',
   MANUAL: '手工维护：返回平台中维护的数据。',
   XINGCHEN: '星辰智能体转发：验证身份后转发到星辰平台，直接返回平台的 JSON 或 SSE，不使用 data/meta 包装，也不支持分页。',
+  SQL: 'SQL 查询：执行调用方提交的一条只读 SQL（SELECT、WITH、VALUES、TABLE、SHOW、EXPLAIN），能查询的对象由数据库账号的权限决定。'
+    + '每次调用使用独立的会话，在只读事务中执行；结果超过 maxRows 时截断并标记 meta.truncated。'
+    + 'SQL 执行失败时返回 400，error 中是数据库的原始错误；繁忙时返回 503，可按 Retry-After 稍后重试。',
 }
+
+const sqlFailure = { type: 'object', description: 'SQL 执行失败时（code 40002）才有', properties: {
+  sqlstate: { type: 'string', example: '42703' }, message: { type: 'string' }, detail: { type: 'string', nullable: true },
+  hint: { type: 'string', nullable: true }, position: { type: 'integer', nullable: true, description: '出错位置，从 1 开始的字符序号' },
+} }
 
 const error = { type: 'object', required: ['code', 'message', 'request_id'], properties: {
   code: { type: 'integer', description: 'HTTP 状态码 × 100 + 序号，如 40001' },
   message: { type: 'string' },
   request_id: { type: 'string', description: '与响应头 X-Request-ID 相同，排查问题时提供' },
+  error: sqlFailure,
 } }
 const errors = {
   400: '参数不合法或未声明',
@@ -32,6 +41,27 @@ const errors = {
   404: '接口不存在或未启用',
   422: '未分页时结果超过最大行数',
   503: '服务繁忙或配置无效，请稍后重试',
+}
+
+const sqlSuccess = { description: '成功', content: { 'application/json': { schema: { type: 'object', required: ['code', 'message', 'data', 'meta'], properties: {
+  code: { type: 'integer', enum: [0] }, message: { type: 'string', example: 'success' },
+  data: { type: 'object', properties: {
+    columns: { type: 'array', description: '结果列，顺序与 rows 中的值一致；列名可以重复', items: { type: 'object', properties: {
+      name: { type: 'string' }, type: { type: 'string', description: 'PostgreSQL 类型，如 numeric(12,2)、timestamp with time zone' } } } },
+    rows: { type: 'array', description: '每行是一个数组；int8 和 numeric 保留原始精度，时间为 ISO 8601', items: { type: 'array', items: {} } },
+  } },
+  meta: { type: 'object', properties: {
+    count: { type: 'integer', description: '本次返回的行数' }, truncated: { type: 'boolean', description: '结果超过 maxRows，只返回了前 maxRows 行' },
+    source: { type: 'string', example: 'SQL' }, elapsed_ms: { type: 'integer', description: '数据库执行耗时' },
+    queued_ms: { type: 'integer', description: '排队等待耗时' }, request_id: { type: 'string' } } } } } } } }
+const sqlErrors = {
+  400: 'SQL 执行失败（error 中为数据库原始错误），或不是一条查询语句',
+  401: '缺少或无效的身份凭证',
+  403: '无权调用此接口（人员授权未通过）',
+  404: '接口不存在或未启用',
+  502: '数据源连接失败',
+  503: '查询繁忙，请按 Retry-After 稍后重试',
+  504: '查询超时，已在数据库中取消',
 }
 
 /** Which names carry the page number and size: page/pageSize unless the API uses those names itself. */
@@ -47,11 +77,15 @@ export function openApi(apis: Api[], info: { tenant: string; origin: string }) {
     description: '在「调用密钥」中创建并授权到接口的 Key' } }
   const paths: Record<string, Record<string, unknown>> = {}
   for (const api of enabled) {
-    const inputs = api.mode === 'REALTIME' || api.mode === 'XINGCHEN'
+    const inputs = api.mode === 'SQL' ? [
+      { name: 'sql', required: true, schema: { type: 'string', maxLength: 100_000 }, description: '一条查询语句，可以以分号结尾' },
+      { name: 'maxRows', required: false, schema: { type: 'integer', minimum: 1, maximum: api.maxRows },
+        description: `最多返回的行数，默认 ${Math.min(200, api.maxRows)}` },
+    ] : api.mode === 'REALTIME' || api.mode === 'XINGCHEN'
       ? api.params.map(param => ({ name: param.name, required: param.required, schema: TYPES[param.type], description: '' }))
       : api.filters.map(name => ({ name, required: false, schema: TYPES[api.fields.find(field => field.name === name)!.type],
         description: '按此字段等值过滤，按字段类型比较（如 1.50 与 1.5 相等）' }))
-    if (api.mode !== 'XINGCHEN') {
+    if (api.mode !== 'XINGCHEN' && api.mode !== 'SQL') {
       const keys = pageKeys(api)
       inputs.push({ name: keys.page, required: false, schema: { type: 'integer', minimum: 1 }, description: '页码，传入页码或每页条数时开启分页' },
         { name: keys.pageSize, required: false, schema: { type: 'integer', minimum: 1, maximum: Math.min(100_000, api.maxRows) },
@@ -69,7 +103,7 @@ export function openApi(apis: Api[], info: { tenant: string; origin: string }) {
       ? { type: 'object', properties: Object.fromEntries(api.fields.map(field => [field.name, { ...TYPES[field.type], nullable: true }])),
         description: '有备注时另含 __databridge_remark' }
       : { type: 'object', additionalProperties: true, description: '列名和取值与查询结果一致' }
-    const success = api.mode === 'XINGCHEN'
+    const success = api.mode === 'SQL' ? sqlSuccess : api.mode === 'XINGCHEN'
       ? { description: '星辰平台的原始响应', content: { 'application/json': { schema: { type: 'object' } }, 'text/event-stream': { schema: { type: 'string' } } } }
       : { description: '成功', content: { 'application/json': { schema: { type: 'object', required: ['code', 'message', 'data', 'meta'], properties: {
         code: { type: 'integer', enum: [0] }, message: { type: 'string', example: 'success' }, data: { type: 'array', items: row },
@@ -82,7 +116,7 @@ export function openApi(apis: Api[], info: { tenant: string; origin: string }) {
       operationId: api.code, summary: api.name,
       description: [MODES[api.mode], api.userAgents.length ? `只接受以下 User-Agent：${api.userAgents.join('、')}` : ''].filter(Boolean).join('\n\n'),
       security,
-      responses: { 200: success, ...Object.fromEntries(Object.entries(errors).map(([status, description]) => [status,
+      responses: { 200: success, ...Object.fromEntries(Object.entries(api.mode === 'SQL' ? sqlErrors : errors).map(([status, description]) => [status,
         { description, content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } }])) },
     }
     if (api.method === 'GET') {

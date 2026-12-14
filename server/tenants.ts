@@ -11,7 +11,7 @@ export type TenantStatus = 'ACTIVE' | 'DISABLED' | 'DELETING'
 export type TenantRole = 'ADMIN' | 'MEMBER'
 
 export interface Tenant {
-  id: number; code: string; name: string; status: TenantStatus; maxConcurrentQueries: number | null; version: number
+  id: number; code: string; name: string; status: TenantStatus; maxConcurrentQueries: number | null; maxConcurrentSql: number | null; version: number
   createdAt: string; updatedAt: string
 }
 
@@ -20,7 +20,8 @@ export interface Scope { tenantId: number; code: string; status: TenantStatus; r
 
 export interface Member { username: string; role: TenantRole; createdAt: string }
 
-const tenantSummary = `SELECT id, code, name, status, max_concurrent_queries AS maxConcurrentQueries, version,
+const tenantSummary = `SELECT id, code, name, status, max_concurrent_queries AS maxConcurrentQueries,
+  max_concurrent_sql AS maxConcurrentSql, version,
   created_at AS createdAt, updated_at AS updatedAt FROM tenant`
 const CODE = /^[a-z][a-z0-9-]{1,31}$/
 // Codes that would read as something else in a path or a URL.
@@ -72,6 +73,8 @@ export class Tenants {
       name: text(input, 'name', '租户名称', { max: 100, pattern: /^[^\x00-\x1f\x7f]+$/ }),
       maxConcurrentQueries: input.maxConcurrentQueries == null ? null
         : integer(input, 'maxConcurrentQueries', '并发查询上限', 1, 10_000),
+      maxConcurrentSql: input.maxConcurrentSql == null ? null
+        : integer(input, 'maxConcurrentSql', 'SQL 查询并发上限', 1, 1000),
     }
   }
 
@@ -80,7 +83,7 @@ export class Tenants {
     const code = text(input, 'code', '租户编码', { max: 32 })
     if (!CODE.test(code)) throw bad('租户编码需以小写字母开头，只含小写字母、数字和 -，长度 2 到 32 个字符')
     if (RESERVED.includes(code)) throw bad(`租户编码 ${code} 为系统保留`)
-    const { name, maxConcurrentQueries } = this.settings(input)
+    const { name, maxConcurrentQueries, maxConcurrentSql } = this.settings(input)
     const adminUsername = input.adminUsername == null || input.adminUsername === '' ? null : text(input, 'adminUsername', '租户管理员', { max: 50 })
     if (adminUsername && newAdmin) throw bad('租户管理员请选择已有账号或新建账号，二者只能选一个')
     return transaction(this.db, () => {
@@ -91,8 +94,8 @@ export class Tenants {
         throw conflict(`已有接口路径以 /open/${code} 开头，请换一个租户编码`)
       }
       const at = now()
-      const id = Number(this.db.prepare('INSERT INTO tenant (code, name, max_concurrent_queries, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
-        .run(code, name, maxConcurrentQueries, at, at).lastInsertRowid)
+      const id = Number(this.db.prepare('INSERT INTO tenant (code, name, max_concurrent_queries, max_concurrent_sql, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(code, name, maxConcurrentQueries, maxConcurrentSql, at, at).lastInsertRowid)
       if (newAdmin) insertAccount(this.db, newAdmin)
       if (newAdmin || adminUsername) this.insertMember(id, newAdmin?.username ?? adminUsername!, 'ADMIN')
       return this.get(id)
@@ -100,12 +103,12 @@ export class Tenants {
   }
 
   update(id: number, input: JsonObject): Tenant {
-    const { name, maxConcurrentQueries } = this.settings(input)
+    const { name, maxConcurrentQueries, maxConcurrentSql } = this.settings(input)
     return transaction(this.db, () => {
       if (integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER) !== this.visible(id).version) throw conflict('租户已被修改，请刷新后再编辑')
       if (this.db.prepare('SELECT 1 FROM tenant WHERE name = ? AND id != ?').get(name, id)) throw conflict('租户名称已存在')
-      this.db.prepare('UPDATE tenant SET name = ?, max_concurrent_queries = ?, version = version + 1, updated_at = ? WHERE id = ?')
-        .run(name, maxConcurrentQueries, now(), id)
+      this.db.prepare('UPDATE tenant SET name = ?, max_concurrent_queries = ?, max_concurrent_sql = ?, version = version + 1, updated_at = ? WHERE id = ?')
+        .run(name, maxConcurrentQueries, maxConcurrentSql, now(), id)
       return this.get(id)
     })
   }

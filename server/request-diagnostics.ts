@@ -39,6 +39,20 @@ export interface CallRequestTrace {
   responseBodyNote?: string | null
   responseBytes?: number
   stream?: CallStreamSummary
+  sql?: SqlTrace
+}
+
+/** An SQL API call: the whole statement (the body preview is cut at 8 KiB) and how it ran; never the result rows. */
+export interface SqlTrace {
+  text: string | null
+  maxRows: number | null
+  staffNo: string | null
+  datasourceId: number | null
+  queuedMs: number | null
+  executionMs: number | null
+  columns: string[] | null
+  truncated: boolean | null
+  sqlstate: string | null
 }
 
 /**
@@ -127,6 +141,10 @@ export function callDiagnostics(request: Request, api?: Api, clientAddress = 'un
       captureResponsePreview(plainDiagnostics.body(raw), Buffer.byteLength(raw))
     },
     captureResponsePreview,
+    /** Records the size of a response whose content must stay out of the log. */
+    omitResponseBody(note: string, bytes: number) {
+      trace.responseBody = null; trace.responseBodyTruncated = false; trace.responseBodyNote = note; trace.responseBytes = bytes
+    },
     captureResponse(response: Response) {
       trace.status = response.status; trace.statusText = response.statusText || STATUS_CODES[response.status] || ''
       trace.responseType = response.headers.get('content-type')

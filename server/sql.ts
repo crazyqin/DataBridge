@@ -13,6 +13,23 @@ const identStart = (ch: string) => /[A-Za-z_\u0080-￿]/.test(ch)
 const identPart = (ch: string) => /[A-Za-z0-9_$\u0080-￿]/.test(ch)
 
 export function parseSql(sql: string): ParsedSql {
+  const { parts, names, bare } = scan(sql, true)
+  if (!/^[\s(]*(select|with)\b/i.test(bare)) throw bad('只允许一条 SELECT 语句')
+  return { parts, names }
+}
+
+/**
+ * Checks a statement written by the caller of an SQL API: one query, sent to the database as written. `:name` and
+ * `$1` are left to the database; the READ ONLY transaction it runs in rejects any write.
+ */
+export function checkQuery(sql: string): void {
+  const { bare } = scan(sql, false)
+  if (!/^[\s(]*(select|with|values|table)\b/i.test(bare) && !/^\s*(show|explain)\b/i.test(bare)) {
+    throw bad('只允许查询语句：SELECT、WITH、VALUES、TABLE、SHOW 或 EXPLAIN')
+  }
+}
+
+function scan(sql: string, params: boolean): ParsedSql & { bare: string } {
   if (typeof sql !== 'string' || !sql.trim()) throw bad('SQL 不能为空')
   if (sql.length > 100_000) throw bad('SQL 过长')
   const parts: ParsedSql['parts'] = []
@@ -39,7 +56,7 @@ export function parseSql(sql: string): ParsedSql {
     const ch = sql[i]
     const next = sql[i + 1] ?? ''
     if (ended && !/\s/.test(ch) && !(ch === '-' && next === '-') && !(ch === '/' && next === '*')) {
-      throw bad('只允许一条 SELECT 语句')
+      throw bad(params ? '只允许一条 SELECT 语句' : '每次只能执行一条语句')
     }
     if (ch === '-' && next === '-') {
       while (i < sql.length && sql[i] !== '\n') i++
@@ -62,6 +79,12 @@ export function parseSql(sql: string): ParsedSql {
       bare += ' x '
     } else if (ch === '$') {
       const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))?.[0]
+      if (!tag && !params) {
+        text += ch
+        bare += ch
+        i++
+        continue
+      }
       if (!tag) throw bad('请使用 :name 形式的参数，不要直接写 $1')
       const end = sql.indexOf(tag, i + tag.length)
       if (end < 0) throw bad('SQL 中的 $$ 字符串没有闭合')
@@ -82,7 +105,7 @@ export function parseSql(sql: string): ParsedSql {
       text += '::'
       bare += '::'
       i += 2
-    } else if (ch === ':' && identStart(next)) {
+    } else if (params && ch === ':' && identStart(next)) {
       let end = i + 1
       while (end < sql.length && /[A-Za-z0-9_]/.test(sql[end])) end++
       const name = sql.slice(i + 1, end)
@@ -101,8 +124,7 @@ export function parseSql(sql: string): ParsedSql {
     }
   }
   parts.push(text)
-  if (!/^[\s(]*(select|with)\b/i.test(bare)) throw bad('只允许一条 SELECT 语句')
-  return { parts, names }
+  return { parts, names, bare }
 }
 
 /** Builds `$1`-style SQL; each named parameter maps to one position and gets an explicit cast. */

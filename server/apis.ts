@@ -20,7 +20,7 @@ import type { OpenResult } from './row-worker.ts'
 import { convertOptional, FIELD_TYPES, identity, rowKey, type Field, type FieldType } from './values.ts'
 import { validateXingchen, type XingchenConfig } from './xingchen.ts'
 
-export const MODES = ['REALTIME', 'SNAPSHOT', 'MANUAL', 'XINGCHEN'] as const
+export const MODES = ['REALTIME', 'SNAPSHOT', 'MANUAL', 'XINGCHEN', 'SQL'] as const
 export type Mode = (typeof MODES)[number]
 
 export interface Api {
@@ -44,6 +44,8 @@ export interface Api {
   mode: Mode
   datasourceId: number | null
   sql: string | null
+  /** SQL APIs: the schemas searched for unqualified names, as for SET search_path. */
+  searchPath: string | null
   params: Field[]
   fields: Field[]
   filters: string[]
@@ -77,7 +79,7 @@ interface ApiRow {
   project_version: number
   id: number; tenant_id: number; name: string; code: string; path: string; method: Api['method']; auth: Api['auth']; user_agents: string
   xingchen: string | null; auth_connection_id: number | null; xingchen_connection_id: number | null
-  mode: Mode; datasource_id: number | null; sql_text: string | null; params: string; fields: string; filters: string
+  mode: Mode; datasource_id: number | null; sql_text: string | null; search_path: string | null; params: string; fields: string; filters: string
   key_fields: string; cron: string | null; cron_timezone: string | null; allow_empty: number; timeout_seconds: number; max_rows: number; enabled: number
   version: number; sync_at: string | null; sync_status: string | null; sync_count: number | null; sync_error: string | null
   created_at: string; updated_at: string
@@ -95,7 +97,7 @@ const toApi = (row: ApiRow, config: Config, connections: Connections, projects: 
   authConnectionName: auth?.name ?? null, xingchenConnectionName: platform?.name ?? null,
   externalAuth: auth ? auth.config as ExternalAuthConfig : null,
   xingchen: application ? { ...application, ...(platform?.config ?? {}) } : null,
-  userAgents: JSON.parse(row.user_agents), mode: row.mode, datasourceId: row.datasource_id, sql: row.sql_text,
+  userAgents: JSON.parse(row.user_agents), mode: row.mode, datasourceId: row.datasource_id, sql: row.sql_text, searchPath: row.search_path,
   params: JSON.parse(row.params), fields: JSON.parse(row.fields), filters: JSON.parse(row.filters),
   keyFields: JSON.parse(row.key_fields), cron: row.cron, cronTimezone: row.cron_timezone, allowEmpty: row.allow_empty === 1,
   timeoutSeconds: row.timeout_seconds, maxRows: row.max_rows, enabled: row.enabled === 1, version: row.version,
@@ -107,6 +109,9 @@ const toApi = (row: ApiRow, config: Config, connections: Connections, projects: 
 const PG_TYPES: Record<FieldType, string> = {
   string: 'text', integer: 'int8', decimal: 'numeric', boolean: 'bool', date: 'date', datetime: 'timestamp',
 }
+
+/** Schema names separated by commas, as written in SET search_path. */
+const SEARCH_PATH = /^\s*("[^"\x00-\x1f]+"|[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*)(\s*,\s*("[^"\x00-\x1f]+"|[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*))*\s*$/
 
 const own = (object: JsonObject, key: string): Json | undefined => Object.hasOwn(object, key) ? object[key] : undefined
 
@@ -226,6 +231,8 @@ export class Apis {
   /** Validates a submitted configuration; the result is what gets stored. */
   validate(tenantId: number, input: JsonObject) {
     const mode = choice(input, 'mode', '数据模式', MODES)
+    // SQL APIs run the statement each call brings; the API only names the database account and the limits.
+    const statements = mode === 'SQL'
     const sourced = mode === 'REALTIME' || mode === 'SNAPSHOT'
     const parameters = mode === 'REALTIME' || mode === 'XINGCHEN'
     // Identity and platform settings come from shared connections only.
@@ -239,27 +246,30 @@ export class Apis {
       name: text(input, 'name', '接口名称', { max: 100 }),
       code: text(input, 'code', '接口编码', { max: 100, pattern: /^[A-Za-z][A-Za-z0-9_]*$/ }),
       path: text(input, 'path', '接口路径', { max: 300, pattern: /^\/open(\/[A-Za-z0-9_-]+)+$/ }),
-      method: choice(input, 'method', '请求方式', ['GET', 'POST'] as const, 'GET'),
+      method: statements ? 'POST' as const : choice(input, 'method', '请求方式', ['GET', 'POST'] as const, 'GET'),
       auth: choice(input, 'auth', '访问方式', ['API_KEY', 'PUBLIC', 'EXTERNAL'] as const, 'API_KEY'),
       authConnectionId, xingchenConnectionId,
       externalAuth: authConnectionId ? this.connections.auth(tenantId, authConnectionId) : null,
       userAgents: userAgentRules(input),
       mode,
-      datasourceId: sourced ? integer(input, 'datasourceId', '数据源', 1, Number.MAX_SAFE_INTEGER) : null,
+      datasourceId: sourced || statements ? integer(input, 'datasourceId', '数据源', 1, Number.MAX_SAFE_INTEGER) : null,
       sql: sourced ? text(input, 'sql', 'SQL', { max: 100_000 }) : null,
+      searchPath: statements ? text(input, 'searchPath', '默认 search_path', { max: 500, optional: true, pattern: SEARCH_PATH }) || null : null,
       params: parameters ? schema(input, 'params', '请求参数') : [],
-      fields: parameters ? [] : schema(input, 'fields', '字段定义'),
-      filters: parameters ? [] : names(input, 'filters', '过滤字段'),
+      fields: parameters || statements ? [] : schema(input, 'fields', '字段定义'),
+      filters: parameters || statements ? [] : names(input, 'filters', '过滤字段'),
       keyFields: mode === 'SNAPSHOT' ? names(input, 'keyFields', '唯一键') : [],
       cron: mode === 'SNAPSHOT' ? text(input, 'cron', '同步 Cron', { max: 100 }) : null,
       cronTimezone: mode === 'SNAPSHOT'
         ? text({ cronTimezone: input.cronTimezone ?? this.config.timezone }, 'cronTimezone', '同步时区', { max: 100 }) : null,
       allowEmpty: mode === 'SNAPSHOT' && flag(input, 'allowEmpty', '空结果覆盖', false),
-      timeoutSeconds: sourced || mode === 'XINGCHEN' ? integer(input, 'timeoutSeconds', '请求超时', 1, 120, mode === 'XINGCHEN' ? 60 : 10) : 10,
-      maxRows: integer(input, 'maxRows', '最大行数', 1, 1_000_000, 10_000),
+      timeoutSeconds: statements ? integer(input, 'timeoutSeconds', '请求超时', 1, 300, 60)
+        : sourced || mode === 'XINGCHEN' ? integer(input, 'timeoutSeconds', '请求超时', 1, 120, mode === 'XINGCHEN' ? 60 : 10) : 10,
+      maxRows: statements ? integer(input, 'maxRows', '最大行数', 1, 10_000, 1000) : integer(input, 'maxRows', '最大行数', 1, 1_000_000, 10_000),
       enabled: flag(input, 'enabled', '启用状态', false),
     }
     if (mode === 'XINGCHEN' && values.auth !== 'EXTERNAL') throw bad('星辰转发必须使用外部身份验证获取工号')
+    if (statements && values.auth !== 'EXTERNAL') throw bad('SQL 查询接口必须使用外部身份验证，以便识别每个调用人')
     const xingchen = xingchenConnectionId ? validateXingchen({ ...(isObject(input.xingchen) ? input.xingchen : {}),
       ...this.connections.platform(tenantId, xingchenConnectionId) }, values.params, values.externalAuth) : null
     const authBindings = values.externalAuth?.bindings ?? []
@@ -296,6 +306,7 @@ export class Apis {
     }
     const accessPolicy = validatePolicy(input.accessPolicy)
     if (values.auth !== 'EXTERNAL' && accessPolicy.enabled) throw bad('人员授权仅适用于外部身份验证')
+    if (statements && !accessPolicy.enabled) throw bad('SQL 查询接口必须开启人员授权，指定哪些人可以调用')
     if (accessPolicy.enabled) {
       if (!authBindings.some(binding => binding.name === accessPolicy.staffBinding && binding.type === 'string')) throw bad('人员授权必须选择 string 类型的工号映射')
       if (xingchen && xingchen.staffCodeBinding !== accessPolicy.staffBinding) throw bad('星辰转发与人员授权必须使用同一个工号映射')
@@ -329,8 +340,8 @@ export class Apis {
           params, fields, filters, key_fields, cron, cron_timezone, allow_empty, timeout_seconds, max_rows, enabled, xingchen, auth_connection_id, xingchen_connection_id, created_at, updated_at, tenant_id)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...columns, time, time, tenantId)
         const apiId = Number(result.lastInsertRowid)
-        this.db.prepare('UPDATE api SET access_policy = ?, row_filters = ? WHERE id = ?')
-          .run(JSON.stringify(v.accessPolicy), filterSignature(v.fields, v.filters), apiId)
+        this.db.prepare('UPDATE api SET access_policy = ?, row_filters = ?, search_path = ? WHERE id = ?')
+          .run(JSON.stringify(v.accessPolicy), filterSignature(v.fields, v.filters), v.searchPath, apiId)
         if (input.projectIds !== undefined) this.projects.assign(tenantId, apiId, input.projectIds)
         return apiId
       }
@@ -356,7 +367,7 @@ export class Apis {
         this.store.markStale(id)
         rows = 'stale'
       }
-      this.db.prepare('UPDATE api SET access_policy = ? WHERE id = ?').run(JSON.stringify(v.accessPolicy), id)
+      this.db.prepare('UPDATE api SET access_policy = ?, search_path = ? WHERE id = ?').run(JSON.stringify(v.accessPolicy), v.searchPath, id)
       return id
     })
     this.schedule(saved)
@@ -691,7 +702,7 @@ export class Apis {
 
   async rows(tenantId: number, id: number, page: number, pageSize: number, search = '') {
     const api = this.get(tenantId, id)
-    if (api.mode === 'REALTIME' || api.mode === 'XINGCHEN') throw bad('当前模式没有本地数据')
+    if (api.mode !== 'SNAPSHOT' && api.mode !== 'MANUAL') throw bad('当前模式没有本地数据')
     const query = search.trim()
     if (query.length > 200) throw bad('搜索内容不能超过 200 个字符')
     const { items, total, allTotal } = await this.store.list({ apiId: id, page, pageSize, search: query })
@@ -764,7 +775,7 @@ export class Apis {
 
   updateRemark(tenantId: number, id: number, key: string, version: number, remark: unknown) {
     const api = this.get(tenantId, id)
-    if (api.mode === 'REALTIME' || api.mode === 'XINGCHEN') throw bad('当前模式没有本地数据')
+    if (api.mode !== 'SNAPSHOT' && api.mode !== 'MANUAL') throw bad('当前模式没有本地数据')
     if (typeof remark !== 'string' || remark.length > 2000) throw bad('备注必须是 2000 个字符以内的文本')
     this.assertIdle(id)
     const value = remark.trim()
@@ -814,13 +825,13 @@ export class Apis {
   // ---- open queries ----
 
   async query(api: Api, input: JsonObject, identity?: QueryIdentity): Promise<Row[]> {
-    if (api.mode === 'XINGCHEN') throw bad('星辰模式请使用转发接口')
+    if (api.mode === 'XINGCHEN' || api.mode === 'SQL') throw bad('该模式不按参数查询')
     if (api.auth === 'EXTERNAL' && !identity) throw forbidden('缺少已验证的身份')
     return api.mode === 'REALTIME' ? this.realtime(api, input, { identity }) : storedRows(await this.queryStored(api, input, identity))
   }
 
   async queryPage(api: Api, input: JsonObject, page: number, pageSize: number, identity?: QueryIdentity): Promise<PageResult> {
-    if (api.mode === 'XINGCHEN') throw bad('星辰模式请使用转发接口')
+    if (api.mode === 'XINGCHEN' || api.mode === 'SQL') throw bad('该模式不按参数查询')
     if (api.auth === 'EXTERNAL' && !identity) throw forbidden('缺少已验证的身份')
     if (api.mode !== 'REALTIME') {
       const result = await this.queryStored(api, input, identity, page, pageSize)

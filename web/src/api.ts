@@ -26,7 +26,7 @@ export const STUDIO_ACTION_LABELS = { feedback: '提交反馈', status: '查询�
 
 export type FieldType = 'string' | 'integer' | 'decimal' | 'boolean' | 'date' | 'datetime'
 export interface Field { name: string; type: FieldType; required: boolean }
-export type Mode = 'REALTIME' | 'SNAPSHOT' | 'MANUAL' | 'XINGCHEN'
+export type Mode = 'REALTIME' | 'SNAPSHOT' | 'MANUAL' | 'XINGCHEN' | 'SQL'
 export interface LogWindow { from: string; to: string }
 export interface LogStats extends LogWindow { total: number; failed: number }
 export type AuthHeaderValue =
@@ -70,18 +70,25 @@ export interface CallRequestTrace {
   statusText?: string; responseHeaders?: string; responseHeadersTruncated?: boolean
   responseBody?: string | null; responseBodyTruncated?: boolean; responseBodyNote?: string | null; responseBytes?: number
   stream?: { bytes: number; events: number; lastEvent: string | null }
+  sql?: { text: string | null; maxRows: number | null; staffNo: string | null; datasourceId: number | null; queuedMs: number | null
+    executionMs: number | null; columns: string[] | null; truncated: boolean | null; sqlstate: string | null }
 }
+
+/** PostgreSQL's report on a statement an SQL API refused to run. */
+export interface SqlFailure { sqlstate: string; message: string; detail: string | null; hint: string | null; position: number | null }
 
 export interface CallDetails { request: CallRequestTrace | null; externalAuth: ExternalAuthTrace | null }
 
 export class RequestError extends Error {
   readonly authorization?: AccessDecision
   readonly externalAuthTrace?: ExternalAuthTrace
+  readonly sqlFailure?: SqlFailure
 
-  constructor(message: string, externalAuthTrace?: ExternalAuthTrace, authorization?: AccessDecision) {
+  constructor(message: string, externalAuthTrace?: ExternalAuthTrace, authorization?: AccessDecision, sqlFailure?: SqlFailure) {
     super(message)
     this.externalAuthTrace = externalAuthTrace
     this.authorization = authorization
+    this.sqlFailure = sqlFailure
   }
 }
 
@@ -135,7 +142,7 @@ export interface Api {
   xingchenConnectionName?: string | null
   externalAuth: ExternalAuthConfig | null
   xingchen: XingchenConfig | null
-  userAgents: string[]; mode: Mode; datasourceId: number | null; sql: string | null
+  userAgents: string[]; mode: Mode; datasourceId: number | null; sql: string | null; searchPath?: string | null
   params: Field[]; fields: Field[]; filters: string[]; keyFields: string[]; cron: string | null; cronTimezone: string | null; allowEmpty: boolean
   timeoutSeconds: number; maxRows: number; enabled: boolean; version?: number
   syncAt?: string | null; syncStatus?: string | null; syncCount?: number | null; syncError?: string | null; nextSyncAt?: string | null
@@ -145,7 +152,7 @@ export interface StoredRow { key: string; version: number; sorted: boolean; posi
 
 export const FIELD_TYPE_LABELS: Record<FieldType, string> = { string: '文本 string', integer: '整数 integer', decimal: '小数 decimal', boolean: '布尔 boolean', date: '日期 date', datetime: '时间 datetime' }
 export const FIELD_TYPES: FieldType[] = ['string', 'integer', 'decimal', 'boolean', 'date', 'datetime']
-export const MODE_LABELS: Record<Mode, string> = { REALTIME: '实时查询', SNAPSHOT: '定时同步', MANUAL: '手工维护', XINGCHEN: '星辰智能体转发' }
+export const MODE_LABELS: Record<Mode, string> = { REALTIME: '实时查询', SNAPSHOT: '定时同步', MANUAL: '手工维护', XINGCHEN: '星辰智能体转发', SQL: 'SQL 查询' }
 
 interface Options { method?: string; body?: unknown; rawBody?: string; silent?: boolean; headers?: Record<string, string>; onTrace?: (trace: RequestTrace) => void }
 
@@ -169,7 +176,7 @@ export async function request<T = unknown>(path: string, options: Options = {}):
     if (!response.ok) {
       const message = result?.message || `请求失败 (${response.status})`
       if (!silent) ElMessage.error(message)
-      throw new RequestError(message, result?.externalAuthTrace, result?.authorization)
+      throw new RequestError(message, result?.externalAuthTrace, result?.authorization, result?.error)
     }
     if (response.status === 204) return undefined as T
     if (result === undefined) {

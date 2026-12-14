@@ -142,3 +142,111 @@ async function readStatement(client: pg.PoolClient, statement: Statement,
   if (duplicate) throw new HttpError(400, `查询结果包含重复的列名 ${duplicate}`)
   return { columns: names, truncated: rows.length > statement.maxRows, rows: rows.slice(0, statement.maxRows) }
 }
+
+// ---- SQL APIs: statements written by the caller ----
+
+export interface SqlColumn { name: string; type: string }
+export interface SqlResult { columns: SqlColumn[]; rows: Json[][]; truncated: boolean }
+export interface SqlFailure { sqlstate: string; message: string; detail: string | null; hint: string | null; position: number | null }
+
+/** The database refused the caller's statement; the caller gets PostgreSQL's own report so that it can correct it. */
+export class SqlError extends HttpError {
+  readonly error: SqlFailure
+  constructor(error: SqlFailure) {
+    super(400, 'SQL 执行失败', 40002)
+    this.error = error
+  }
+}
+
+function sqlFailure(error: unknown, cancelled: 'timeout' | 'aborted' | undefined): HttpError {
+  if (error instanceof HttpError) return error
+  const e = error as { code?: string; message?: string; detail?: string; hint?: string; position?: string }
+  const sqlState = e.code && /^[0-9A-Z]{5}$/.test(e.code) ? e.code : undefined
+  if (cancelled === 'timeout' || sqlState === '57014') return new SourceError(504, '数据源查询超时', String(e.message ?? error))
+  if (cancelled === 'aborted') return new SourceError(499, '调用方已断开', String(e.message ?? error))
+  // Statement errors are the caller's to see; connection failures would tell it about the server instead.
+  if (!sqlState || /^(08|28|3D|57P)/.test(sqlState)) return sourceError(error)
+  return new SqlError({ sqlstate: sqlState, message: e.message ?? '', detail: e.detail ?? null, hint: e.hint ?? null,
+    position: e.position ? Number(e.position) : null })
+}
+
+/**
+ * Runs one statement on a connection of its own, closed afterwards, so nothing it changes in the session (settings,
+ * advisory locks) outlives the call. The statement runs in a READ ONLY transaction under the session's statement
+ * and lock timeouts. On the deadline or when the caller goes away, the statement is cancelled in the database too:
+ * closing the socket alone would leave it running there.
+ */
+export async function runSql(config: pg.ClientConfig, sql: string,
+                             options: { timeoutSeconds: number; maxRows: number; searchPath: string | null; signal?: AbortSignal }): Promise<SqlResult> {
+  const client = new pg.Client({ ...config, statement_timeout: options.timeoutSeconds * 1000, lock_timeout: LOCK_TIMEOUT_MS,
+    idle_in_transaction_session_timeout: (options.timeoutSeconds + 30) * 1000 })
+  client.on('error', () => {}) // a dropped connection fails the query in progress
+  let cancelled: 'timeout' | 'aborted' | undefined
+  let connected = false
+  const cancel = (reason: 'timeout' | 'aborted') => {
+    if (cancelled) return
+    cancelled = reason
+    void cancelBackend(config, connected ? (client as unknown as { processID: number }).processID : undefined).finally(() => client.end().catch(() => {}))
+  }
+  const timer = setTimeout(() => cancel('timeout'), options.timeoutSeconds * 1000 + 5000)
+  const onAbort = () => cancel('aborted')
+  options.signal?.addEventListener('abort', onAbort)
+  try {
+    if (options.signal?.aborted) throw new SourceError(499, '调用方已断开', 'aborted before start')
+    try {
+      await client.connect()
+    } catch (error) {
+      throw cancelled ? sqlFailure(error, cancelled) : sourceError(error)
+    }
+    connected = true
+    await client.query('BEGIN READ ONLY')
+    if (options.searchPath) await client.query("SELECT set_config('search_path', $1, true)", [options.searchPath])
+    const { rows, fields, truncated } = await readAll(client, sql, options.maxRows)
+    // Type names as PostgreSQL writes them, with length and precision.
+    const types = fields.length ? (await client.query(`SELECT format_type(t.oid, nullif(t.mod, -1)) AS name
+      FROM unnest($1::oid[], $2::int[]) WITH ORDINALITY AS t(oid, mod, n) ORDER BY t.n`,
+      [fields.map(field => field.dataTypeID), fields.map(field => field.dataTypeModifier)])).rows as { name: string }[] : []
+    return { columns: fields.map((field, index) => ({ name: field.name, type: types[index].name })), rows, truncated }
+  } catch (error) {
+    throw sqlFailure(error, cancelled)
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onAbort)
+    await client.end().catch(() => {})
+  }
+}
+
+const LOCK_TIMEOUT_MS = 5000
+
+async function readAll(client: pg.Client, sql: string, maxRows: number) {
+  const cursor = client.query(new Cursor(sql, [], { rowMode: 'array', types: typeParsers }))
+  const rows: Json[][] = []
+  let fields: { name: string; dataTypeID: number; dataTypeModifier: number }[] = []
+  for (const wanted = maxRows + 1; rows.length < wanted;) {
+    const size = Math.min(READ_BATCH, wanted - rows.length)
+    const batch = await new Promise<Json[][]>((resolve, reject) => cursor.read(size, (error, batch, result) => {
+      if (error) return reject(error)
+      fields = result.fields
+      resolve(batch as Json[][])
+    }))
+    for (const row of batch) rows.push(row)
+    if (batch.length < size) break
+  }
+  await cursor.close()
+  return { rows: rows.slice(0, maxRows), fields, truncated: rows.length > maxRows }
+}
+
+/** Asks the server to stop a statement, from a second connection of the same account. */
+async function cancelBackend(config: pg.ClientConfig, pid: number | undefined) {
+  if (!pid) return
+  const canceller = new pg.Client({ ...config, application_name: 'databridge-cancel' })
+  canceller.on('error', () => {})
+  try {
+    await canceller.connect()
+    await canceller.query('SELECT pg_cancel_backend($1)', [pid])
+  } catch {
+    // The statement then ends with the connection or at its statement timeout.
+  } finally {
+    await canceller.end().catch(() => {})
+  }
+}

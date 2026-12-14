@@ -377,6 +377,22 @@ const MIGRATIONS: Migration[] = [
   BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;`,
   // Identity and platform settings live only in shared connections; 1.10.0 had already moved the per-API copies there.
   `ALTER TABLE api DROP COLUMN external_auth;`,
+  // SQL APIs run statements written by the caller. Their calls are limited per database (host:port/database, across
+  // tenants), per tenant and per person; a database or a tenant may have a limit of its own.
+  `ALTER TABLE api ADD COLUMN search_path TEXT;
+  ALTER TABLE tenant ADD COLUMN max_concurrent_sql INTEGER;
+  CREATE TABLE sql_setting (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    database_limit INTEGER NOT NULL,
+    tenant_limit INTEGER NOT NULL,
+    user_limit INTEGER NOT NULL,
+    queue_seconds INTEGER NOT NULL,
+    queue_max INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT
+  );
+  INSERT INTO sql_setting (id, database_limit, tenant_limit, user_limit, queue_seconds, queue_max) VALUES (1, 8, 3, 2, 10, 50);
+  CREATE TABLE sql_database_limit (database_key TEXT PRIMARY KEY, max_concurrent INTEGER NOT NULL);`,
 ]
 
 /**

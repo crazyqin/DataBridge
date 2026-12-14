@@ -27,6 +27,9 @@ interface Row {
   ssl: Datasource['ssl']; enabled: number; version: number; created_at: string; updated_at: string
 }
 
+/** host:port/database, the host in lower case; the same server reached by another name counts separately. */
+export const databaseKey = (row: { host: string; port: number; database: string }) => `${row.host.toLowerCase()}:${row.port}/${row.database}`
+
 const toSource = (row: Row): Datasource => ({
   id: row.id, name: row.name, host: row.host, port: row.port, database: row.database, username: row.username,
   ssl: row.ssl, enabled: row.enabled === 1, version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
@@ -116,25 +119,37 @@ export class Sources {
     const cached = this.pools.get(id)
     if (cached?.version === row.version) return { source: toSource(row), pool: cached.pool }
     this.close(id)
-    const pool = new pg.Pool({
+    const pool = new pg.Pool({ ...this.settings(row), max: 5, idleTimeoutMillis: 60_000 })
+    pool.on('error', () => {}) // idle connection dropped by the server; the pool replaces it
+    this.pools.set(id, { version: row.version, pool })
+    return { source: toSource(row), pool }
+  }
+
+  /**
+   * Settings for a connection of its own, outside the pool, and the database it reaches: SQL APIs of every tenant
+   * that reach the same database share its concurrency limit.
+   */
+  client(id: number, applicationName: string): { source: Datasource; config: pg.ClientConfig; databaseKey: string } {
+    const row = this.row(undefined, id)
+    if (row.enabled !== 1) throw bad('数据源已停用')
+    return { source: toSource(row), config: { ...this.settings(row), application_name: applicationName.slice(0, 63) }, databaseKey: databaseKey(row) }
+  }
+
+  private settings(row: Row): pg.ClientConfig {
+    return {
       host: row.host,
       port: row.port,
       database: row.database,
       user: row.username,
       password: decrypt(this.config.secretKey, row.password),
       ssl: row.ssl === 'disable' ? false : { rejectUnauthorized: row.ssl === 'verify' },
-      max: 5,
       connectionTimeoutMillis: 5000,
-      idleTimeoutMillis: 60_000,
       // TCP keepalive keeps NAT/firewall entries open and detects silently dropped connections.
       keepAlive: true,
       keepAliveInitialDelayMillis: 10_000,
       application_name: 'databridge',
       options: `-c TimeZone=${this.config.timezone} -c DateStyle=ISO,YMD`,
-    })
-    pool.on('error', () => {}) // idle connection dropped by the server; the pool replaces it
-    this.pools.set(id, { version: row.version, pool })
-    return { source: toSource(row), pool }
+    }
   }
 
   async test(tenantId: number, id: number) {

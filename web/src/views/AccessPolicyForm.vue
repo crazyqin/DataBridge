@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { request, type AccessPolicy, type AccessRule, type AccessDecision, type StaffMember, type ExternalAuthConfig } from '../api'
 const policy = defineModel<AccessPolicy>({ required: true })
-const props = defineProps<{ bindings?: ExternalAuthConfig['bindings']; fixedBinding?: string }>()
+const props = defineProps<{ bindings?: ExternalAuthConfig['bindings']; fixedBinding?: string; required?: boolean }>()
 const options = ref<{ departments: (string | null)[][]; employmentUnified: string[]; employmentLocal: string[]; posts: string[] }>({ departments: [], employmentUnified: [], employmentLocal: [], posts: [] })
 const members = ref<StaffMember[]>([])
 const searchBusy = ref(false)
@@ -13,6 +13,7 @@ const fields = [{ key: 'employmentUnified', label: '用工方式 · 统一工号
 const groups = [{ key: 'allow', label: '允许规则' }, { key: 'deny', label: '拒绝规则（优先）' }] as const
 const emptyRule = (): AccessRule => ({ staffNos: [], departments: [], employmentUnified: [], employmentLocal: [], posts: [] })
 watch(() => props.fixedBinding, value => { if (value !== undefined) policy.value.staffBinding = value }, { immediate: true })
+watch(() => props.required, value => { if (value) policy.value.enabled = true }, { immediate: true })
 watch(policy, () => { decision.value = undefined }, { deep: true })
 watch(previewStaff, () => { decision.value = undefined })
 let sequence = 0
@@ -47,7 +48,7 @@ onMounted(async () => { await Promise.all([request<typeof options.value>('/admin
 
 <template>
   <div class="access-policy">
-    <el-form-item label="开启人员授权"><el-switch v-model="policy.enabled" /><span class="field-help">{{ policy.enabled ? '未命中允许规则时拒绝调用' : '未开启：身份验证通过即可调用' }}</span></el-form-item>
+    <el-form-item label="开启人员授权"><el-switch v-model="policy.enabled" :disabled="required" /><span class="field-help">{{ required ? '此类接口必须开启人员授权，只有命中允许规则的人员可以调用' : policy.enabled ? '未命中允许规则时拒绝调用' : '未开启：身份验证通过即可调用' }}</span></el-form-item>
     <template v-if="policy.enabled">
       <el-form-item v-if="fixedBinding === undefined" label="授权使用的工号映射" required><el-select v-model="policy.staffBinding" placeholder="选择身份服务返回的工号"><el-option v-for="binding in (bindings ?? []).filter(item => item.type === 'string')" :key="binding.name" :value="binding.name" :label="`${binding.name} ← ${binding.path}`" /></el-select></el-form-item>
       <p class="muted">每组内所有条件同时满足，组间任一满足。同一条件多选为任一命中；拒绝规则优先。人员必须存在于当前目录。</p>

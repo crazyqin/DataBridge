@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
-import { confirm, defaultAccessPolicy, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace } from '../api'
+import { confirm, defaultAccessPolicy, defaultXingchen, display, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type SqlFailure } from '../api'
 import XingchenForm from './XingchenForm.vue'
 import FieldTable from './FieldTable.vue'
 import ConnectionEditor from './ConnectionEditor.vue'
@@ -67,7 +67,7 @@ const authConnections = computed(() => connections.value.filter(item => item.kin
 const platforms = computed(() => connections.value.filter(item => item.kind === 'XINGCHEN'))
 const selectedAuth = computed(() => authConnections.value.find(item => item.id === form.value.authConnectionId))
 const selectedPlatform = computed(() => platforms.value.find(item => item.id === form.value.xingchenConnectionId))
-const modeHints = { REALTIME: '执行 SQL，实时取得数据库结果', SNAPSHOT: '定时同步，提供稳定的本地快照', MANUAL: '直接维护数据，无需数据库', XINGCHEN: '验证身份后转发智能体请求' }
+const modeHints = { REALTIME: '执行 SQL，实时取得数据库结果', SNAPSHOT: '定时同步，提供稳定的本地快照', MANUAL: '直接维护数据，无需数据库', XINGCHEN: '验证身份后转发智能体请求', SQL: '调用方提交只读 SQL，按数据库账号权限查询' }
 async function loadConnections() {
   connections.value = await request<ConnectionSummary[]>('/admin/connections')
   if (!form.value.authConnectionId && authConnections.value.length === 1) form.value.authConnectionId = authConnections.value[0].id
@@ -86,11 +86,17 @@ watch(selectedAuth, connection => {
     app.staffCodeBinding = connection.bindings.find(binding => binding.type === 'string')?.name ?? ''
   }
 })
-const result = ref<{ elapsedMs: number; count?: number; rows?: unknown[]; response?: unknown; externalAuthTrace?: AuthTrace; authorization?: AccessDecision }>()
+const result = ref<{ elapsedMs: number; count?: number; rows?: unknown[]; response?: unknown; externalAuthTrace?: AuthTrace; authorization?: AccessDecision
+  columns?: { name: string; type: string }[]; truncated?: boolean; queuedMs?: number }>()
+const sqlFailure = ref<SqlFailure>()
+const testSql = ref('SELECT current_user, now()')
+const testMaxRows = ref<number>()
 
 const sourced = computed(() => ['REALTIME', 'SNAPSHOT'].includes(form.value.mode))
 const forwarding = computed(() => form.value.mode === 'XINGCHEN')
 const parameterized = computed(() => form.value.mode === 'REALTIME' || forwarding.value)
+// SQL APIs run the statement each call brings, as the data source's account.
+const statements = computed(() => form.value.mode === 'SQL')
 let generatedTestParams = '{}'
 
 function fillTestParams(manual = false) {
@@ -107,7 +113,15 @@ function fillTestParams(manual = false) {
 }
 watch([() => form.value.params, parameterized], () => fillTestParams(), { deep: true, immediate: true })
 
-watch(() => form.value.mode, mode => {
+watch(() => form.value.mode, (mode, previous) => {
+  if (mode === 'SQL') {
+    form.value.auth = 'EXTERNAL'
+    form.value.method = 'POST'
+    form.value.timeoutSeconds = 60
+    form.value.maxRows = Math.min(form.value.maxRows, 1000)
+    return
+  }
+  if (previous === 'SQL') form.value.timeoutSeconds = Math.min(form.value.timeoutSeconds, 120)
   if (mode !== 'XINGCHEN') return
   form.value.auth = 'EXTERNAL'
   form.value.timeoutSeconds = 60
@@ -135,11 +149,12 @@ function payload(): Api {
     xingchen: forwarding.value && api.xingchen ? { ...api.xingchen, baseUrl: '' } : null,
     userAgents: split(lists.value.userAgents, /\n/),
     keyFields: api.mode === 'SNAPSHOT' ? split(lists.value.keyFields, /[,，]/) : [],
-    filters: parameterized.value ? [] : split(lists.value.filters, /[,，]/),
+    filters: parameterized.value || statements.value ? [] : split(lists.value.filters, /[,，]/),
     params: parameterized.value ? api.params : [],
-    fields: parameterized.value ? [] : api.fields,
-    datasourceId: sourced.value ? api.datasourceId : null,
+    fields: parameterized.value || statements.value ? [] : api.fields,
+    datasourceId: sourced.value || statements.value ? api.datasourceId : null,
     sql: sourced.value ? api.sql : null,
+    searchPath: statements.value ? api.searchPath?.trim() || null : null,
   }
 }
 
@@ -152,7 +167,7 @@ function fillCode() {
 /** Asks before a save that drops or rewrites stored rows. */
 async function confirmDataChanges(next: Api): Promise<boolean> {
   const before = saved.value
-  if (!before?.id || ['REALTIME', 'XINGCHEN'].includes(before.mode)) return true
+  if (!before?.id || ['REALTIME', 'XINGCHEN', 'SQL'].includes(before.mode)) return true
   if (before.mode !== next.mode) {
     return confirm(`切换数据模式会删除「${MODE_LABELS[before.mode]}」下已有的全部本地数据。`, '确认切换模式')
   }
@@ -200,8 +215,10 @@ async function test() {
   authTrace.value = undefined
   requestTrace.value = undefined
   testError.value = ''
+  sqlFailure.value = undefined
   let api: Api
-  const params = parameterized.value ? testParams.value.trim() || '{}' : '{}'
+  const params = statements.value ? JSON.stringify({ sql: testSql.value, ...(testMaxRows.value ? { maxRows: testMaxRows.value } : {}) })
+    : parameterized.value ? testParams.value.trim() || '{}' : '{}'
   try {
     JSON.parse(params)
     api = payload()
@@ -220,7 +237,10 @@ async function test() {
     authTrace.value = result.value?.externalAuthTrace
     authorization.value = result.value?.authorization
   } catch (error) {
-    if (error instanceof RequestError) { authorization.value = error.authorization; authTrace.value = error.externalAuthTrace; testError.value = error.message; diagnostics.value = ['auth', 'request'] }
+    if (error instanceof RequestError) {
+      authorization.value = error.authorization; authTrace.value = error.externalAuthTrace; testError.value = error.message; sqlFailure.value = error.sqlFailure
+      diagnostics.value = ['auth', 'request']
+    }
     else ElMessage.error(error instanceof Error ? error.message : '测试请求失败')
   } finally {
     testing.value = false
@@ -239,11 +259,12 @@ onMounted(async () => {
     <h2>{{ saved?.id ? form.name || '编辑接口' : '创建接口' }}</h2>
     <div class="page-actions"><el-button v-if="saved?.id" text @click="reload">重新载入</el-button><el-button @click="emit('close')">返回列表</el-button></div>
   </div>
+  <el-alert v-if="statements && !isAdmin" title="SQL 查询接口只有租户管理员可以修改和测试。" type="info" :closable="false" style="margin-bottom: 16px" />
   <el-form class="api-editor" label-position="top" @submit.prevent="save">
     <section class="editor-section">
       <div class="section-heading"><h3>基本信息</h3></div>
       <div class="mode-grid">
-        <button v-for="(label, mode) in MODE_LABELS" :key="mode" type="button" class="mode-card" :class="{ selected: form.mode === mode }" :aria-pressed="form.mode === mode" @click="form.mode = mode">
+        <button v-for="(label, mode) in MODE_LABELS" v-show="mode !== 'SQL' || isAdmin || form.mode === 'SQL'" :key="mode" type="button" class="mode-card" :class="{ selected: form.mode === mode }" :aria-pressed="form.mode === mode" @click="form.mode = mode">
           <strong>{{ label }}</strong><span>{{ modeHints[mode] }}</span>
         </button>
       </div>
@@ -251,13 +272,13 @@ onMounted(async () => {
         <el-form-item label="接口名称" required><el-input v-model="form.name" placeholder="如：通讯录查询" /></el-form-item>
         <el-form-item label="接口路径" required><el-input v-model="pathRest" placeholder="contacts" @blur="fillCode"><template #prepend>{{ prefix }}</template></el-input></el-form-item>
       </div>
-      <el-form-item label="调用方式"><el-radio-group v-model="form.method"><el-radio-button value="GET">GET · 查询参数</el-radio-button><el-radio-button value="POST">POST · JSON 请求体</el-radio-button></el-radio-group></el-form-item>
+      <el-form-item label="调用方式"><el-radio-group v-model="form.method" :disabled="statements"><el-radio-button value="GET">GET · 查询参数</el-radio-button><el-radio-button value="POST">POST · JSON 请求体</el-radio-button></el-radio-group><div v-if="statements" class="field-help">SQL 查询接口固定使用 POST，SQL 放在 JSON 请求体中。</div></el-form-item>
     </section>
 
     <section class="editor-section">
       <div class="section-heading"><h3>谁可以调用</h3></div>
       <el-form-item>
-        <el-radio-group v-model="form.auth"><el-radio value="EXTERNAL">外部身份验证</el-radio><el-radio value="API_KEY" :disabled="forwarding">API Key</el-radio><el-radio value="PUBLIC" :disabled="forwarding">公开访问</el-radio></el-radio-group>
+        <el-radio-group v-model="form.auth"><el-radio value="EXTERNAL">外部身份验证</el-radio><el-radio value="API_KEY" :disabled="forwarding || statements">API Key</el-radio><el-radio value="PUBLIC" :disabled="forwarding || statements">公开访问</el-radio></el-radio-group>
       </el-form-item>
       <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份服务" required>
         <div class="connection-picker">
@@ -274,7 +295,7 @@ onMounted(async () => {
           <el-button v-if="selectedPlatform && canEdit(selectedPlatform)" text @click="connectionEditor = { kind: 'XINGCHEN', id: selectedPlatform.id }">编辑</el-button>
         </div>
       </el-form-item>
-      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :fixed-binding="forwarding ? form.xingchen?.staffCodeBinding : undefined" />
+      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :fixed-binding="forwarding ? form.xingchen?.staffCodeBinding : undefined" :required="statements" />
       <el-alert v-if="form.auth === 'API_KEY'" title="保存后在「调用密钥」中为 Key 授权此接口，调用方在 X-API-Key 请求头中携带 Key。" type="info" :closable="false" />
       <el-alert v-if="form.auth === 'PUBLIC'" title="启用后，任何能访问此地址的调用方都可以获取数据。" type="warning" :closable="false" />
     </section>
@@ -286,9 +307,15 @@ onMounted(async () => {
         <el-form-item label="SELECT SQL" required><el-input v-model="form.sql" class="mono" type="textarea" :rows="7" :placeholder="form.mode === 'REALTIME' ? 'SELECT id, name FROM customer WHERE id = :id' : 'SELECT id, name FROM product ORDER BY id'" /></el-form-item>
         <div v-if="form.mode === 'REALTIME' && form.auth === 'EXTERNAL' && selectedAuth?.bindings.length" class="identity-hint"><strong>可用身份参数</strong><div class="tag-list"><code v-for="binding in selectedAuth.bindings" :key="binding.name">:{{ binding.name }}</code></div><p class="muted">直接在 SQL 中引用，调用者不能覆盖。</p></div>
       </template>
+      <template v-if="statements">
+        <el-form-item label="数据源" required><el-select v-model="form.datasourceId" placeholder="选择 PostgreSQL 数据源" style="width: 100%"><el-option v-for="source in sources" :key="source.id" :label="`${source.name}（${source.username}@${source.database}）`" :value="source.id" /></el-select>
+          <div class="field-help">调用方能查询的表、视图和函数，完全由这个数据源的数据库账号权限决定。不同人群需要不同权限时，请分别建接口、绑定不同账号。</div></el-form-item>
+        <el-form-item label="默认 search_path（可选）"><el-input v-model="form.searchPath" class="mono" placeholder="如 dw, public；留空使用账号默认值" /></el-form-item>
+        <div class="identity-hint"><strong>调用方式</strong><p class="muted">POST JSON 请求体 <code>{"sql": "SELECT …", "maxRows": 200}</code>。只接受一条 SELECT、WITH、VALUES、TABLE、SHOW 或 EXPLAIN 语句，在只读事务中执行；每次调用使用独立的数据库连接。<code>maxRows</code> 默认 200，不能超过「最大行数」，超出时截断。SQL 出错时返回数据库的原始错误。</p></div>
+      </template>
       <el-form-item v-if="parameterized" label="请求参数"><FieldTable v-model="form.params" add-label="添加参数" /><div v-if="!forwarding" class="field-help">SQL 中用 :参数名 引用。</div></el-form-item>
       <XingchenForm v-if="forwarding && form.xingchen" v-model="form.xingchen" :params="form.params" :bindings="selectedAuth?.bindings ?? []" />
-      <template v-if="!parameterized">
+      <template v-if="!parameterized && !statements">
         <el-form-item :label="form.mode === 'MANUAL' ? '数据字段' : '需要类型转换的字段（可选）'"><FieldTable v-model="form.fields" /></el-form-item>
         <el-form-item label="允许按哪些字段过滤"><el-input v-model="lists.filters" placeholder="字段名用逗号分隔，留空不开放过滤" /></el-form-item>
       </template>
@@ -307,17 +334,29 @@ onMounted(async () => {
     <section v-if="sourced || forwarding || form.auth === 'EXTERNAL'" class="editor-section">
       <div class="section-heading"><h3>测试</h3><span>无需先保存{{ forwarding ? ' · 星辰测试使用 blocking 模式' : '' }}</span></div>
       <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份凭证"><el-input v-model="testCredential" type="password" clearable autocomplete="off" placeholder="输入身份凭证（不含前缀）" /></el-form-item>
+      <template v-if="statements">
+        <el-form-item label="测试 SQL"><el-input v-model="testSql" type="textarea" :autosize="{ minRows: 3, maxRows: 14 }" class="mono" /></el-form-item>
+        <el-form-item label="maxRows（可选）"><el-input-number v-model="testMaxRows" :min="1" :max="form.maxRows" :placeholder="String(Math.min(200, form.maxRows))" /></el-form-item>
+      </template>
       <el-form-item v-if="parameterized" label="测试参数（JSON）">
         <el-input v-model="testParams" type="textarea" :autosize="{ minRows: 3, maxRows: 14 }" class="mono" placeholder="{}" />
         <div class="field-help">已按请求参数生成模板，修改值即可。<el-button link type="primary" @click="fillTestParams(true)">补齐参数模板</el-button></div>
       </el-form-item>
       <div class="toolbar">
-        <el-button type="primary" plain :loading="testing" @click="test">{{ forwarding ? '测试星辰转发' : sourced ? '执行 SQL 测试' : '测试身份与权限' }}</el-button>
-        <span v-if="result" class="result-status">{{ result.count === undefined ? '转发完成' : `返回 ${result.count} 行` }} · {{ result.elapsedMs }} ms</span>
+        <el-button type="primary" plain :loading="testing" @click="test">{{ forwarding ? '测试星辰转发' : sourced ? '执行 SQL 测试' : statements ? '执行 SQL' : '测试身份与权限' }}</el-button>
+        <span v-if="result" class="result-status">{{ result.count === undefined ? '转发完成' : `返回 ${result.count} 行` }}{{ result.truncated ? '（已截断）' : '' }} · {{ result.elapsedMs }} ms{{ result.queuedMs ? ` · 排队 ${result.queuedMs} ms` : '' }}</span>
       </div>
       <el-alert v-if="authorization" :title="`${authorization.allowed ? '允许' : '拒绝'}：${authorization.reason} · ${authorization.rule ?? '—'} · 目录版本 ${authorization.directoryVersion}`" :type="authorization.allowed ? 'success' : 'warning'" :closable="false" />
-      <el-alert v-if="testError" :title="testError" type="error" :closable="false" show-icon />
-      <pre v-if="result" class="result">{{ JSON.stringify(result.response ?? result.rows, null, 2) }}</pre>
+      <el-alert v-if="testError" :title="testError" type="error" :closable="false" show-icon>
+        <template v-if="sqlFailure"><div class="mono">{{ sqlFailure.sqlstate }}：{{ sqlFailure.message }}</div><div v-if="sqlFailure.detail">DETAIL：{{ sqlFailure.detail }}</div><div v-if="sqlFailure.hint">HINT：{{ sqlFailure.hint }}</div><div v-if="sqlFailure.position">位置：第 {{ sqlFailure.position }} 个字符</div></template>
+      </el-alert>
+      <el-table v-if="result?.columns" :data="result.rows" border size="small" max-height="420" class="result-table">
+        <el-table-column v-for="(column, index) in result.columns" :key="index" min-width="140">
+          <template #header>{{ column.name }} <span class="muted">{{ column.type }}</span></template>
+          <template #default="{ row }">{{ display((row as unknown[])[index]) }}</template>
+        </el-table-column>
+      </el-table>
+      <pre v-else-if="result" class="result">{{ JSON.stringify(result.response ?? result.rows, null, 2) }}</pre>
       <el-collapse v-if="authTrace || requestTrace" v-model="diagnostics">
         <el-collapse-item v-if="authTrace" title="身份服务诊断 · 请求、响应与成功条件" name="auth"><ExternalAuthTrace :trace="authTrace" /></el-collapse-item>
         <el-collapse-item v-if="requestTrace" title="测试请求详情 · 已脱敏" name="request"><TestRequestTrace :trace="requestTrace" :external-auth="form.auth === 'EXTERNAL'" /></el-collapse-item>
@@ -336,8 +375,8 @@ onMounted(async () => {
             <el-button @click="creatingProject = true">新建项目</el-button>
           </div>
         </el-form-item>
-        <el-form-item v-if="sourced || forwarding" label="请求超时（秒）"><el-input-number v-model="form.timeoutSeconds" :min="1" :max="120" /></el-form-item>
-        <el-form-item v-if="!forwarding" label="最大行数"><el-input-number v-model="form.maxRows" :min="1" :max="1000000" /></el-form-item>
+        <el-form-item v-if="sourced || forwarding || statements" label="请求超时（秒）"><el-input-number v-model="form.timeoutSeconds" :min="1" :max="statements ? 300 : 120" /></el-form-item>
+        <el-form-item v-if="!forwarding" label="最大行数"><el-input-number v-model="form.maxRows" :min="1" :max="statements ? 10000 : 1000000" /></el-form-item>
       </div>
       <el-form-item label="允许的 User-Agent"><el-input v-model="lists.userAgents" type="textarea" :rows="2" placeholder="留空不限制；每行一条，末尾 * 表示前缀匹配" /></el-form-item>
     </el-collapse-item></el-collapse>

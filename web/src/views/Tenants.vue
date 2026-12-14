@@ -4,7 +4,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { confirm, DEFAULT_TENANT, formatTime, request } from '../api'
 
 interface Tenant {
-  id: number; code: string; name: string; status: 'ACTIVE' | 'DISABLED' | 'DELETING'; maxConcurrentQueries: number | null; version: number
+  id: number; code: string; name: string; status: 'ACTIVE' | 'DISABLED' | 'DELETING'; maxConcurrentQueries: number | null; maxConcurrentSql: number | null; version: number
   createdAt: string; apiCount: number; memberCount: number
 }
 
@@ -12,7 +12,7 @@ const emit = defineEmits<{ changed: []; members: [code: string] }>()
 const tenants = ref<Tenant[]>([])
 const usernames = ref<string[]>([])
 const loading = ref(false)
-const editor = reactive({ open: false, editing: undefined as Tenant | undefined, code: '', name: '', limited: false, limit: 5, saving: false,
+const editor = reactive({ open: false, editing: undefined as Tenant | undefined, code: '', name: '', limited: false, limit: 5, sqlLimited: false, sqlLimit: 3, saving: false,
   // The first administrator: a new account, an existing one, or none yet.
   adminMode: 'new' as 'new' | 'existing' | 'none', adminUsername: '', newUsername: '', newPassword: '' })
 const STATUS = { ACTIVE: ['success', '启用'], DISABLED: ['info', '已停用'], DELETING: ['danger', '删除中'] } as const
@@ -24,7 +24,8 @@ async function load() {
 
 async function openEditor(tenant?: Tenant) {
   Object.assign(editor, { open: true, editing: tenant, code: tenant?.code ?? '', name: tenant?.name ?? '', adminMode: 'new', adminUsername: '',
-    newUsername: '', newPassword: '', limited: tenant?.maxConcurrentQueries != null, limit: tenant?.maxConcurrentQueries ?? 5 })
+    newUsername: '', newPassword: '', limited: tenant?.maxConcurrentQueries != null, limit: tenant?.maxConcurrentQueries ?? 5,
+    sqlLimited: tenant?.maxConcurrentSql != null, sqlLimit: tenant?.maxConcurrentSql ?? 3 })
   if (!tenant) usernames.value = (await request<{ username: string }[]>('/admin/users')).map(user => user.username)
 }
 
@@ -38,7 +39,7 @@ async function save() {
   if (!editor.editing && editor.adminMode === 'existing' && !editor.adminUsername) return ElMessage.warning('请选择租户管理员')
   editor.saving = true
   try {
-    const settings = { name: editor.name.trim(), maxConcurrentQueries: editor.limited ? editor.limit : null }
+    const settings = { name: editor.name.trim(), maxConcurrentQueries: editor.limited ? editor.limit : null, maxConcurrentSql: editor.sqlLimited ? editor.sqlLimit : null }
     if (editor.editing) {
       await request(`/admin/tenants/${editor.editing.id}`, { method: 'PUT', body: { ...settings, version: editor.editing.version } })
     } else {
@@ -84,6 +85,7 @@ onMounted(load)
       <el-table-column prop="apiCount" label="接口" width="80" />
       <el-table-column prop="memberCount" label="成员" width="80" />
       <el-table-column label="并发上限" width="110"><template #default="{ row }">{{ row.maxConcurrentQueries ?? '默认' }}</template></el-table-column>
+      <el-table-column label="SQL 查询并发" width="120"><template #default="{ row }">{{ row.maxConcurrentSql ?? '默认' }}</template></el-table-column>
       <el-table-column label="创建时间" min-width="165"><template #default="{ row }">{{ formatTime(row.createdAt) }}</template></el-table-column>
       <el-table-column label="操作" width="200" fixed="right">
         <template #default="{ row }">
@@ -131,6 +133,11 @@ onMounted(load)
         <el-switch v-model="editor.limited" />
         <el-input-number v-if="editor.limited" v-model="editor.limit" :min="1" :max="10000" style="margin-left: 12px" />
         <div class="field-help">该租户同时进行的实时查询、身份验证和星辰转发各自的上限；不设置时使用 MAX_CONCURRENT_QUERIES。各租户分别计数，互不占用。</div>
+      </el-form-item>
+      <el-form-item label="SQL 查询并发">
+        <el-switch v-model="editor.sqlLimited" />
+        <el-input-number v-if="editor.sqlLimited" v-model="editor.sqlLimit" :min="1" :max="1000" style="margin-left: 12px" />
+        <div class="field-help">该租户的 SQL 查询接口同时执行的上限；不设置时使用「SQL 查询设置」中的租户默认值。同时还受每个数据库和每人的上限约束。</div>
       </el-form-item>
     </el-form>
     <template #footer><el-button :disabled="editor.saving" @click="editor.open = false">取消</el-button><el-button type="primary" :loading="editor.saving" @click="save">保存</el-button></template>

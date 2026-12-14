@@ -79,6 +79,9 @@ const BY_PARENT: Record<string, string> = {
     WHERE a.auth_connection_id IS NULL OR a.auth_connection_id IN (SELECT id FROM connection))`,
   request_detail_log: 'log_id IN (SELECT id FROM request_log)',
   admin: 'username IN (SELECT username FROM tenant_member)',
+  // Platform settings; the database limits name other tenants' servers.
+  sql_setting: '0',
+  sql_database_limit: '0',
 }
 
 /**

@@ -1,3 +1,5 @@
+import { HttpError } from './errors.ts'
+
 /**
  * Concurrent calls counted per tenant. A tenant whose upstream is slow fills only its own slots, so the other
  * tenants' calls are never turned away because of it.
@@ -25,4 +27,100 @@ export class TenantSlots {
       else this.active.delete(tenantId)
     }
   }
+}
+
+/** The limits of SQL API calls, read on every attempt so that a change applies at once. */
+export interface SqlLimits { database: number; tenant: number; user: number; queueSeconds: number; queueMax: number }
+export interface SqlCaller { databaseKey: string; tenantId: number; user: string }
+
+interface Waiter { caller: SqlCaller; grant: (release: () => void) => void; fail: (error: Error) => void }
+
+/**
+ * Concurrent SQL API calls, counted per database (across tenants), per tenant and per person. A call that finds no
+ * free slot waits its turn for a while; a waiting call starts as soon as all three of its counts allow, earlier
+ * callers first.
+ */
+export class SqlSlots {
+  private readonly databases = new Map<string, number>()
+  private readonly tenants = new Map<number, number>()
+  private readonly users = new Map<string, number>()
+  private readonly waiting: Waiter[] = []
+  private readonly limits: (caller: SqlCaller) => SqlLimits
+
+  constructor(limits: (caller: SqlCaller) => SqlLimits) {
+    this.limits = limits
+  }
+
+  /** Resolves with a release function once the call may run; rejects with 503 when the wait is over or the queue is full. */
+  acquire(caller: SqlCaller, signal?: AbortSignal): Promise<() => void> {
+    if (!this.waiting.length && this.fits(caller)) return Promise.resolve(this.take(caller))
+    const { queueSeconds, queueMax } = this.limits(caller)
+    if (this.waiting.length >= queueMax) return Promise.reject(busy())
+    return new Promise((resolve, reject) => {
+      const leave = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', aborted)
+        const index = this.waiting.indexOf(waiter)
+        if (index >= 0) this.waiting.splice(index, 1)
+      }
+      const waiter: Waiter = { caller, grant: release => { leave(); resolve(release) }, fail: error => { leave(); reject(error) } }
+      const aborted = () => waiter.fail(new HttpError(499, '调用方已断开'))
+      const timer = setTimeout(() => waiter.fail(busy()), queueSeconds * 1000)
+      signal?.addEventListener('abort', aborted)
+      this.waiting.push(waiter)
+      // Another waiter may hold up the queue only while it cannot run either.
+      this.pump()
+    })
+  }
+
+  /** Starts the waiting calls that fit now; after a release and after limits were raised. */
+  pump() {
+    for (const waiter of [...this.waiting]) {
+      if (this.fits(waiter.caller)) waiter.grant(this.take(waiter.caller))
+    }
+  }
+
+  /** Calls running and waiting, per database. */
+  usage(): Map<string, { running: number; waiting: number }> {
+    const usage = new Map<string, { running: number; waiting: number }>()
+    for (const [key, running] of this.databases) usage.set(key, { running, waiting: 0 })
+    for (const { caller } of this.waiting) {
+      const entry = usage.get(caller.databaseKey) ?? { running: 0, waiting: 0 }
+      entry.waiting++
+      usage.set(caller.databaseKey, entry)
+    }
+    return usage
+  }
+
+  private fits(caller: SqlCaller): boolean {
+    const limits = this.limits(caller)
+    return (this.databases.get(caller.databaseKey) ?? 0) < limits.database
+      && (this.tenants.get(caller.tenantId) ?? 0) < limits.tenant
+      && (this.users.get(userKey(caller)) ?? 0) < limits.user
+  }
+
+  private take(caller: SqlCaller): () => void {
+    const user = userKey(caller)
+    add(this.databases, caller.databaseKey, 1)
+    add(this.tenants, caller.tenantId, 1)
+    add(this.users, user, 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      add(this.databases, caller.databaseKey, -1)
+      add(this.tenants, caller.tenantId, -1)
+      add(this.users, user, -1)
+      this.pump()
+    }
+  }
+}
+
+const userKey = (caller: SqlCaller) => `${caller.tenantId}/${caller.user}`
+const busy = () => new HttpError(503, '查询繁忙，请稍后重试')
+
+function add<K>(counts: Map<K, number>, key: K, delta: number) {
+  const next = (counts.get(key) ?? 0) + delta
+  if (next > 0) counts.set(key, next)
+  else counts.delete(key)
 }

@@ -16,7 +16,9 @@ import { bad, forbidden, HttpError, notFound, unauthorized } from './errors.ts'
 import { body, cursor, id, integer, paging } from './input.ts'
 import { parse, stringify, stringifyForBrowser, type Json, type JsonObject } from './json.ts'
 import type { Logs, LogView } from './logs.ts'
-import { SourceError } from './query.ts'
+import { SourceError, SqlError, type SqlResult } from './query.ts'
+import { emptySqlTrace, SqlRunner } from './sql-api.ts'
+import type { QueryIdentity } from './external-auth.ts'
 import type { Sources } from './sources.ts'
 import { ExternalAuth, TEST_CREDENTIAL_HEADER, validateExternalAuth } from './external-auth.ts'
 import { outcomeOnly, type ExternalAuthTrace } from './auth-diagnostics.ts'
@@ -41,7 +43,7 @@ const COOKIE = 'databridge_session'
 /** Names the tenant an /admin request acts in by its code; without it, the default tenant. Open calls never need it. */
 export const TENANT_HEADER = 'X-DataBridge-Tenant'
 /** Admin routes outside any tenant. */
-const PLATFORM_ROUTE = /^\/admin\/(password|users|tenants|exports)(\/|$)/
+const PLATFORM_ROUTE = /^\/admin\/(password|users|tenants|exports|sql-settings)(\/|$)/
 
 function send(c: Ctx, data: unknown, status = 200, forBrowser = false) {
   const text = forBrowser ? stringifyForBrowser(data) : stringify(data)
@@ -60,13 +62,34 @@ function sendRows(c: Ctx, chunks: Uint8Array[], preview: Json[], meta: JsonObjec
 }
 
 /** Serialises query rows in slices, so that a large result does not hold up other requests. */
-async function rowChunks(rows: Row[]): Promise<Uint8Array[]> {
+async function rowChunks(rows: Json[]): Promise<Uint8Array[]> {
   const chunks: Uint8Array[] = []
   for (let start = 0; start < rows.length; start += 5000) {
     if (start) await pause()
     chunks.push(Buffer.from((start ? ',' : '') + stringify(rows.slice(start, start + 5000)).slice(1, -1)))
   }
   return chunks
+}
+
+/**
+ * A successful SQL API call, {code, message, data: {columns, rows}, meta}; rows are arrays, so repeated column names
+ * survive. The call log keeps how the statement ran but not the rows: they can come from an account that sees more
+ * than the tenant members who read the log.
+ */
+async function sendSql(c: Ctx, result: SqlResult & { queuedMs: number }, executionMs: number) {
+  const meta = { count: result.rows.length, truncated: result.truncated, source: 'SQL', elapsed_ms: executionMs,
+    queued_ms: result.queuedMs, request_id: c.get('requestId') }
+  const body = Buffer.concat([Buffer.from(`{"code":0,"message":"success","data":{"columns":${stringify(result.columns)},"rows":[`),
+    ...await rowChunks(result.rows), Buffer.from(`]},"meta":${stringify(meta)}}`)])
+  c.get('callDiagnostic')?.omitResponseBody('SQL 查询不记录结果数据，列名和行数见「SQL」', body.length)
+  return c.body(body, 200, { 'Content-Type': 'application/json; charset=utf-8' })
+}
+
+/** The caller of an SQL API: the staff number its access policy was decided by. */
+function staffOf(api: Pick<Api, 'accessPolicy'>, identity: QueryIdentity | undefined): string {
+  const value = identity?.[api.accessPolicy.staffBinding]
+  if (typeof value !== 'string' || !value.trim()) throw new HttpError(502, '身份服务未提供有效工号')
+  return value
 }
 
 async function readJson(c: Ctx): Promise<JsonObject> {
@@ -97,6 +120,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   const dataskill = new DataSkill(config, apis.connections, externalAuth, apis.directory)
   const xingchen = new Xingchen(tenantLimit)
   const queries = new TenantSlots(tenantLimit)
+  const sql = new SqlRunner(db, sources)
 
   const isHttps = (c: Ctx) => config.secureCookies === 'auto'
     ? config.trustProxy > 0 && c.req.header('X-Forwarded-Proto') === 'https'
@@ -160,7 +184,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     const externalAuthTrace = c.req.path.startsWith('/admin/') && c.get('user') ? c.get('externalAuthTrace') : undefined
     const authorization = c.req.path.startsWith('/admin/') && c.get('user') ? c.get('authorization') : undefined
     if (error instanceof HttpError) {
-      return send(c, { code: error.code, message: error.message, request_id: requestId,
+      return send(c, { code: error.code, message: error.message, request_id: requestId, ...(error instanceof SqlError ? { error: error.error } : {}),
         ...(externalAuthTrace ? { externalAuthTrace } : {}), ...(authorization ? { authorization } : {}) }, error.status, !!externalAuthTrace)
     }
     console.error(`request ${requestId} failed:`, error)
@@ -243,6 +267,10 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     if (!tenants.isPlatformAdmin(c.get('user'))) throw forbidden('需要平台管理员权限')
     await next()
   }
+  /** An SQL API opens a database account to its callers; only tenant administrators configure and test one. */
+  const sqlApiAdmin = (c: Ctx, ...modes: unknown[]) => {
+    if (modes.includes('SQL') && c.get('scope')?.role !== 'ADMIN') throw forbidden('SQL 查询接口只有租户管理员可以配置和测试')
+  }
   /** An API as the user may see it: members get no connection settings, which hold verifier secrets and addresses. */
   /** Another tenant's shared connection is hidden from everyone but platform administrators. */
   const apiView = (c: Ctx, api: Api) => {
@@ -287,12 +315,24 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     if (newAdmin) c.get('audit')!.action = `新建租户并新增用户 ${newAdmin.username}`
     return admin(c, tenant, 201)
   })
-  app.put('/admin/tenants/:id', audited('修改租户', 'tenant'), platformAdmin, async c => admin(c, tenants.update(id(c.req.param('id')), await readJson(c))))
+  app.put('/admin/tenants/:id', audited('修改租户', 'tenant'), platformAdmin, async c => {
+    const tenant = tenants.update(id(c.req.param('id')), await readJson(c))
+    sql.slots.pump() // a raised SQL limit lets waiting calls start
+    return admin(c, tenant)
+  })
   app.post('/admin/tenants/:id/enable', audited('启用租户', 'tenant'), platformAdmin, c => admin(c, apis.setTenantStatus(id(c.req.param('id')), 'ACTIVE')))
   app.post('/admin/tenants/:id/disable', audited('停用租户', 'tenant'), platformAdmin, c => admin(c, apis.setTenantStatus(id(c.req.param('id')), 'DISABLED')))
   app.delete('/admin/tenants/:id', audited('删除租户', 'tenant'), platformAdmin, c => {
     void apis.deleteTenant(id(c.req.param('id')))
     return c.body(null, 202)
+  })
+
+  // Limits of SQL API calls across all tenants; a change applies from the next call, and raised limits start waiting calls.
+  app.get('/admin/sql-settings', platformAdmin, c => admin(c, sql.settings.get(sql.slots.usage())))
+  app.put('/admin/sql-settings', audited('修改 SQL 查询设置'), platformAdmin, async c => {
+    sql.settings.save(await readJson(c))
+    sql.slots.pump()
+    return admin(c, sql.settings.get(sql.slots.usage()))
   })
 
   // Complete exports hold every tenant's data and the encryption key; tenant exports hold one tenant's own data.
@@ -401,6 +441,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.get('/admin/apis', c => admin(c, apis.list(tenantOf(c)).map(api => ({ ...api, externalAuth: null, xingchen: null }))))
   app.post('/admin/apis', audited('新建接口', 'api'), async c => {
     const input = await readJson(c)
+    sqlApiAdmin(c, input.mode)
     return admin(c, apiView(c, apis.save(tenantOf(c), undefined, input)), 201)
   })
   /** Verify the edited identity configuration without requiring a data source or SQL. */
@@ -425,9 +466,11 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     const api = body(input.api ?? null)
     const tenantId = tenantOf(c)
     const local = api.mode === 'MANUAL'
+    sqlApiAdmin(c, api.mode)
     // Names and routes may still be unfilled; validate the selected execution mode.
     const draft = apis.validate(tenantId, {
-      ...api, enabled: false, name: 'draft', code: 'draft', path: '/open/draft', mode: local ? api.mode : api.mode === 'XINGCHEN' ? 'XINGCHEN' : 'REALTIME',
+      ...api, enabled: false, name: 'draft', code: 'draft', path: '/open/draft',
+      mode: local || api.mode === 'SQL' || api.mode === 'XINGCHEN' ? api.mode : 'REALTIME',
       accessPolicy: api.accessPolicy ?? { enabled: api.auth === 'EXTERNAL' },
       params: api.mode === 'REALTIME' || api.mode === 'XINGCHEN' ? api.params : [],
     })
@@ -441,6 +484,14 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     }) : undefined
     if (draft.auth === 'EXTERNAL') apis.directory.authorize(tenantId, draft.accessPolicy, identity, null, value => c.set('authorization', value))
     if (local) return admin(c, { elapsedMs: Math.round(performance.now() - started), authorization: c.get('authorization'), externalAuthTrace: c.get('externalAuthTrace') })
+    if (draft.mode === 'SQL') {
+      // The statement to test comes as the call's parameters: {sql, maxRows}.
+      const result = await sql.run({ ...draft, tenantId }, body(input.params ?? {}), { tenantCode: c.get('scope')!.code, staffNo: staffOf(draft, identity) },
+        emptySqlTrace(), c.req.raw.signal).catch(withDetail)
+      return admin(c, { elapsedMs: Math.round(performance.now() - started), queuedMs: result.queuedMs, count: result.rows.length,
+        columns: result.columns, rows: result.rows, truncated: result.truncated,
+        authorization: c.get('authorization'), ...(c.get('externalAuthTrace') ? { externalAuthTrace: c.get('externalAuthTrace') } : {}) })
+    }
     if (draft.mode === 'XINGCHEN') {
       const response = await xingchen.forward(draft, body(input.params ?? {}), identity, { tenantId, signal: c.req.raw.signal, blocking: true })
       return admin(c, { elapsedMs: Math.round(performance.now() - started), response: parse(await response.text()),
@@ -453,15 +504,23 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.get('/admin/apis/:id', c => admin(c, apiView(c, apis.get(tenantOf(c), id(c.req.param('id'))))))
   app.put('/admin/apis/:id', audited('修改接口', 'api'), async c => {
     const input = await readJson(c)
+    sqlApiAdmin(c, input.mode, apis.get(tenantOf(c), id(c.req.param('id'))).mode)
     return admin(c, apiView(c, apis.save(tenantOf(c), id(c.req.param('id')), input)))
   })
   app.delete('/admin/apis/:id', audited('删除接口', 'api'), c => {
+    sqlApiAdmin(c, apis.get(tenantOf(c), id(c.req.param('id'))).mode)
     apis.remove(tenantOf(c), id(c.req.param('id')))
     return c.body(null, 204)
   })
-  app.post('/admin/apis/:id/enable', audited('启用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), id(c.req.param('id')), true))))
-  app.post('/admin/apis/:id/disable', audited('停用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), id(c.req.param('id')), false))))
-  app.post('/admin/apis/:id/copy', audited('复制接口', 'api'), c => admin(c, apiView(c, apis.copy(tenantOf(c), id(c.req.param('id')))), 201))
+  /** The API of the route, after checking that the user may change it. */
+  const changeable = (c: Ctx) => {
+    const api = apis.get(tenantOf(c), id(c.req.param('id')))
+    sqlApiAdmin(c, api.mode)
+    return api.id
+  }
+  app.post('/admin/apis/:id/enable', audited('启用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), changeable(c), true))))
+  app.post('/admin/apis/:id/disable', audited('停用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), changeable(c), false))))
+  app.post('/admin/apis/:id/copy', audited('复制接口', 'api'), c => admin(c, apiView(c, apis.copy(tenantOf(c), changeable(c))), 201))
   app.post('/admin/apis/:id/sync', audited('立即同步', 'api'), async c => admin(c, await apis.sync(tenantOf(c), id(c.req.param('id'))).catch(withDetail)))
   app.get('/admin/apis/:id/sync-history', c => admin(c, apis.syncHistory(tenantOf(c), id(c.req.param('id')), cursor(c.req.query(), 200, 50))))
 
@@ -590,6 +649,19 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       }
       diagnostic.stage(api.mode === 'XINGCHEN' ? 'forward' : 'query')
       const input: JsonObject = api.method === 'GET' ? c.req.query() : await readJson(c)
+      if (api.mode === 'SQL') {
+        const trace = emptySqlTrace()
+        diagnostic.trace.sql = trace
+        diagnostic.parameters(Object.hasOwn(input, 'maxRows') ? { maxRows: input.maxRows } : {})
+        const result = await sql.run(api, input, { tenantCode: tenants.get(api.tenantId).code, staffNo: staffOf(api, identity) }, trace, c.req.raw.signal)
+          .catch(error => {
+            if (error instanceof HttpError && error.status === 503) c.header('Retry-After', '5')
+            throw error
+          })
+        count = result.rows.length
+        diagnostic.stage('response')
+        return await sendSql(c, result, trace.executionMs ?? 0)
+      }
       if (api.mode === 'XINGCHEN') {
         diagnostic.parameters(input)
         if (api.auth !== 'EXTERNAL') throw new HttpError(503, '星辰转发必须使用外部身份验证')
