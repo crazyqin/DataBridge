@@ -222,22 +222,39 @@ export async function runSql(config: pg.ClientConfig, sql: string,
 
 const LOCK_TIMEOUT_MS = 5000
 
-/** Rows fetched per round trip: the driver holds a whole batch before the size of any row can be checked. */
-const SQL_BATCH = 50
+/** The most rows fetched in one round trip, however small they are. */
+const MAX_SQL_BATCH = 1000
+
+/**
+ * How many rows to fetch next. The driver holds a whole batch before any row in it can be measured, so the first
+ * fetch takes only as many rows as fit in the result at the largest allowed row size (5 at 10 MB / 2 MB): even rows
+ * that large then hold about the result limit. Later fetches take as many rows as the remaining size allows at the
+ * average row size so far, plus the one that would cross it, so small rows come in large batches and large ones in
+ * small batches. Rows much larger than the average can still make one batch overshoot; the row limit applies to
+ * each row as soon as the batch is in.
+ */
+export function nextBatchSize(read: { rows: number; bytes: number }, { maxRows, maxBytes, maxRowBytes }: SqlReadLimits): number {
+  const byRows = maxRows + 1 - read.rows
+  const bySize = read.rows === 0
+    ? Math.floor(maxBytes / maxRowBytes)
+    : Math.floor((maxBytes - read.bytes) / (read.bytes / read.rows)) + 1
+  return Math.max(1, Math.min(byRows, MAX_SQL_BATCH, bySize))
+}
 const megabytes = (bytes: number) => `${Math.round(bytes / 1024 / 1024 * 10) / 10} MB`
 
 /**
  * Reads rows until the statement ends or a limit is reached. Each row's size is its JSON in the response; a result
  * that would grow past maxBytes stops before that row, a single row larger than maxRowBytes fails the call.
  */
-async function readAll(client: pg.Client, sql: string, { maxRows, maxBytes, maxRowBytes }: SqlReadLimits) {
+async function readAll(client: pg.Client, sql: string, limits: SqlReadLimits) {
+  const { maxRows, maxBytes, maxRowBytes } = limits
   const cursor = client.query(new Cursor(sql, [], { rowMode: 'array', types: typeParsers }))
   const rows: Json[][] = []
   let fields: { name: string; dataTypeID: number; dataTypeModifier: number }[] = []
   let bytes = 0
   let truncatedBy: SqlResult['truncatedBy'] = null
   reading: for (;;) {
-    const size = Math.min(SQL_BATCH, maxRows + 1 - rows.length)
+    const size = nextBatchSize({ rows: rows.length, bytes }, limits)
     const batch = await new Promise<Json[][]>((resolve, reject) => cursor.read(size, (error, batch, result) => {
       if (error) return reject(error)
       fields = result.fields

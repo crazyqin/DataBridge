@@ -14,6 +14,7 @@ import { Logs } from '../server/logs.ts'
 import { createApp } from '../server/app.ts'
 import { checkQuery } from '../server/sql.ts'
 import { SqlSlots, type SqlLimits } from '../server/slots.ts'
+import { nextBatchSize } from '../server/query.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
 
 const PG_URL = process.env.TEST_PG_URL
@@ -84,6 +85,35 @@ test('SQL slots limit each database, tenant and person, queue in order and give 
   first(); firstToo()
 })
 
+test('an aborted caller gets no slot and does not wait in the queue', async () => {
+  const slots = new SqlSlots(() => ({ database: 1, tenant: 1, user: 1, queueSeconds: 5, queueMax: 10 }))
+  const caller = { databaseKey: 'db', tenantId: 1, user: 'a' }
+  const gone = AbortSignal.abort()
+  await assert.rejects(slots.acquire(caller, gone), (error: { status: number }) => error.status === 499) // a slot was free
+  assert.equal(slots.usage().size, 0)
+  const held = await slots.acquire(caller)
+  const started = Date.now()
+  await assert.rejects(slots.acquire(caller, gone), (error: { status: number }) => error.status === 499) // no slot: not queued either
+  assert.ok(Date.now() - started < 1000)
+  assert.deepEqual(slots.usage().get('db'), { running: 1, waiting: 0 })
+  held()
+})
+
+test('rows are fetched in batches sized to the result limit and the average row so far', () => {
+  const MB = 1024 * 1024
+  const limits = { maxRows: 200, maxBytes: 10 * MB, maxRowBytes: 2 * MB }
+  // First: as many rows as fit at the largest allowed size.
+  assert.equal(nextBatchSize({ rows: 0, bytes: 0 }, limits), 5)
+  assert.equal(nextBatchSize({ rows: 0, bytes: 0 }, { ...limits, maxRowBytes: 10 * MB }), 1)
+  // Small rows: up to maxRows + 1 (to tell whether more exist), at most 1000 per round trip.
+  assert.equal(nextBatchSize({ rows: 5, bytes: 500 }, limits), 196)
+  assert.equal(nextBatchSize({ rows: 5, bytes: 500 }, { ...limits, maxRows: 10_000 }), 1000)
+  // Large rows: what the remaining size allows, plus the row that would cross it.
+  assert.equal(nextBatchSize({ rows: 5, bytes: 5 * MB }, limits), 6)
+  assert.equal(nextBatchSize({ rows: 9, bytes: 9.5 * MB }, limits), 1)
+  assert.equal(nextBatchSize({ rows: 200, bytes: 1000 }, limits), 1)
+})
+
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-sql-'))
   const config = loadConfig({ DATA_DIR: dir, ADMIN_PASSWORD: 'synthetic-admin-password', WEB_DIR: join(dir, 'none') })
@@ -116,7 +146,8 @@ function fixture() {
 
 test('an SQL API needs a caller identity and an access policy, and only tenant administrators configure one', async t => {
   const f = fixture()
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ active: true, staff: '0001' }))
+  let verifying: (() => void) | undefined
+  t.mock.method(globalThis, 'fetch', async () => { verifying?.(); return Response.json({ active: true, staff: '0001' }) })
   try {
     const source = f.sources.save(DEFAULT_TENANT, undefined, { name: 'pg', host: '127.0.0.1', port: 5432, database: 'x', username: 'x', password: 'x' })
     f.seed(source.id)
@@ -156,6 +187,39 @@ test('an SQL API needs a caller identity and an access policy, and only tenant a
     assert.deepEqual([saved.json.userLimit, saved.json.databases[0].limit], [1, 4])
     assert.equal((await admin('PUT', '/admin/sql-settings', settings)).status, 409)
     assert.equal((await admin('PUT', '/admin/sql-settings', { ...saved.json, queueSeconds: 121 })).status, 400)
+
+    // A caller that goes away while its identity is verified is logged as gone (499), not as turned away by the queue.
+    const controller = new AbortController()
+    verifying = () => controller.abort()
+    f.db.prepare('UPDATE sql_setting SET user_limit = 0').run() // no free slot: the call would have to queue
+    const abandoned = await f.app.request('/open/sql', { method: 'POST', body: JSON.stringify({ sql: 'SELECT 1' }), signal: controller.signal,
+      headers: { Authorization: 'synthetic-token', 'Content-Type': 'application/json' } })
+    verifying = undefined
+    f.db.prepare('UPDATE sql_setting SET user_limit = 1').run()
+    assert.equal(abandoned.status, 499)
+    const view = { tenantId: DEFAULT_TENANT, unrouted: true }
+    assert.equal(f.logs.list(view, {}).items[0].status, 499)
+
+    // Logs written by 2.1.0 kept the database's whole error report in the response preview; members see it reduced.
+    const at = new Date().toISOString()
+    const historical = (responseBody: string) => f.logs.write({ tenantId: DEFAULT_TENANT, requestId: `old-${responseBody.length}`, at, apiId: api.id, mode: 'SQL',
+      elapsedMs: 5, rowCount: 0, ok: false, error: 'SQL 执行失败', requestTrace: { method: 'POST', path: '/open/sql', status: 400, responseType: 'application/json',
+        headers: '{}', headersTruncated: false, query: '', queryTruncated: false, body: '{"sql":"SELECT * FROM t WHERE phone = \'13800138000\'"}', bodyTruncated: false,
+        bodyNote: null, api: { ...api, mode: 'SQL' }, responseBody, responseBodyTruncated: false, responseBodyNote: null,
+        sql: { text: "SELECT * FROM t WHERE phone = '13800138000'", maxRows: 200, staffNo: '0001', datasourceId: source.id, queuedMs: 0, executionMs: 3,
+          columns: null, truncated: null, sqlstate: '22P02' } } })
+    historical(JSON.stringify({ code: 40002, message: 'SQL 执行失败', request_id: 'r1', error: { sqlstate: '22P02',
+      message: '无效的类型 integer 输入语法: "13800138000"', detail: 'Failing row contains (13800138000)', hint: null, position: 31 } }, null, 2))
+    historical('{"code": 40002, "message": "SQL 执行失败", "error": {"sqlstate": "22P02", "message": "13800138000 …')
+    const [cut, full] = f.logs.list(view, {}).items
+    const memberView = async (id: number) => (await member('GET', `/admin/logs/${id}/details`)).json.request
+    const reduced = await memberView(full.id)
+    assert.doesNotMatch(JSON.stringify(reduced), /13800138000|Failing row/)
+    assert.deepEqual(JSON.parse(reduced.responseBody), { code: 40002, message: 'SQL 执行失败', request_id: 'r1', error: { sqlstate: '22P02', position: 31 } })
+    const hidden = await memberView(cut.id)
+    assert.deepEqual([hidden.responseBody, hidden.responseBodyNote], [null, 'SQL 查询的请求内容只有租户管理员可以查看'])
+    assert.doesNotMatch(JSON.stringify(hidden), /13800138000/)
+    assert.match((await admin('GET', `/admin/logs/${full.id}/details`)).json.request.responseBody, /Failing row contains/)
 
     const docs = (await admin('GET', '/admin/api-docs')).json
     const operation = docs.paths['/open/sql'].post

@@ -170,7 +170,7 @@
 | PUT / DELETE | `/admin/keys/:id` | 管理员 | `{name, apiIds, version}`；删除即吊销 |
 | GET | `/admin/logs?apiId=&ok=&from=&to=` | 成员 | 调用日志（游标分页，`limit` 默认 100，最大 500）。`from`/`to` 为带时区的 ISO 8601 时间 |
 | GET | `/admin/logs/stats` | 成员 | 近 24 小时 `{from, to, total, failed}` |
-| GET | `/admin/logs/:id/details`、`/admin/logs/:id/external-auth` | 成员 | 调用详情、身份验证详情。SQL 查询接口的调用，非租户管理员看不到查询字符串、请求体、`sql.text` 和 `sql.message`（`sql.hidden` 为 `true`） |
+| GET | `/admin/logs/:id/details`、`/admin/logs/:id/external-auth` | 成员 | 调用详情、身份验证详情。SQL 查询接口的调用，非租户管理员看不到查询字符串、请求体、`sql.text` 和 `sql.message`（`sql.hidden` 为 `true`），失败响应的预览只保留 `code`、`message`、`request_id` 和 `error` 中的 `sqlstate`、`position`（包括 v2.1.0 记录的日志） |
 
 平台管理员在默认空间中查看日志时，还会看到未匹配任何接口的调用。
 

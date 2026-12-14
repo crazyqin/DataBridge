@@ -2,7 +2,7 @@ import type { Api } from './apis.ts'
 import type { AccessDecision } from './access.ts'
 import { STATUS_CODES } from 'node:http'
 import { AUTH_PREVIEW_BYTES, diagnosticPreview, maskCredential, plainDiagnostics } from './auth-diagnostics.ts'
-import { parse, stringify, type Json, type JsonObject } from './json.ts'
+import { isObject, parse, stringify, type Json, type JsonObject } from './json.ts'
 
 export type CallStage = 'request' | 'routing' | 'access' | 'identity' | 'authorization' | 'query' | 'forward' | 'response' | 'stream'
 export interface CallStreamSummary { bytes: number; events: number; lastEvent: string | null }
@@ -70,12 +70,34 @@ const HIDDEN_NOTE = 'SQL 查询的请求内容只有租户管理员可以查看'
 /**
  * A call's trace as shown to a tenant member: the request of an SQL API (query string, body, statement) and
  * PostgreSQL's message are left out, because a statement and the database's errors can quote business data.
+ * The response preview is reduced the same way: 2.1.0 stored the database's whole error report in it.
  */
 export function withoutStatement(trace: CallRequestTrace): CallRequestTrace {
   if (trace.api?.mode !== 'SQL') return trace
+  const response = reducedResponse(trace.responseBody ?? null)
   return { ...trace, query: '', queryTruncated: false, body: null, bodyTruncated: false, bodyNote: HIDDEN_NOTE,
+    responseBody: response, responseBodyTruncated: false,
+    responseBodyNote: response === null && trace.responseBody != null ? HIDDEN_NOTE : trace.responseBodyNote,
     ...(trace.url ? { url: trace.url.replace(/\?.*$/, '') } : {}),
     ...(trace.sql ? { sql: { ...trace.sql, text: null, message: null, hidden: true } } : {}) }
+}
+
+/**
+ * An error response of an SQL API with only what describes the failure: code, message, request ID and of the
+ * database's report the SQLSTATE and position. Anything else, including a preview cut short, is not shown.
+ */
+function reducedResponse(body: string | null): string | null {
+  if (body === null) return null
+  let value: Json
+  try {
+    value = parse(body)
+  } catch {
+    return null
+  }
+  if (!isObject(value) || typeof value.code !== 'number' || value.code === 0) return null
+  const failure = isObject(value.error) ? { sqlstate: value.error.sqlstate ?? null, position: value.error.position ?? null } : undefined
+  return JSON.stringify({ code: value.code, message: value.message ?? null, request_id: value.request_id ?? null,
+    ...(failure ? { error: failure } : {}) }, null, 2)
 }
 
 /**

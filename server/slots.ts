@@ -58,6 +58,8 @@ export class SqlSlots {
    * to calls that have to wait, so a full queue for one database does not turn away calls to another.
    */
   acquire(caller: SqlCaller, signal?: AbortSignal): Promise<() => void> {
+    // The caller may have gone away while its identity was being verified; an aborted signal fires no more events.
+    if (signal?.aborted) return Promise.reject(gone())
     if (this.fits(caller)) return Promise.resolve(this.take(caller))
     const { queueSeconds, queueMax } = this.limits(caller)
     if (this.waiting.length >= queueMax) return Promise.reject(busy())
@@ -69,7 +71,7 @@ export class SqlSlots {
         if (index >= 0) this.waiting.splice(index, 1)
       }
       const waiter: Waiter = { caller, grant: release => { leave(); resolve(release) }, fail: error => { leave(); reject(error) } }
-      const aborted = () => waiter.fail(new HttpError(499, '调用方已断开'))
+      const aborted = () => waiter.fail(gone())
       const timer = setTimeout(() => waiter.fail(busy()), queueSeconds * 1000)
       signal?.addEventListener('abort', aborted)
       this.waiting.push(waiter)
@@ -121,6 +123,7 @@ export class SqlSlots {
 
 const userKey = (caller: SqlCaller) => `${caller.tenantId}/${caller.user}`
 const busy = () => new HttpError(503, '查询繁忙，请稍后重试')
+const gone = () => new HttpError(499, '调用方已断开')
 
 function add<K>(counts: Map<K, number>, key: K, delta: number) {
   const next = (counts.get(key) ?? 0) + delta
