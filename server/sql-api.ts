@@ -14,7 +14,7 @@ import { checkQuery } from './sql.ts'
 const DEFAULT_ROWS = 200
 
 export const emptySqlTrace = (): SqlTrace => ({ text: null, maxRows: null, staffNo: null, datasourceId: null, queuedMs: null,
-  executionMs: null, columns: null, truncated: null, sqlstate: null })
+  executionMs: null, columns: null, truncated: null, sqlstate: null, truncatedBy: null, bytes: null, message: null, position: null })
 
 /** Runs the statements callers send to SQL APIs, within the platform's concurrency limits. */
 export class SqlRunner {
@@ -47,17 +47,24 @@ export class SqlRunner {
     const name = `databridge-sql/${caller.tenantCode}/${caller.staffNo}`.replace(/[^\x20-\x7e]/g, '?')
     const { config, databaseKey } = this.sources.client(api.datasourceId!, name)
     const waited = performance.now()
+    // The wait is recorded also when it ends without a slot, to show where calls queue up.
     const release = await this.slots.acquire({ databaseKey, tenantId: api.tenantId, user: caller.staffNo }, signal)
-    const queuedMs = Math.round(performance.now() - waited)
-    trace.queuedMs = queuedMs
+      .finally(() => { trace.queuedMs = Math.round(performance.now() - waited) })
+    const queuedMs = trace.queuedMs!
     const started = performance.now()
     try {
-      const result = await runSql(config, input.sql, { timeoutSeconds: api.timeoutSeconds, maxRows, searchPath: api.searchPath, signal })
+      const result = await runSql(config, input.sql, { timeoutSeconds: api.timeoutSeconds, maxRows, ...this.settings.sizes(), searchPath: api.searchPath, signal })
       trace.columns = result.columns.map(column => column.name)
       trace.truncated = result.truncated
+      trace.truncatedBy = result.truncatedBy
+      trace.bytes = result.bytes
       return { ...result, queuedMs }
     } catch (error) {
-      if (error instanceof SqlError) trace.sqlstate = error.error.sqlstate
+      if (error instanceof SqlError) {
+        trace.sqlstate = error.error.sqlstate
+        trace.message = error.error.message
+        trace.position = error.error.position
+      }
       throw error
     } finally {
       trace.executionMs = Math.round(performance.now() - started)

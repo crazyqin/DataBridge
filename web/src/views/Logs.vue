@@ -20,7 +20,7 @@ const loadingDetail = ref<number>()
 const stages: Record<CallStage, string> = { request: '读取请求', routing: '匹配接口', access: '访问检查', identity: '身份验证', authorization: '权限检查',
   query: '参数校验与查询', forward: '参数校验与转发', response: '生成响应', stream: '流式传输' }
 const authLabels = { PUBLIC: '公开访问', API_KEY: 'API Key', EXTERNAL: '外部身份验证' }
-const bytes = (value: number) => value < 1024 ? `${value} B` : `${(value / 1024).toFixed(1)} KiB`
+const bytes = (value: number) => value < 1024 ? `${value} B` : value < 1024 * 1024 ? `${(value / 1024).toFixed(1)} KiB` : `${(value / 1024 / 1024).toFixed(1)} MiB`
 const filter = reactive({ apiId: undefined as number | undefined, ok: props.failedWindow ? false : undefined as boolean | undefined,
   range: props.failedWindow ? [new Date(props.failedWindow.from), new Date(props.failedWindow.to)] as [Date, Date] : null })
 
@@ -177,17 +177,20 @@ onMounted(async () => {
         </el-tab-pane>
         <el-tab-pane v-if="detail.request?.sql" label="SQL" name="sql">
           <h4>执行的 SQL</h4>
-          <pre class="result">{{ detail.request.sql.text ?? '请求中没有 SQL' }}</pre>
+          <el-alert v-if="detail.request.sql.hidden" title="SQL 原文和数据库错误信息可能含业务数据，只有租户管理员可以查看。" type="info" :closable="false" />
+          <pre v-else class="result">{{ detail.request.sql.text ?? '请求中没有 SQL' }}</pre>
           <dl class="call-facts">
             <div><dt>工号</dt><dd>{{ detail.request.sql.staffNo || '—' }}</dd></div>
             <div><dt>maxRows</dt><dd>{{ detail.request.sql.maxRows ?? '—' }}</dd></div>
             <div><dt>排队</dt><dd>{{ detail.request.sql.queuedMs === null ? '未进入执行' : `${detail.request.sql.queuedMs} ms` }}</dd></div>
             <div><dt>数据库执行</dt><dd>{{ detail.request.sql.executionMs === null ? '—' : `${detail.request.sql.executionMs} ms` }}</dd></div>
             <div><dt>结果列</dt><dd>{{ detail.request.sql.columns?.join('、') || '—' }}</dd></div>
-            <div><dt>结果截断</dt><dd>{{ detail.request.sql.truncated === null ? '—' : detail.request.sql.truncated ? '是，超过 maxRows' : '否' }}</dd></div>
-            <div v-if="detail.request.sql.sqlstate"><dt>SQLSTATE</dt><dd><code>{{ detail.request.sql.sqlstate }}</code></dd></div>
+            <div><dt>结果截断</dt><dd>{{ detail.request.sql.truncated === null ? '—' : !detail.request.sql.truncated ? '否' : detail.request.sql.truncatedBy === 'bytes' ? '是，超过结果大小上限' : '是，达到 maxRows' }}</dd></div>
+            <div v-if="detail.request.sql.bytes != null"><dt>结果大小</dt><dd>{{ bytes(detail.request.sql.bytes) }}</dd></div>
+            <div v-if="detail.request.sql.sqlstate"><dt>SQLSTATE</dt><dd><code>{{ detail.request.sql.sqlstate }}</code><span v-if="detail.request.sql.position"> · 第 {{ detail.request.sql.position }} 个字符</span></dd></div>
+            <div v-if="detail.request.sql.message" class="full-width"><dt>数据库错误</dt><dd>{{ detail.request.sql.message }}</dd></div>
           </dl>
-          <p class="muted">SQL 查询不记录结果数据：结果可能来自权限比日志查看者更大的数据库账号。</p>
+          <p class="muted">SQL 查询不记录结果数据，也不记录数据库错误的 DETAIL 和 HINT：它们可能来自权限比日志查看者更大的数据库账号。</p>
         </el-tab-pane>
         <el-tab-pane label="权限检查" name="authorization"><template v-if="detail.request?.authorization"><el-alert :type="detail.request.authorization.allowed ? 'success' : 'warning'" :title="detail.request.authorization.reason" :closable="false" /><dl class="call-facts"><div><dt>工号</dt><dd>{{ detail.request.authorization.staffNo || '—' }}</dd></div><div><dt>命中规则</dt><dd>{{ detail.request.authorization.rule || '—' }}</dd></div><div><dt>目录版本</dt><dd>{{ detail.request.authorization.directoryVersion }}</dd></div><div><dt>授权配置版本</dt><dd>{{ detail.request.authorization.policyVersion ?? '—' }}</dd></div></dl></template><el-empty v-else description="本次调用没有人员授权详情" /></el-tab-pane>
         <el-tab-pane label="身份验证" name="auth">

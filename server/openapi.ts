@@ -19,7 +19,7 @@ const MODES: Record<Api['mode'], string> = {
   MANUAL: '手工维护：返回平台中维护的数据。',
   XINGCHEN: '星辰智能体转发：验证身份后转发到星辰平台，直接返回平台的 JSON 或 SSE，不使用 data/meta 包装，也不支持分页。',
   SQL: 'SQL 查询：执行调用方提交的一条只读 SQL（SELECT、WITH、VALUES、TABLE、SHOW、EXPLAIN），能查询的对象由数据库账号的权限决定。'
-    + '每次调用使用独立的会话，在只读事务中执行；结果超过 maxRows 时截断并标记 meta.truncated。'
+    + '每次调用使用独立的会话，在只读事务中执行；结果超过 maxRows 或单次结果大小上限时截断并标记 meta.truncated。'
     + 'SQL 执行失败时返回 400，error 中是数据库的原始错误；繁忙时返回 503，可按 Retry-After 稍后重试。',
 }
 
@@ -51,7 +51,8 @@ const sqlSuccess = { description: '成功', content: { 'application/json': { sch
     rows: { type: 'array', description: '每行是一个数组；int8 和 numeric 保留原始精度，时间为 ISO 8601', items: { type: 'array', items: {} } },
   } },
   meta: { type: 'object', properties: {
-    count: { type: 'integer', description: '本次返回的行数' }, truncated: { type: 'boolean', description: '结果超过 maxRows，只返回了前 maxRows 行' },
+    count: { type: 'integer', description: '本次返回的行数' }, truncated: { type: 'boolean', description: '结果没有全部返回' },
+    truncated_by: { type: 'string', enum: ['rows', 'bytes'], nullable: true, description: 'rows：超过 maxRows；bytes：超过单次结果大小上限，只返回了此前的行' },
     source: { type: 'string', example: 'SQL' }, elapsed_ms: { type: 'integer', description: '数据库执行耗时' },
     queued_ms: { type: 'integer', description: '排队等待耗时' }, request_id: { type: 'string' } } } } } } } }
 const sqlErrors = {
@@ -59,6 +60,7 @@ const sqlErrors = {
   401: '缺少或无效的身份凭证',
   403: '无权调用此接口（人员授权未通过）',
   404: '接口不存在或未启用',
+  422: '某一行超过单行大小上限，请只查询需要的列或截取长字段',
   502: '数据源连接失败',
   503: '查询繁忙，请按 Retry-After 稍后重试',
   504: '查询超时，已在数据库中取消',

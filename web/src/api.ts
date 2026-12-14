@@ -71,7 +71,8 @@ export interface CallRequestTrace {
   responseBody?: string | null; responseBodyTruncated?: boolean; responseBodyNote?: string | null; responseBytes?: number
   stream?: { bytes: number; events: number; lastEvent: string | null }
   sql?: { text: string | null; maxRows: number | null; staffNo: string | null; datasourceId: number | null; queuedMs: number | null
-    executionMs: number | null; columns: string[] | null; truncated: boolean | null; sqlstate: string | null }
+    executionMs: number | null; columns: string[] | null; truncated: boolean | null; sqlstate: string | null
+    truncatedBy?: 'rows' | 'bytes' | null; bytes?: number | null; message?: string | null; position?: number | null; hidden?: boolean }
 }
 
 /** PostgreSQL's report on a statement an SQL API refused to run. */

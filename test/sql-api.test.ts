@@ -48,6 +48,16 @@ test('SQL slots limit each database, tenant and person, queue in order and give 
   releaseA()
   const releaseA2 = await waitingA
   releaseC(); releaseA2(); releaseA2() // releasing twice has no effect
+
+  // A full queue for one database turns away only calls that would have to wait, not calls to another database.
+  const heldA = await slots.acquire(a), heldB = await slots.acquire(b)
+  const queuedC = slots.acquire(c), queuedD = slots.acquire({ ...c, user: 'd' })
+  await assert.rejects(slots.acquire({ ...c, user: 'e' }), (error: { status: number }) => error.status === 503)
+  const elsewhere = await slots.acquire({ databaseKey: 'db2', tenantId: 2, user: 'x' })
+  elsewhere()
+  await assert.rejects(queuedC, (error: { status: number }) => error.status === 503) // the wait is over
+  await assert.rejects(queuedD, (error: { status: number }) => error.status === 503)
+  heldA(); heldB()
   assert.equal(slots.usage().size, 0)
 
   // Another database is not held up by a full one; the wait ends with 503.
@@ -150,7 +160,7 @@ test('an SQL API needs a caller identity and an access policy, and only tenant a
     const docs = (await admin('GET', '/admin/api-docs')).json
     const operation = docs.paths['/open/sql'].post
     assert.deepEqual(operation.requestBody.content['application/json'].schema.required, ['sql'])
-    assert.ok(operation.responses[504] && !operation.responses[422])
+    assert.ok(operation.responses[504] && operation.responses[422])
   } finally {
     await f.close()
   }
@@ -199,7 +209,7 @@ test('SQL API calls run as the account, read only, with the database\'s own erro
     const raw = await (await f.app.request('/open/sql', { method: 'POST', body: JSON.stringify({ sql: 'SELECT id, price FROM item ORDER BY price', maxRows: 1 }),
       headers: { Authorization: 'synthetic-token', 'Content-Type': 'application/json' } })).text()
     assert.match(raw, /"rows":\[\[9007199254740993,1\.50\]\]/)
-    assert.match(raw, /"meta":\{"count":1,"truncated":true,"source":"SQL"/)
+    assert.match(raw, /"meta":\{"count":1,"truncated":true,"truncated_by":"rows","source":"SQL"/)
     assert.equal(ok.json.meta.count, 2)
     assert.equal(ok.json.meta.truncated, true) // api.maxRows = 2
     assert.equal((await call({ sql: 'SELECT 1', maxRows: 3 })).status, 400)
@@ -221,6 +231,23 @@ test('SQL API calls run as the account, read only, with the database\'s own erro
     assert.deepEqual([denied.status, denied.json.error.sqlstate], [400, '42501'])
     const typo = await call({ sql: 'SELECT nmae FROM item' })
     assert.deepEqual([typo.json.error.sqlstate, typo.json.error.position], ['42703', 8])
+    assert.ok(typo.json.error.hint) // the caller gets everything PostgreSQL said
+    const view = { tenantId: DEFAULT_TENANT, unrouted: true }
+    const typoLog = f.logs.detail(view, f.logs.list(view, {}).items[0].id).request!
+    // The stored response keeps where and why, not the message or HINT, which can quote data; the message is kept for administrators.
+    assert.deepEqual(JSON.parse(typoLog.responseBody!).error, { sqlstate: '42703', position: 8 })
+    assert.doesNotMatch(typoLog.responseBody!, /nmae|hint/)
+    assert.match(typoLog.sql!.message!, /nmae/)
+
+    // Result size: a result stops before the row that would pass the limit; a single row over its limit fails the call.
+    f.db.prepare('UPDATE sql_setting SET max_result_mb = 1, max_row_mb = 1').run()
+    const sized = await call({ sql: "SELECT repeat('x', 600000) FROM generate_series(1, 2)" })
+    assert.deepEqual([sized.status, sized.json.meta.count, sized.json.meta.truncated, sized.json.meta.truncated_by], [200, 1, true, 'bytes'])
+    const huge = await call({ sql: "SELECT 1 AS n, repeat('x', 1100000) AS text" })
+    assert.equal(huge.status, 422)
+    assert.match(huge.json.message, /第 1 行.*超过单行上限 1 MB/)
+    assert.equal((await call({ sql: 'SELECT id FROM item', maxRows: 1 })).json.meta.truncated_by, 'rows')
+    f.db.prepare('UPDATE sql_setting SET max_result_mb = 10, max_row_mb = 2').run()
     assert.equal((await call({ sql: 'SELECT 1; DELETE FROM item' })).json.message, '每次只能执行一条语句')
 
     // Timeouts: the statement's own limit holds even if the statement tries to lift it; nothing is left running.
@@ -240,12 +267,16 @@ test('SQL API calls run as the account, read only, with the database\'s own erro
     await abandoned
     await new Promise(resolve => setTimeout(resolve, 300))
     assert.equal(await activity('databridge-sql/default/0001'), 0)
+    // ...and is logged as gone, not as a timeout.
+    assert.equal(f.logs.list(view, {}).items[0].status, 499)
 
     // Concurrency: one call per person, no waiting: the second call is turned away with Retry-After.
     f.db.prepare('UPDATE sql_setting SET user_limit = 1, queue_seconds = 0').run()
     const [first, second] = await Promise.all([call({ sql: 'SELECT pg_sleep(0.5)' }), call({ sql: 'SELECT pg_sleep(0.5)' })])
     assert.deepEqual([first.status, second.status].sort(), [200, 503])
     assert.equal((first.status === 503 ? first : second).headers.get('Retry-After'), '5')
+    const turnedAway = f.logs.list(view, { ok: 'false' }).items.find(item => item.status === 503)!
+    assert.equal(typeof f.logs.detail(view, turnedAway.id).request!.sql!.queuedMs, 'number') // the wait is recorded without a slot too
     // With a wait, the second call runs after the first.
     f.db.prepare('UPDATE sql_setting SET queue_seconds = 5').run()
     const queued = await Promise.all([call({ sql: 'SELECT pg_sleep(0.3)' }), call({ sql: 'SELECT pg_sleep(0.3)' })])
@@ -261,7 +292,6 @@ test('SQL API calls run as the account, read only, with the database\'s own erro
     staff = '0002'
     const long = `SELECT note FROM item WHERE note <> '${'x'.repeat(9000)}' AND note <> 'c' ORDER BY note`
     assert.equal((await call({ sql: long })).status, 200)
-    const view = { tenantId: DEFAULT_TENANT, unrouted: true }
     const entry = f.logs.list(view, {}).items.find(item => item.ok && item.rowCount === 2 && item.mode === 'SQL')!
     const detail = f.logs.detail(view, entry.id).request!
     assert.equal(detail.sql!.text, long)
@@ -282,6 +312,17 @@ test('SQL API calls run as the account, read only, with the database\'s own erro
     const testFailure = await admin('POST', '/admin/apis/test', { api: (await admin('GET', `/admin/apis/${api.id}`)).json, params: { sql: 'SELECT nope' } },
       { 'X-DataBridge-Test-Credential': 'synthetic-token' })
     assert.deepEqual([testFailure.status, testFailure.json.error.sqlstate], [400, '42703'])
+
+    // Tenant members see how SQL calls ran, but not the statements or the database's messages; administrators see both.
+    assert.equal((await admin('POST', '/admin/users', { username: 'member', password: 'member-password-1' })).status, 201)
+    assert.equal((await admin('POST', '/admin/members', { username: 'member', role: 'MEMBER' })).status, 201)
+    const member = await f.session('member', 'member-password-1')
+    const typoEntry = f.logs.list(view, { ok: 'false' }).items.find(item => f.logs.detail(view, item.id).request!.sql?.sqlstate === '42703')!
+    const seenByMember = (await member('GET', `/admin/logs/${typoEntry.id}/details`)).json.request
+    assert.deepEqual([seenByMember.body, seenByMember.sql.text, seenByMember.sql.message, seenByMember.sql.hidden, seenByMember.sql.sqlstate], [null, null, null, true, '42703'])
+    assert.doesNotMatch(JSON.stringify(seenByMember), /nmae/)
+    const seenByAdmin = (await admin('GET', `/admin/logs/${typoEntry.id}/details`)).json.request
+    assert.equal(seenByAdmin.sql.text, 'SELECT nmae FROM item')
   } finally {
     await f.close()
     await root.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE; DROP ROLE IF EXISTS ${role}`).catch(() => {})

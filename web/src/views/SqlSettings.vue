@@ -10,7 +10,7 @@ interface DatabaseRow {
 }
 interface Settings {
   databaseLimit: number; tenantLimit: number; userLimit: number; queueSeconds: number; queueMax: number
-  version: number; updatedAt: string | null; databases: DatabaseRow[]
+  maxResultMb: number; maxRowMb: number; version: number; updatedAt: string | null; databases: DatabaseRow[]
 }
 
 const settings = ref<Settings>()
@@ -57,7 +57,11 @@ onMounted(load)
         <el-form-item label="排队等待（秒）"><el-input-number v-model="settings.queueSeconds" :min="0" :max="120" />
           <div class="field-help">超过等待时间仍未轮到时返回 503，并带 Retry-After；0 表示不排队。</div></el-form-item>
         <el-form-item label="排队人数上限"><el-input-number v-model="settings.queueMax" :min="0" :max="10000" />
-          <div class="field-help">全平台同时排队的调用数，超过时直接返回 503。</div></el-form-item>
+          <div class="field-help">全平台同时排队的调用数，超过时需要排队的调用直接返回 503；有空闲名额的调用不受影响。</div></el-form-item>
+        <el-form-item label="单次结果上限（MB）"><el-input-number v-model="settings.maxResultMb" :min="1" :max="100" />
+          <div class="field-help">按返回的 JSON 计算。超过时只返回此前的行，并标记 truncated_by = bytes。结果在发送前保存在内存中，并发数 × 此值即最坏情况下的内存占用。</div></el-form-item>
+        <el-form-item label="单行上限（MB）"><el-input-number v-model="settings.maxRowMb" :min="1" :max="settings.maxResultMb" />
+          <div class="field-help">某一行超过时调用失败（422），提示只查询需要的列或截取长字段。</div></el-form-item>
       </div>
 
       <div class="section-heading"><h3>数据库</h3><span class="muted">当前执行与排队数为打开或刷新页面时的情况</span></div>

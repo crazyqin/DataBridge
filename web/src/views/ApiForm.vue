@@ -87,7 +87,7 @@ watch(selectedAuth, connection => {
   }
 })
 const result = ref<{ elapsedMs: number; count?: number; rows?: unknown[]; response?: unknown; externalAuthTrace?: AuthTrace; authorization?: AccessDecision
-  columns?: { name: string; type: string }[]; truncated?: boolean; queuedMs?: number }>()
+  columns?: { name: string; type: string }[]; truncated?: boolean; truncatedBy?: 'rows' | 'bytes' | null; queuedMs?: number }>()
 const sqlFailure = ref<SqlFailure>()
 const testSql = ref('SELECT current_user, now()')
 const testMaxRows = ref<number>()
@@ -344,7 +344,7 @@ onMounted(async () => {
       </el-form-item>
       <div class="toolbar">
         <el-button type="primary" plain :loading="testing" @click="test">{{ forwarding ? '测试星辰转发' : sourced ? '执行 SQL 测试' : statements ? '执行 SQL' : '测试身份与权限' }}</el-button>
-        <span v-if="result" class="result-status">{{ result.count === undefined ? '转发完成' : `返回 ${result.count} 行` }}{{ result.truncated ? '（已截断）' : '' }} · {{ result.elapsedMs }} ms{{ result.queuedMs ? ` · 排队 ${result.queuedMs} ms` : '' }}</span>
+        <span v-if="result" class="result-status">{{ result.count === undefined ? '转发完成' : `返回 ${result.count} 行` }}{{ result.truncated ? result.truncatedBy === 'bytes' ? '（超过结果大小上限，已截断）' : '（达到 maxRows，已截断）' : '' }} · {{ result.elapsedMs }} ms{{ result.queuedMs ? ` · 排队 ${result.queuedMs} ms` : '' }}</span>
       </div>
       <el-alert v-if="authorization" :title="`${authorization.allowed ? '允许' : '拒绝'}：${authorization.reason} · ${authorization.rule ?? '—'} · 目录版本 ${authorization.directoryVersion}`" :type="authorization.allowed ? 'success' : 'warning'" :closable="false" />
       <el-alert v-if="testError" :title="testError" type="error" :closable="false" show-icon>

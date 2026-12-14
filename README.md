@@ -235,20 +235,22 @@ curl -X POST http://localhost:8080/open/sales/sql \
 ```
 
 - `sql`：必填，一条 `SELECT`、`WITH`、`VALUES`、`TABLE`、`SHOW` 或 `EXPLAIN`（含 `ANALYZE`）语句，可以以分号结尾；多条语句或其他语句在执行前就被拒绝。
-- `maxRows`：可选，默认 200（避免撑满 agent 的上下文），不能超过接口的最大行数。结果更多时只返回前 `maxRows` 行，`meta.truncated` 为 `true`，不报错。
+- `maxRows`：可选，默认 200（避免撑满 agent 的上下文），不能超过接口的最大行数。结果更多时只返回前 `maxRows` 行，`meta.truncated` 为 `true`、`meta.truncated_by` 为 `rows`，不报错。
+- 结果大小也有上限（「SQL 查询设置」中修改）：单次结果默认 10 MB，按返回的 JSON 计算，超过时只返回此前的行，`truncated_by` 为 `bytes`；单行默认 2 MB，某一行超过时返回 422，提示只查询需要的列或用 `left()`、`substring()` 截取长字段。
 
 成功时返回列定义和二维数组，列名可以重复，`type` 为 PostgreSQL 类型名：
 
 ```json
 {"code":0,"message":"success",
  "data":{"columns":[{"name":"dept","type":"text"},{"name":"count","type":"bigint"}],"rows":[["研发中心",312],["财务部",45]]},
- "meta":{"count":2,"truncated":false,"source":"SQL","elapsed_ms":38,"queued_ms":0,"request_id":"…"}}
+ "meta":{"count":2,"truncated":false,"truncated_by":null,"source":"SQL","elapsed_ms":38,"queued_ms":0,"request_id":"…"}}
 ```
 
 | 情况 | HTTP | 响应 |
 | --- | --- | --- |
 | 数据库拒绝了 SQL（语法、字段不存在、没有权限、试图写入等） | 400 | `code` 为 `40002`，`error` 中是数据库原文：`sqlstate`、`message`、`detail`、`hint`、`position`（出错字符位置） |
 | 不是一条查询语句 | 400 | 执行前拒绝 |
+| 某一行超过单行大小上限 | 422 | 提示查询需要的列或截取长字段 |
 | 排队超时或排队已满 | 503 | 带 `Retry-After: 5` |
 | 超时 | 504 | 已在数据库中取消 |
 | 数据源连接失败 | 502 | 不返回地址和账号 |
@@ -269,11 +271,13 @@ curl -X POST http://localhost:8080/open/sales/sql \
 | 每个租户 | 3 | 一个租户全部 SQL 查询接口合计；可在「租户」页为单个租户另设 |
 | 每人 | 2 | 同一工号在同一租户内 |
 | 排队等待 | 10 秒 | 超过后返回 503；0 表示不排队 |
-| 排队人数上限 | 50 | 全平台，超过时直接返回 503 |
+| 排队人数上限 | 50 | 全平台，超过时需要排队的调用直接返回 503；有空闲名额的调用照常执行，不受其他数据库排队的影响 |
+| 单次结果上限 | 10 MB | 结果在发送前保存在内存中，最坏情况下的内存占用约为「同时执行数 × 此值」 |
+| 单行上限 | 2 MB | 超过时调用失败（422） |
 
 这套限制只计 SQL 查询接口，不影响实时查询的 `MAX_CONCURRENT_QUERIES` 和连接池。设置页同时显示每个数据库当前执行和排队的调用数。
 
-**日志**：调用日志的「SQL」标签页记录完整 SQL（不受 8 KiB 预览限制）、工号、`maxRows`、排队与执行耗时、结果列名、是否截断，失败时记录 SQLSTATE。**不记录查询结果**：调用日志对租户全体成员可见，而结果可能来自权限更大的数据库账号。
+**日志**：调用日志的「SQL」标签页记录完整 SQL（不受 8 KiB 预览限制）、工号、`maxRows`、排队与执行耗时（排队失败也记录）、结果列名、结果大小、是否截断及原因，失败时记录 SQLSTATE、出错位置和数据库错误消息。查询结果和数据库错误的 DETAIL、HINT 都不记录，响应预览中的错误只保留 SQLSTATE 和位置：它们可能来自权限比日志查看者更大的数据库账号。**SQL 原文、请求正文和数据库错误消息只有租户管理员可以查看**，其他成员只看到工号、耗时、行数和 SQLSTATE 等执行情况。
 
 ## 外部身份验证
 

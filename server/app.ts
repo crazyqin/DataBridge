@@ -24,7 +24,7 @@ import { ExternalAuth, TEST_CREDENTIAL_HEADER, validateExternalAuth } from './ex
 import { outcomeOnly, type ExternalAuthTrace } from './auth-diagnostics.ts'
 import { Xingchen } from './xingchen.ts'
 import { DataSkill } from './dataskill.ts'
-import { callDiagnostics, dataPreview } from './request-diagnostics.ts'
+import { callDiagnostics, dataPreview, withoutStatement } from './request-diagnostics.ts'
 import { pause } from './row-store.ts'
 import type { OpenResult } from './row-worker.ts'
 import { validatePolicy, type AccessDecision } from './access.ts'
@@ -77,7 +77,7 @@ async function rowChunks(rows: Json[]): Promise<Uint8Array[]> {
  * than the tenant members who read the log.
  */
 async function sendSql(c: Ctx, result: SqlResult & { queuedMs: number }, executionMs: number) {
-  const meta = { count: result.rows.length, truncated: result.truncated, source: 'SQL', elapsed_ms: executionMs,
+  const meta = { count: result.rows.length, truncated: result.truncated, truncated_by: result.truncatedBy, source: 'SQL', elapsed_ms: executionMs,
     queued_ms: result.queuedMs, request_id: c.get('requestId') }
   const body = Buffer.concat([Buffer.from(`{"code":0,"message":"success","data":{"columns":${stringify(result.columns)},"rows":[`),
     ...await rowChunks(result.rows), Buffer.from(`]},"meta":${stringify(meta)}}`)])
@@ -184,8 +184,15 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     const externalAuthTrace = c.req.path.startsWith('/admin/') && c.get('user') ? c.get('externalAuthTrace') : undefined
     const authorization = c.req.path.startsWith('/admin/') && c.get('user') ? c.get('authorization') : undefined
     if (error instanceof HttpError) {
-      return send(c, { code: error.code, message: error.message, request_id: requestId, ...(error instanceof SqlError ? { error: error.error } : {}),
+      const response = send(c, { code: error.code, message: error.message, request_id: requestId, ...(error instanceof SqlError ? { error: error.error } : {}),
         ...(externalAuthTrace ? { externalAuthTrace } : {}), ...(authorization ? { authorization } : {}) }, error.status, !!externalAuthTrace)
+      // PostgreSQL's message, DETAIL and HINT can quote the data, and every tenant member reads the call log: the stored
+      // preview keeps where and why it failed; tenant administrators find the message next to the statement.
+      if (error instanceof SqlError) {
+        c.get('callDiagnostic')?.captureResponseBody(stringify({ code: error.code, message: error.message, request_id: requestId,
+          error: { sqlstate: error.error.sqlstate, position: error.error.position } }))
+      }
+      return response
     }
     console.error(`request ${requestId} failed:`, error)
     return send(c, { code: 50001, message: '服务器内部错误', request_id: requestId,
@@ -489,7 +496,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       const result = await sql.run({ ...draft, tenantId }, body(input.params ?? {}), { tenantCode: c.get('scope')!.code, staffNo: staffOf(draft, identity) },
         emptySqlTrace(), c.req.raw.signal).catch(withDetail)
       return admin(c, { elapsedMs: Math.round(performance.now() - started), queuedMs: result.queuedMs, count: result.rows.length,
-        columns: result.columns, rows: result.rows, truncated: result.truncated,
+        columns: result.columns, rows: result.rows, truncated: result.truncated, truncatedBy: result.truncatedBy,
         authorization: c.get('authorization'), ...(c.get('externalAuthTrace') ? { externalAuthTrace: c.get('externalAuthTrace') } : {}) })
     }
     if (draft.mode === 'XINGCHEN') {
@@ -561,7 +568,11 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.get('/admin/logs', c => admin(c, logs.list(logView(c), c.req.query())))
   app.get('/admin/logs/stats', c => admin(c, logs.stats(logView(c))))
   app.get('/admin/logs/:id/external-auth', c => admin(c, logs.externalAuthDetail(logView(c), id(c.req.param('id')))))
-  app.get('/admin/logs/:id/details', c => admin(c, logs.detail(logView(c), id(c.req.param('id')))))
+  app.get('/admin/logs/:id/details', c => {
+    const detail = logs.detail(logView(c), id(c.req.param('id')))
+    // The statements of SQL APIs, and the database's messages about them, are for tenant administrators.
+    return admin(c, c.get('scope')!.role === 'ADMIN' || !detail.request ? detail : { ...detail, request: withoutStatement(detail.request) })
+  })
 
   // ---- open API ----
 

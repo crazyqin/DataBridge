@@ -2,7 +2,7 @@ import pg from 'pg'
 import Cursor from 'pg-cursor'
 import { parse as parseArray } from 'postgres-array'
 import { HttpError } from './errors.ts'
-import { numberFromText, parse as parseJson, type Json } from './json.ts'
+import { numberFromText, parse as parseJson, stringify, type Json } from './json.ts'
 import { pause } from './row-store.ts'
 
 // Result values are converted to JSON without losing precision or time zones:
@@ -146,7 +146,9 @@ async function readStatement(client: pg.PoolClient, statement: Statement,
 // ---- SQL APIs: statements written by the caller ----
 
 export interface SqlColumn { name: string; type: string }
-export interface SqlResult { columns: SqlColumn[]; rows: Json[][]; truncated: boolean }
+/** truncatedBy: the limit that cut the result short, the number of rows or the size. */
+export interface SqlResult { columns: SqlColumn[]; rows: Json[][]; truncated: boolean; truncatedBy: 'rows' | 'bytes' | null; bytes: number }
+export interface SqlReadLimits { maxRows: number; maxBytes: number; maxRowBytes: number }
 export interface SqlFailure { sqlstate: string; message: string; detail: string | null; hint: string | null; position: number | null }
 
 /** The database refused the caller's statement; the caller gets PostgreSQL's own report so that it can correct it. */
@@ -162,8 +164,9 @@ function sqlFailure(error: unknown, cancelled: 'timeout' | 'aborted' | undefined
   if (error instanceof HttpError) return error
   const e = error as { code?: string; message?: string; detail?: string; hint?: string; position?: string }
   const sqlState = e.code && /^[0-9A-Z]{5}$/.test(e.code) ? e.code : undefined
-  if (cancelled === 'timeout' || sqlState === '57014') return new SourceError(504, '数据源查询超时', String(e.message ?? error))
+  // Cancelling for a caller that went away also ends the statement with 57014, so that case is decided first.
   if (cancelled === 'aborted') return new SourceError(499, '调用方已断开', String(e.message ?? error))
+  if (cancelled === 'timeout' || sqlState === '57014') return new SourceError(504, '数据源查询超时', String(e.message ?? error))
   // Statement errors are the caller's to see; connection failures would tell it about the server instead.
   if (!sqlState || /^(08|28|3D|57P)/.test(sqlState)) return sourceError(error)
   return new SqlError({ sqlstate: sqlState, message: e.message ?? '', detail: e.detail ?? null, hint: e.hint ?? null,
@@ -177,7 +180,7 @@ function sqlFailure(error: unknown, cancelled: 'timeout' | 'aborted' | undefined
  * closing the socket alone would leave it running there.
  */
 export async function runSql(config: pg.ClientConfig, sql: string,
-                             options: { timeoutSeconds: number; maxRows: number; searchPath: string | null; signal?: AbortSignal }): Promise<SqlResult> {
+                             options: SqlReadLimits & { timeoutSeconds: number; searchPath: string | null; signal?: AbortSignal }): Promise<SqlResult> {
   const client = new pg.Client({ ...config, statement_timeout: options.timeoutSeconds * 1000, lock_timeout: LOCK_TIMEOUT_MS,
     idle_in_transaction_session_timeout: (options.timeoutSeconds + 30) * 1000 })
   client.on('error', () => {}) // a dropped connection fails the query in progress
@@ -201,12 +204,13 @@ export async function runSql(config: pg.ClientConfig, sql: string,
     connected = true
     await client.query('BEGIN READ ONLY')
     if (options.searchPath) await client.query("SELECT set_config('search_path', $1, true)", [options.searchPath])
-    const { rows, fields, truncated } = await readAll(client, sql, options.maxRows)
+    const { rows, fields, truncatedBy, bytes } = await readAll(client, sql, options)
     // Type names as PostgreSQL writes them, with length and precision.
     const types = fields.length ? (await client.query(`SELECT format_type(t.oid, nullif(t.mod, -1)) AS name
       FROM unnest($1::oid[], $2::int[]) WITH ORDINALITY AS t(oid, mod, n) ORDER BY t.n`,
       [fields.map(field => field.dataTypeID), fields.map(field => field.dataTypeModifier)])).rows as { name: string }[] : []
-    return { columns: fields.map((field, index) => ({ name: field.name, type: types[index].name })), rows, truncated }
+    return { columns: fields.map((field, index) => ({ name: field.name, type: types[index].name })), rows,
+      truncated: truncatedBy !== null, truncatedBy, bytes }
   } catch (error) {
     throw sqlFailure(error, cancelled)
   } finally {
@@ -218,22 +222,47 @@ export async function runSql(config: pg.ClientConfig, sql: string,
 
 const LOCK_TIMEOUT_MS = 5000
 
-async function readAll(client: pg.Client, sql: string, maxRows: number) {
+/** Rows fetched per round trip: the driver holds a whole batch before the size of any row can be checked. */
+const SQL_BATCH = 50
+const megabytes = (bytes: number) => `${Math.round(bytes / 1024 / 1024 * 10) / 10} MB`
+
+/**
+ * Reads rows until the statement ends or a limit is reached. Each row's size is its JSON in the response; a result
+ * that would grow past maxBytes stops before that row, a single row larger than maxRowBytes fails the call.
+ */
+async function readAll(client: pg.Client, sql: string, { maxRows, maxBytes, maxRowBytes }: SqlReadLimits) {
   const cursor = client.query(new Cursor(sql, [], { rowMode: 'array', types: typeParsers }))
   const rows: Json[][] = []
   let fields: { name: string; dataTypeID: number; dataTypeModifier: number }[] = []
-  for (const wanted = maxRows + 1; rows.length < wanted;) {
-    const size = Math.min(READ_BATCH, wanted - rows.length)
+  let bytes = 0
+  let truncatedBy: SqlResult['truncatedBy'] = null
+  reading: for (;;) {
+    const size = Math.min(SQL_BATCH, maxRows + 1 - rows.length)
     const batch = await new Promise<Json[][]>((resolve, reject) => cursor.read(size, (error, batch, result) => {
       if (error) return reject(error)
       fields = result.fields
       resolve(batch as Json[][])
     }))
-    for (const row of batch) rows.push(row)
+    for (const row of batch) {
+      if (rows.length === maxRows) {
+        truncatedBy = 'rows'
+        break reading
+      }
+      const rowBytes = Buffer.byteLength(stringify(row))
+      if (rowBytes > maxRowBytes) {
+        throw new HttpError(422, `第 ${rows.length + 1} 行有 ${megabytes(rowBytes)}，超过单行上限 ${megabytes(maxRowBytes)}；请只查询需要的列，或用 left()、substring() 截取长字段`)
+      }
+      if (bytes + rowBytes > maxBytes) {
+        truncatedBy = 'bytes'
+        break reading
+      }
+      bytes += rowBytes
+      rows.push(row)
+    }
     if (batch.length < size) break
   }
   await cursor.close()
-  return { rows: rows.slice(0, maxRows), fields, truncated: rows.length > maxRows }
+  return { rows, fields, truncatedBy, bytes }
 }
 
 /** Asks the server to stop a statement, from a second connection of the same account. */

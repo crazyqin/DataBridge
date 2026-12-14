@@ -51,9 +51,14 @@ export class SqlSlots {
     this.limits = limits
   }
 
-  /** Resolves with a release function once the call may run; rejects with 503 when the wait is over or the queue is full. */
+  /**
+   * Resolves with a release function once the call may run; rejects with 503 when the wait is over or the queue is full.
+   * A call that fits starts at once even while others wait: each release first starts the waiting calls that fit, so
+   * every call still waiting is held up by a full count and could not use the slot now. The queue limit applies only
+   * to calls that have to wait, so a full queue for one database does not turn away calls to another.
+   */
   acquire(caller: SqlCaller, signal?: AbortSignal): Promise<() => void> {
-    if (!this.waiting.length && this.fits(caller)) return Promise.resolve(this.take(caller))
+    if (this.fits(caller)) return Promise.resolve(this.take(caller))
     const { queueSeconds, queueMax } = this.limits(caller)
     if (this.waiting.length >= queueMax) return Promise.reject(busy())
     return new Promise((resolve, reject) => {
@@ -68,8 +73,6 @@ export class SqlSlots {
       const timer = setTimeout(() => waiter.fail(busy()), queueSeconds * 1000)
       signal?.addEventListener('abort', aborted)
       this.waiting.push(waiter)
-      // Another waiter may hold up the queue only while it cannot run either.
-      this.pump()
     })
   }
 

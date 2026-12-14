@@ -393,6 +393,9 @@ const MIGRATIONS: Migration[] = [
   );
   INSERT INTO sql_setting (id, database_limit, tenant_limit, user_limit, queue_seconds, queue_max) VALUES (1, 8, 3, 2, 10, 50);
   CREATE TABLE sql_database_limit (database_key TEXT PRIMARY KEY, max_concurrent INTEGER NOT NULL);`,
+  // An SQL API result is held in memory while it is sent; its size is limited as well as its rows.
+  `ALTER TABLE sql_setting ADD COLUMN max_result_mb INTEGER NOT NULL DEFAULT 10;
+  ALTER TABLE sql_setting ADD COLUMN max_row_mb INTEGER NOT NULL DEFAULT 2;`,
 ]
 
 /**

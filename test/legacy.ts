@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 
 /**
- * Turns a current database back into the v1.10.0 schema (version 13), undoing migrations 14 to 18 and keeping the default tenant's data.
+ * Turns a current database back into the v1.10.0 schema (version 13), undoing migrations 14 to 19 and keeping the default tenant's data.
  * Upgrade tests call it before removing the artifacts of earlier migrations and lowering user_version.
  */
 export function undoTenants(db: DatabaseSync) {

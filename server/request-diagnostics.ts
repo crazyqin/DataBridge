@@ -42,7 +42,10 @@ export interface CallRequestTrace {
   sql?: SqlTrace
 }
 
-/** An SQL API call: the whole statement (the body preview is cut at 8 KiB) and how it ran; never the result rows. */
+/**
+ * An SQL API call: the whole statement (the body preview is cut at 8 KiB) and how it ran; never the result rows.
+ * The statement and PostgreSQL's message can quote data, so only tenant administrators see them (see withoutStatement).
+ */
 export interface SqlTrace {
   text: string | null
   maxRows: number | null
@@ -53,6 +56,26 @@ export interface SqlTrace {
   columns: string[] | null
   truncated: boolean | null
   sqlstate: string | null
+  // Optional for traces written by 2.1.0.
+  truncatedBy?: 'rows' | 'bytes' | null
+  bytes?: number | null
+  message?: string | null
+  position?: number | null
+  /** Set on the copy shown to someone who may not see the statement. */
+  hidden?: boolean
+}
+
+const HIDDEN_NOTE = 'SQL 查询的请求内容只有租户管理员可以查看'
+
+/**
+ * A call's trace as shown to a tenant member: the request of an SQL API (query string, body, statement) and
+ * PostgreSQL's message are left out, because a statement and the database's errors can quote business data.
+ */
+export function withoutStatement(trace: CallRequestTrace): CallRequestTrace {
+  if (trace.api?.mode !== 'SQL') return trace
+  return { ...trace, query: '', queryTruncated: false, body: null, bodyTruncated: false, bodyNote: HIDDEN_NOTE,
+    ...(trace.url ? { url: trace.url.replace(/\?.*$/, '') } : {}),
+    ...(trace.sql ? { sql: { ...trace.sql, text: null, message: null, hidden: true } } : {}) }
 }
 
 /**
