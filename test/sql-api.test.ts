@@ -217,7 +217,7 @@ test('an SQL API needs a caller identity and an access policy, and only tenant a
     assert.doesNotMatch(JSON.stringify(reduced), /13800138000|Failing row/)
     assert.deepEqual(JSON.parse(reduced.responseBody), { code: 40002, message: 'SQL 执行失败', request_id: 'r1', error: { sqlstate: '22P02', position: 31 } })
     const hidden = await memberView(cut.id)
-    assert.deepEqual([hidden.responseBody, hidden.responseBodyNote], [null, 'SQL 查询的请求内容只有租户管理员可以查看'])
+    assert.deepEqual([hidden.responseBody, hidden.responseBodyNote], [null, '自助 SQL 的请求内容只有租户管理员可以查看'])
     assert.doesNotMatch(JSON.stringify(hidden), /13800138000/)
     assert.match((await admin('GET', `/admin/logs/${full.id}/details`)).json.request.responseBody, /Failing row contains/)
 

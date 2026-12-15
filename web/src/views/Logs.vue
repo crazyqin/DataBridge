@@ -190,7 +190,7 @@ onMounted(async () => {
             <div v-if="detail.request.sql.sqlstate"><dt>SQLSTATE</dt><dd><code>{{ detail.request.sql.sqlstate }}</code><span v-if="detail.request.sql.position"> · 第 {{ detail.request.sql.position }} 个字符</span></dd></div>
             <div v-if="detail.request.sql.message" class="full-width"><dt>数据库错误</dt><dd>{{ detail.request.sql.message }}</dd></div>
           </dl>
-          <p class="muted">SQL 查询不记录结果数据，也不记录数据库错误的 DETAIL 和 HINT：它们可能来自权限比日志查看者更大的数据库账号。</p>
+          <p class="muted">自助 SQL 不记录结果数据，也不记录数据库错误的 DETAIL 和 HINT：它们可能来自权限比日志查看者更大的数据库账号。</p>
         </el-tab-pane>
         <el-tab-pane label="权限检查" name="authorization"><template v-if="detail.request?.authorization"><el-alert :type="detail.request.authorization.allowed ? 'success' : 'warning'" :title="detail.request.authorization.reason" :closable="false" /><dl class="call-facts"><div><dt>工号</dt><dd>{{ detail.request.authorization.staffNo || '—' }}</dd></div><div><dt>命中规则</dt><dd>{{ detail.request.authorization.rule || '—' }}</dd></div><div><dt>目录版本</dt><dd>{{ detail.request.authorization.directoryVersion }}</dd></div><div><dt>授权配置版本</dt><dd>{{ detail.request.authorization.policyVersion ?? '—' }}</dd></div></dl></template><el-empty v-else description="本次调用没有人员授权详情" /></el-tab-pane>
         <el-tab-pane label="身份验证" name="auth">

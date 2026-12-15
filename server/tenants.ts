@@ -85,7 +85,7 @@ export class Tenants {
       maxConcurrentQueries: input.maxConcurrentQueries == null ? null
         : integer(input, 'maxConcurrentQueries', '并发查询上限', 1, 10_000),
       maxConcurrentSql: input.maxConcurrentSql == null ? null
-        : integer(input, 'maxConcurrentSql', 'SQL 查询并发上限', 1, 1000),
+        : integer(input, 'maxConcurrentSql', '自助 SQL 并发上限', 1, 1000),
     }
   }
 

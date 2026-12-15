@@ -65,7 +65,7 @@ export interface SqlTrace {
   hidden?: boolean
 }
 
-const HIDDEN_NOTE = 'SQL 查询的请求内容只有租户管理员可以查看'
+const HIDDEN_NOTE = '自助 SQL 的请求内容只有租户管理员可以查看'
 
 /**
  * A call's trace as shown to a tenant member: the request of an SQL API (query string, body, statement) and

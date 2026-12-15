@@ -67,7 +67,10 @@ const authConnections = computed(() => connections.value.filter(item => item.kin
 const platforms = computed(() => connections.value.filter(item => item.kind === 'XINGCHEN'))
 const selectedAuth = computed(() => authConnections.value.find(item => item.id === form.value.authConnectionId))
 const selectedPlatform = computed(() => platforms.value.find(item => item.id === form.value.xingchenConnectionId))
-const modeHints = { REALTIME: '执行 SQL，实时取得数据库结果', SNAPSHOT: '定时同步，提供稳定的本地快照', MANUAL: '直接维护数据，无需数据库', XINGCHEN: '验证身份后转发智能体请求', SQL: '调用方提交只读 SQL，按数据库账号权限查询' }
+const modeHints = { REALTIME: '每次调用执行预设的 SQL，返回最新数据', SNAPSHOT: '按计划把 SQL 结果存为快照，调用读快照', MANUAL: '在页面上录入和维护数据，无需数据库',
+  XINGCHEN: '验证身份后把请求转发给星辰智能体', SQL: '调用方自己写只读 SQL，按数据库账号权限查询' }
+// Grouped by what an API is for: serving data from a database or the page, or serving agents.
+const modeGroups = [{ label: '提供数据', modes: ['REALTIME', 'SNAPSHOT', 'MANUAL'] }, { label: '面向智能体', modes: ['XINGCHEN', 'SQL'] }] as const
 async function loadConnections() {
   connections.value = await request<ConnectionSummary[]>('/admin/connections')
   if (!form.value.authConnectionId && authConnections.value.length === 1) form.value.authConnectionId = authConnections.value[0].id
@@ -262,20 +265,23 @@ onMounted(async () => {
     <h2>{{ saved?.id ? form.name || '编辑接口' : '创建接口' }}</h2>
     <div class="page-actions"><el-button v-if="saved?.id" text @click="reload">重新载入</el-button><el-button @click="emit('close')">返回列表</el-button></div>
   </div>
-  <el-alert v-if="statements && !isAdmin" title="SQL 查询接口只有租户管理员可以修改和测试。" type="info" :closable="false" style="margin-bottom: 16px" />
+  <el-alert v-if="statements && !isAdmin" title="自助 SQL 接口只有租户管理员可以修改和测试。" type="info" :closable="false" style="margin-bottom: 16px" />
   <el-form class="api-editor" label-position="top" @submit.prevent="save">
     <section class="editor-section">
       <div class="section-heading"><h3>基本信息</h3></div>
-      <div class="mode-grid">
-        <button v-for="(label, mode) in MODE_LABELS" v-show="mode !== 'SQL' || isAdmin || form.mode === 'SQL'" :key="mode" type="button" class="mode-card" :class="{ selected: form.mode === mode }" :aria-pressed="form.mode === mode" @click="form.mode = mode">
-          <strong>{{ label }}</strong><span>{{ modeHints[mode] }}</span>
-        </button>
+      <div v-for="group in modeGroups" :key="group.label" class="mode-group">
+        <div class="mode-group-label">{{ group.label }}</div>
+        <div class="mode-grid">
+          <button v-for="mode in group.modes" v-show="mode !== 'SQL' || isAdmin || form.mode === 'SQL'" :key="mode" type="button" class="mode-card" :class="{ selected: form.mode === mode }" :aria-pressed="form.mode === mode" @click="form.mode = mode">
+            <strong>{{ MODE_LABELS[mode] }}<el-tag v-if="mode === 'SQL'" size="small" type="info" class="mode-tag">仅管理员</el-tag></strong><span>{{ modeHints[mode] }}</span>
+          </button>
+        </div>
       </div>
       <div class="form-grid" style="margin-top: 24px">
         <el-form-item label="接口名称" required><el-input v-model="form.name" placeholder="如：通讯录查询" /></el-form-item>
         <el-form-item label="接口路径" required><el-input v-model="pathRest" placeholder="contacts" @blur="fillCode"><template #prepend>{{ prefix }}</template></el-input></el-form-item>
       </div>
-      <el-form-item label="调用方式"><el-radio-group v-model="form.method" :disabled="statements"><el-radio-button value="GET">GET · 查询参数</el-radio-button><el-radio-button value="POST">POST · JSON 请求体</el-radio-button></el-radio-group><div v-if="statements" class="field-help">SQL 查询接口固定使用 POST，SQL 放在 JSON 请求体中。</div></el-form-item>
+      <el-form-item label="调用方式"><el-radio-group v-model="form.method" :disabled="statements"><el-radio-button value="GET">GET · 查询参数</el-radio-button><el-radio-button value="POST">POST · JSON 请求体</el-radio-button></el-radio-group><div v-if="statements" class="field-help">自助 SQL 接口固定使用 POST，SQL 放在 JSON 请求体中。</div></el-form-item>
     </section>
 
     <section class="editor-section">

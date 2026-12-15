@@ -153,7 +153,7 @@ export interface StoredRow { key: string; version: number; sorted: boolean; posi
 
 export const FIELD_TYPE_LABELS: Record<FieldType, string> = { string: '文本 string', integer: '整数 integer', decimal: '小数 decimal', boolean: '布尔 boolean', date: '日期 date', datetime: '时间 datetime' }
 export const FIELD_TYPES: FieldType[] = ['string', 'integer', 'decimal', 'boolean', 'date', 'datetime']
-export const MODE_LABELS: Record<Mode, string> = { REALTIME: '实时查询', SNAPSHOT: '定时同步', MANUAL: '手工维护', XINGCHEN: '星辰智能体转发', SQL: 'SQL 查询' }
+export const MODE_LABELS: Record<Mode, string> = { REALTIME: '实时查询', SNAPSHOT: '定时同步', MANUAL: '手工维护', XINGCHEN: '星辰转发', SQL: '自助 SQL' }
 
 interface Options { method?: string; body?: unknown; rawBody?: string; silent?: boolean; headers?: Record<string, string>; onTrace?: (trace: RequestTrace) => void }
 

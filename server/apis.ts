@@ -271,7 +271,7 @@ export class Apis {
       enabled: flag(input, 'enabled', '启用状态', false),
     }
     if (mode === 'XINGCHEN' && values.auth !== 'EXTERNAL') throw bad('星辰转发必须使用外部身份验证获取工号')
-    if (statements && values.auth !== 'EXTERNAL') throw bad('SQL 查询接口必须使用外部身份验证，以便识别每个调用人')
+    if (statements && values.auth !== 'EXTERNAL') throw bad('自助 SQL 接口必须使用外部身份验证，以便识别每个调用人')
     const xingchen = xingchenConnectionId ? validateXingchen({ ...(isObject(input.xingchen) ? input.xingchen : {}),
       ...this.connections.platform(tenantId, xingchenConnectionId) }, values.params, values.externalAuth) : null
     const authBindings = values.externalAuth?.bindings ?? []
@@ -308,7 +308,7 @@ export class Apis {
     }
     const accessPolicy = validatePolicy(input.accessPolicy)
     if (values.auth !== 'EXTERNAL' && accessPolicy.enabled) throw bad('人员授权仅适用于外部身份验证')
-    if (statements && !accessPolicy.enabled) throw bad('SQL 查询接口必须开启人员授权，指定哪些人可以调用')
+    if (statements && !accessPolicy.enabled) throw bad('自助 SQL 接口必须开启人员授权，指定哪些人可以调用')
     if (accessPolicy.enabled) {
       if (!authBindings.some(binding => binding.name === accessPolicy.staffBinding && binding.type === 'string')) throw bad('人员授权必须选择 string 类型的工号映射')
       if (xingchen && xingchen.staffCodeBinding !== accessPolicy.staffBinding) throw bad('星辰转发与人员授权必须使用同一个工号映射')

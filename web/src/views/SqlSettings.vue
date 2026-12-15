@@ -42,7 +42,7 @@ onMounted(load)
 
 <template>
   <div class="page-head">
-    <div><h2>SQL 查询设置</h2><p class="muted">所有租户的 SQL 查询接口共用的并发限制。一次调用要同时满足数据库、租户和个人三层上限才会执行，否则排队等待。</p></div>
+    <div><h2>自助 SQL 设置</h2><p class="muted">所有租户的自助 SQL 接口共用的并发限制。一次调用要同时满足数据库、租户和个人三层上限才会执行，否则排队等待。</p></div>
     <div class="page-actions"><el-button :loading="loading" @click="load"><UiIcon name="refresh" />刷新</el-button></div>
   </div>
   <el-card v-if="settings" v-loading="loading" shadow="never">
@@ -51,7 +51,7 @@ onMounted(load)
         <el-form-item label="每个数据库（默认）"><el-input-number v-model="settings.databaseLimit" :min="1" :max="1000" />
           <div class="field-help">按「主机:端口/库名」合并所有租户的调用，保护数据库本身；下方可为单个数据库另设。</div></el-form-item>
         <el-form-item label="每个租户（默认）"><el-input-number v-model="settings.tenantLimit" :min="1" :max="1000" />
-          <div class="field-help">一个租户的全部 SQL 查询接口合计；可在「租户」页为单个租户另设。</div></el-form-item>
+          <div class="field-help">一个租户的全部自助 SQL 接口合计；可在「租户」页为单个租户另设。</div></el-form-item>
         <el-form-item label="每人"><el-input-number v-model="settings.userLimit" :min="1" :max="1000" />
           <div class="field-help">同一工号在同一租户内同时执行的查询。</div></el-form-item>
         <el-form-item label="排队等待（秒）"><el-input-number v-model="settings.queueSeconds" :min="0" :max="120" />
@@ -65,11 +65,11 @@ onMounted(load)
       </div>
 
       <div class="section-heading"><h3>数据库</h3><span class="muted">当前执行与排队数为打开或刷新页面时的情况</span></div>
-      <el-table :data="showUnused ? [...used, ...unused] : used" empty-text="还没有 SQL 查询接口">
+      <el-table :data="showUnused ? [...used, ...unused] : used" empty-text="还没有自助 SQL 接口">
         <el-table-column label="数据库" min-width="220"><template #default="{ row }"><code>{{ row.key }}</code></template></el-table-column>
         <el-table-column label="数据源" min-width="240">
           <template #default="{ row }">
-            <div v-for="source in (row as DatabaseRow).sources" :key="`${source.tenantCode}/${source.name}`">{{ source.tenantName }} · {{ source.name }}<span v-if="source.sqlApis" class="muted">（{{ source.sqlApis }} 个 SQL 查询接口）</span></div>
+            <div v-for="source in (row as DatabaseRow).sources" :key="`${source.tenantCode}/${source.name}`">{{ source.tenantName }} · {{ source.name }}<span v-if="source.sqlApis" class="muted">（{{ source.sqlApis }} 个自助 SQL 接口）</span></div>
             <span v-if="!row.sources.length" class="muted">已没有数据源使用</span>
           </template>
         </el-table-column>
@@ -82,7 +82,7 @@ onMounted(load)
           </template>
         </el-table-column>
       </el-table>
-      <el-button v-if="unused.length" link type="primary" style="margin-top: 8px" @click="showUnused = !showUnused">{{ showUnused ? '隐藏' : '显示' }}未用于 SQL 查询的数据库（{{ unused.length }}）</el-button>
+      <el-button v-if="unused.length" link type="primary" style="margin-top: 8px" @click="showUnused = !showUnused">{{ showUnused ? '隐藏' : '显示' }}未用于自助 SQL 的数据库（{{ unused.length }}）</el-button>
       <p class="muted">同一个数据库分别用 IP 和主机名配置时，会被当作两个数据库分开计数。</p>
 
       <div class="editor-footer">

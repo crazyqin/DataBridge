@@ -81,7 +81,7 @@ async function sendSql(c: Ctx, result: SqlResult & { queuedMs: number }, executi
     queued_ms: result.queuedMs, request_id: c.get('requestId') }
   const body = Buffer.concat([Buffer.from(`{"code":0,"message":"success","data":{"columns":${stringify(result.columns)},"rows":[`),
     ...await rowChunks(result.rows), Buffer.from(`]},"meta":${stringify(meta)}}`)])
-  c.get('callDiagnostic')?.omitResponseBody('SQL 查询不记录结果数据，列名和行数见「SQL」', body.length)
+  c.get('callDiagnostic')?.omitResponseBody('自助 SQL 不记录结果数据，列名和行数见「SQL」', body.length)
   return c.body(body, 200, { 'Content-Type': 'application/json; charset=utf-8' })
 }
 
@@ -276,7 +276,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   }
   /** An SQL API opens a database account to its callers; only tenant administrators configure and test one. */
   const sqlApiAdmin = (c: Ctx, ...modes: unknown[]) => {
-    if (modes.includes('SQL') && c.get('scope')?.role !== 'ADMIN') throw forbidden('SQL 查询接口只有租户管理员可以配置和测试')
+    if (modes.includes('SQL') && c.get('scope')?.role !== 'ADMIN') throw forbidden('自助 SQL 接口只有租户管理员可以配置和测试')
   }
   /** An API as the user may see it: members get no connection settings, which hold verifier secrets and addresses. */
   /** Another tenant's shared connection is hidden from everyone but platform administrators. */
@@ -343,7 +343,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
 
   // Limits of SQL API calls across all tenants; a change applies from the next call, and raised limits start waiting calls.
   app.get('/admin/sql-settings', platformAdmin, c => admin(c, sql.settings.get(sql.slots.usage())))
-  app.put('/admin/sql-settings', audited('修改 SQL 查询设置'), platformAdmin, async c => {
+  app.put('/admin/sql-settings', audited('修改自助 SQL 设置'), platformAdmin, async c => {
     sql.settings.save(await readJson(c))
     sql.slots.pump()
     return admin(c, sql.settings.get(sql.slots.usage()))

@@ -18,7 +18,7 @@ import Tenants from './views/Tenants.vue'
 import Users from './views/Users.vue'
 import SqlSettings from './views/SqlSettings.vue'
 
-const pages = { overview: '工作台', apis: '接口管理', docs: '接口文档', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', members: '成员', tenants: '租户', users: '账号', 'sql-settings': 'SQL 查询设置', exports: '完整导出', 'tenant-exports': '导出本租户数据' } as const
+const pages = { overview: '工作台', apis: '接口管理', docs: '接口文档', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', members: '成员', tenants: '租户', users: '账号', 'sql-settings': '自助 SQL 设置', exports: '完整导出', 'tenant-exports': '导出本租户数据' } as const
 type Page = keyof typeof pages
 const workspace = ['overview', 'apis', 'docs', 'rows', 'logs'] as const
 const icons = { overview: 'overview', apis: 'apis', docs: 'logs', rows: 'rows', logs: 'logs', connections: 'connections', directory: 'user', keys: 'keys', members: 'users', tenants: 'tenants', users: 'shield', 'sql-settings': 'sources', exports: 'exports', 'tenant-exports': 'exports' } as const

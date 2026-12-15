@@ -46,7 +46,7 @@
 {"code": 40001, "message": "可读的中文原因", "request_id": "…"}
 ```
 
-`code` 为 HTTP 状态码 × 100 + 序号；`request_id` 与响应头 `X-Request-ID` 一致，操作记录中也会记下。测试类接口失败时可能额外带 `externalAuthTrace`（身份服务诊断）和 `authorization`（人员授权判定）；SQL 查询接口的 SQL 被数据库拒绝时（`code` 为 `40002`）带 `error`：`{sqlstate, message, detail, hint, position}`。
+`code` 为 HTTP 状态码 × 100 + 序号；`request_id` 与响应头 `X-Request-ID` 一致，操作记录中也会记下。测试类接口失败时可能额外带 `externalAuthTrace`（身份服务诊断）和 `authorization`（人员授权判定）；自助 SQL 接口的 SQL 被数据库拒绝时（`code` 为 `40002`）带 `error`：`{sqlstate, message, detail, hint, position}`。
 
 ### 列表与分页
 
@@ -87,7 +87,7 @@
 | --- | --- | --- |
 | GET | `/admin/tenants` | 租户列表，含 `apiCount`、`memberCount` |
 | POST | `/admin/tenants` | 新建：`{code, name, maxConcurrentQueries?, maxConcurrentSql?, adminUsername? \| newAdmin?: {username, password}}`。`newAdmin` 同时创建管理员账号；任一步失败则都不创建 |
-| PUT | `/admin/tenants/:id` | `{name, maxConcurrentQueries, maxConcurrentSql, version}`；`maxConcurrentQueries` 为 `null` 时使用 `MAX_CONCURRENT_QUERIES`，`maxConcurrentSql` 为 `null` 时使用 SQL 查询设置中的租户默认值 |
+| PUT | `/admin/tenants/:id` | `{name, maxConcurrentQueries, maxConcurrentSql, version}`；`maxConcurrentQueries` 为 `null` 时使用 `MAX_CONCURRENT_QUERIES`，`maxConcurrentSql` 为 `null` 时使用自助 SQL 设置中的租户默认值 |
 | POST | `/admin/tenants/:id/enable` / `disable` | 启用、停用（默认空间不能停用） |
 | DELETE | `/admin/tenants/:id` | 删除已停用的租户，202；数据在后台清理 |
 | GET | `/admin/users` | 账号列表，含 `platformAdmin` 和所属租户 |
@@ -98,7 +98,7 @@
 | GET/POST | `/admin/exports` | 完整导出（全部租户，含加密密钥）：列表 / 开始（202） |
 | GET | `/admin/exports/:id`、`/admin/exports/:id/download` | 任务状态、下载 |
 | DELETE | `/admin/exports/:id` | 删除导出任务 |
-| GET | `/admin/sql-settings` | SQL 查询接口的设置：并发 `databaseLimit`、`tenantLimit`、`userLimit`、`queueSeconds`、`queueMax`，结果大小 `maxResultMb`、`maxRowMb`，`version`，以及 `databases`（每个「主机:端口/库名」的单独上限 `limit`、使用它的数据源、当前 `running` / `waiting`） |
+| GET | `/admin/sql-settings` | 自助 SQL 接口的设置：并发 `databaseLimit`、`tenantLimit`、`userLimit`、`queueSeconds`、`queueMax`，结果大小 `maxResultMb`、`maxRowMb`，`version`，以及 `databases`（每个「主机:端口/库名」的单独上限 `limit`、使用它的数据源、当前 `running` / `waiting`） |
 | PUT | `/admin/sql-settings` | `{databaseLimit, tenantLimit, userLimit, queueSeconds, queueMax, maxResultMb, maxRowMb, databases: [{key, limit}], version}`；`maxResultMb` 1～100，`maxRowMb` 1～50 且不大于 `maxResultMb`；`databases` 整体替换，`limit` 为 `null` 表示用默认值。下一次调用起生效 |
 | GET | `/admin/audit?all=true` | 全部租户和平台级操作记录（游标分页，`limit` 默认 100，最大 500；可加 `username`） |
 
@@ -148,9 +148,9 @@
 | --- | --- | --- | --- |
 | GET | `/admin/api-docs` | 成员 | 本租户已启用接口的 OpenAPI 3.0 文档 |
 | GET | `/admin/apis` | 成员 | 接口列表（不含连接配置） |
-| GET / POST / PUT / DELETE | `/admin/apis[/:id]` | 成员 | 接口配置。`auth` 为 `EXTERNAL` 时必须提供 `authConnectionId`，星辰模式必须提供 `xingchenConnectionId`；不再接受内嵌的身份服务或平台地址。`mode: "SQL"`（SQL 查询）只有租户管理员可以新建、修改、删除，需要 `auth: "EXTERNAL"`、开启的 `accessPolicy` 和 `datasourceId`，可选 `searchPath`；`timeoutSeconds` 1～300（默认 60），`maxRows` 1～10000（默认 1000） |
-| POST | `/admin/apis/:id/enable` / `disable` / `copy` / `sync` | 成员 | 启用、停用、复制（201）、立即同步；SQL 查询接口需要租户管理员 |
-| POST | `/admin/apis/test` | 成员 | `{api, params}`，测试编辑中的配置；身份凭证放在 `X-DataBridge-Test-Credential`。SQL 查询接口（租户管理员）的 `params` 为 `{sql, maxRows?}`，返回 `columns`、`rows`、`truncated`、`queuedMs`；SQL 出错时 400 响应带 `error` |
+| GET / POST / PUT / DELETE | `/admin/apis[/:id]` | 成员 | 接口配置。`auth` 为 `EXTERNAL` 时必须提供 `authConnectionId`，星辰模式必须提供 `xingchenConnectionId`；不再接受内嵌的身份服务或平台地址。`mode: "SQL"`（自助 SQL）只有租户管理员可以新建、修改、删除，需要 `auth: "EXTERNAL"`、开启的 `accessPolicy` 和 `datasourceId`，可选 `searchPath`；`timeoutSeconds` 1～300（默认 60），`maxRows` 1～10000（默认 1000） |
+| POST | `/admin/apis/:id/enable` / `disable` / `copy` / `sync` | 成员 | 启用、停用、复制（201）、立即同步；自助 SQL 接口需要租户管理员 |
+| POST | `/admin/apis/test` | 成员 | `{api, params}`，测试编辑中的配置；身份凭证放在 `X-DataBridge-Test-Credential`。自助 SQL 接口（租户管理员）的 `params` 为 `{sql, maxRows?}`，返回 `columns`、`rows`、`truncated`、`queuedMs`；SQL 出错时 400 响应带 `error` |
 | GET | `/admin/apis/:id/sync-history` | 成员 | 同步记录（游标分页，`limit` 默认 50，最大 200） |
 | GET | `/admin/apis/:id/rows?search=` | 成员 | 数据行（页码分页，`pageSize` 默认 50，最大 200；另含 `allTotal`） |
 | POST / PUT / DELETE | `/admin/apis/:id/rows[/:key]` | 成员 | 手工数据：新增 `{字段…}`；修改 `{version, data}`；删除 `?version=` |
@@ -170,7 +170,7 @@
 | PUT / DELETE | `/admin/keys/:id` | 管理员 | `{name, apiIds, version}`；删除即吊销 |
 | GET | `/admin/logs?apiId=&ok=&from=&to=` | 成员 | 调用日志（游标分页，`limit` 默认 100，最大 500）。`from`/`to` 为带时区的 ISO 8601 时间；`apiName` 为调用时的接口名称；按 `apiId` 筛选时只含该接口创建之后的调用 |
 | GET | `/admin/logs/stats` | 成员 | 近 24 小时 `{from, to, total, failed}` |
-| GET | `/admin/logs/:id/details`、`/admin/logs/:id/external-auth` | 成员 | 调用详情、身份验证详情。非租户管理员的身份验证详情只有结果、耗时和失败原因（`request`、`response` 为 `null`，`checks` 为空，`redacted` 为 `true`）；`/admin/apis/test`、`/admin/external-auth/test` 返回给成员的 `externalAuthTrace` 相同。SQL 查询接口的调用，非租户管理员看不到查询字符串、请求体、`sql.text` 和 `sql.message`（`sql.hidden` 为 `true`），失败响应的预览只保留 `code`、`message`、`request_id` 和 `error` 中的 `sqlstate`、`position`（包括 v2.1.0 记录的日志） |
+| GET | `/admin/logs/:id/details`、`/admin/logs/:id/external-auth` | 成员 | 调用详情、身份验证详情。非租户管理员的身份验证详情只有结果、耗时和失败原因（`request`、`response` 为 `null`，`checks` 为空，`redacted` 为 `true`）；`/admin/apis/test`、`/admin/external-auth/test` 返回给成员的 `externalAuthTrace` 相同。自助 SQL 接口的调用，非租户管理员看不到查询字符串、请求体、`sql.text` 和 `sql.message`（`sql.hidden` 为 `true`），失败响应的预览只保留 `code`、`message`、`request_id` 和 `error` 中的 `sqlstate`、`position`（包括 v2.1.0 记录的日志） |
 
 平台管理员在默认空间中查看日志时，还会看到未匹配任何接口的调用。
 

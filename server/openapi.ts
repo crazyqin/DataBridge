@@ -17,8 +17,8 @@ const MODES: Record<Api['mode'], string> = {
   REALTIME: '实时查询：每次调用执行查询，返回当时的数据。',
   SNAPSHOT: '定时同步：返回最近一次同步的数据，meta.last_sync_time 为同步时间。',
   MANUAL: '手工维护：返回平台中维护的数据。',
-  XINGCHEN: '星辰智能体转发：验证身份后转发到星辰平台，直接返回平台的 JSON 或 SSE，不使用 data/meta 包装，也不支持分页。',
-  SQL: 'SQL 查询：执行调用方提交的一条只读 SQL（SELECT、WITH、VALUES、TABLE、SHOW、EXPLAIN），能查询的对象由数据库账号的权限决定。'
+  XINGCHEN: '星辰转发：验证身份后转发到星辰平台，直接返回平台的 JSON 或 SSE，不使用 data/meta 包装，也不支持分页。',
+  SQL: '自助 SQL：执行调用方提交的一条只读 SQL（SELECT、WITH、VALUES、TABLE、SHOW、EXPLAIN），能查询的对象由数据库账号的权限决定。'
     + '每次调用使用独立的会话，在只读事务中执行；结果超过 maxRows 或单次结果大小上限时截断并标记 meta.truncated。'
     + 'SQL 执行失败时返回 400，error 中是数据库的原始错误；繁忙时返回 503，可按 Retry-After 稍后重试。',
 }
