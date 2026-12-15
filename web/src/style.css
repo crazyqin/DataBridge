@@ -264,3 +264,5 @@ pre.result { max-height: 360px; overflow: auto; background: #f5f7fc; border: 1px
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
+.warning-text { color: var(--el-color-warning-dark-2, #b88230); margin-right: 4px; }
+.sql-editor-loading { height: 212px; width: 100%; border: 1px solid var(--el-border-color); border-radius: var(--el-border-radius-base); background: #fafbfe; }

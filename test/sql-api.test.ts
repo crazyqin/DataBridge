@@ -372,7 +372,14 @@ test('SQL API calls run as the account, read only, with the database\'s own erro
     const tested = await admin('POST', '/admin/apis/test', { api: { ...(await admin('GET', `/admin/apis/${api.id}`)).json }, params: { sql: 'SELECT 1 AS one, 2 AS one' } },
       { 'X-DataBridge-Test-Credential': 'synthetic-token' })
     assert.equal(tested.status, 200, JSON.stringify(tested.json))
-    assert.deepEqual([tested.json.columns.map((c: { name: string }) => c.name), tested.json.rows], [['one', 'one'], [[1, 2]]])
+    assert.deepEqual([tested.json.columns.map((c: { name: string }) => c.name), tested.json.rows, tested.json.rowsJson], [['one', 'one'], [[1, 2]], '[[1,2]]'])
+    // rowsJson is the result as the API returns it, numbers with all their digits (the admin JSON sends them as strings).
+    const exact = await admin('POST', '/admin/apis/test', { api: (await admin('GET', `/admin/apis/${api.id}`)).json,
+      params: { sql: "SELECT 9007199254740993::int8 AS big, 1.50::numeric AS amount, NULL AS n, '' AS e, 0 AS z" } }, { 'X-DataBridge-Test-Credential': 'synthetic-token' })
+    assert.equal(exact.json.rowsJson, '[[9007199254740993,1.50,null,"",0]]')
+    const realtime = await admin('POST', '/admin/apis/test', { api: { name: 'r', code: 'r', path: '/open/r', mode: 'REALTIME', auth: 'API_KEY', datasourceId: source.id,
+      sql: "SELECT 9007199254740993::int8 AS big, 1.50::numeric AS amount, :q AS q", params: [{ name: 'q', type: 'string', required: true }] }, params: { q: 'x' } })
+    assert.deepEqual([realtime.status, realtime.json.rowsJson], [200, '[{"big":9007199254740993,"amount":1.50,"q":"x"}]'])
     const testFailure = await admin('POST', '/admin/apis/test', { api: (await admin('GET', `/admin/apis/${api.id}`)).json, params: { sql: 'SELECT nope' } },
       { 'X-DataBridge-Test-Credential': 'synthetic-token' })
     assert.deepEqual([testFailure.status, testFailure.json.error.sqlstate], [400, '42703'])

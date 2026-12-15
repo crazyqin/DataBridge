@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
-import { DEFAULT_TENANT, request, session, type Account, type LogWindow, type TenantRef } from './api'
+import { clearTestCredentials, DEFAULT_TENANT, request, session, type Account, type LogWindow, type TenantRef } from './api'
 import Apis from './views/Apis.vue'
 import ApiDocs from './views/ApiDocs.vue'
 import Keys from './views/Keys.vue'
@@ -98,7 +98,9 @@ async function signIn() {
   }
 }
 
+// Signing out, an expired session and a password change all end here.
 function signedOut() {
+  clearTestCredentials()
   session.account = undefined
   session.tenant = undefined
 }
@@ -127,6 +129,7 @@ onMounted(async () => {
   try {
     const account = await request<Account | { username: null }>('/auth/session', { silent: true })
     if (account.username) signedIn(account as Account)
+    else clearTestCredentials() // the session ended while the page was closed
   } finally {
     checking.value = false
   }

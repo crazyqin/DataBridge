@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { confirm, defaultAccessPolicy, defaultXingchen, display, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure } from '../api'
+import { computed, defineAsyncComponent, h, nextTick, onMounted, ref, watch } from 'vue'
+import { confirm, defaultAccessPolicy, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure, testCredentialKey } from '../api'
 import XingchenForm from './XingchenForm.vue'
 import FieldTable from './FieldTable.vue'
 import ConnectionEditor from './ConnectionEditor.vue'
 import ExternalAuthTrace from './ExternalAuthTrace.vue'
 import TestRequestTrace from './TestRequestTrace.vue'
 import type { RequestTrace } from '../request-trace'
-import { completeTestParams } from '../test-params'
+import { syncTestParams } from '../test-params'
 import { sqlParams } from '../sql-params'
+// The SQL editor is a chunk of its own, fetched when an editor is first shown.
+const SqlEditor = defineAsyncComponent({ loader: () => import('./SqlEditor.vue'), loadingComponent: { render: () => h('div', { class: 'sql-editor-loading' }) } })
 import SyncHistoryDialog from './SyncHistoryDialog.vue'
+import ResultView from './ResultView.vue'
 import ProjectEditor from './ProjectEditor.vue'
 import AccessPolicyForm from './AccessPolicyForm.vue'
 import type { Project, AccessDecision } from '../api'
@@ -94,7 +97,7 @@ watch(selectedAuth, connection => {
   }
 })
 const result = ref<{ elapsedMs: number; count?: number; rows?: unknown[]; response?: unknown; externalAuthTrace?: AuthTrace; authorization?: AccessDecision
-  columns?: { name: string; type: string }[]; truncated?: boolean; truncatedBy?: 'rows' | 'bytes' | null; queuedMs?: number }>()
+  columns?: { name: string; type: string }[]; rowsJson?: string; truncated?: boolean; truncatedBy?: 'rows' | 'bytes' | null; queuedMs?: number }>()
 const sqlFailure = ref<SqlFailure>()
 const testSql = ref('SELECT current_user, now()')
 const testMaxRows = ref<number>()
@@ -121,24 +124,18 @@ function syncParams() {
     autoParams.add(name)
   }
 }
-const sqlInput = ref<{ textarea?: HTMLTextAreaElement }>()
-/** Puts :name where the cursor was in the SQL box. */
-async function insertParam(name: string) {
-  const sql = form.value.sql ?? '', box = sqlInput.value?.textarea
-  const start = box?.selectionStart ?? sql.length, end = box?.selectionEnd ?? start
-  // Kept apart from a word or parameter right before it, which would otherwise run into it.
-  const text = (/[A-Za-z0-9_]$/.test(sql.slice(0, start)) ? ' ' : '') + `:${name}`
-  form.value.sql = sql.slice(0, start) + text + sql.slice(end)
-  await nextTick()
-  box?.focus()
-  box?.setSelectionRange(start + text.length, start + text.length)
+const sqlEditor = ref<{ insert: (text: string) => void }>()
+/** Puts :name at the cursor in the SQL editor. */
+function insertParam(name: string) {
+  sqlEditor.value?.insert(`:${name}`)
 }
 
 // The test credential is kept for this browser tab, per identity service, so testing one API after another does not
 // ask for it again; it goes when the tab is closed.
-const credentialKey = () => `databridge.testCredential.${form.value.authConnectionId}`
+const credentialKey = () => testCredentialKey(form.value.authConnectionId!)
 watch(() => form.value.authConnectionId, () => { testCredential.value = sessionStorage.getItem(credentialKey()) ?? '' }, { immediate: true })
 watch(testCredential, value => {
+  if (!session.account || !session.tenant) return
   if (!form.value.authConnectionId) return
   if (value) sessionStorage.setItem(credentialKey(), value)
   else sessionStorage.removeItem(credentialKey())
@@ -147,21 +144,21 @@ watch(testCredential, value => {
 // the data support group offered when they create an API.
 const readOnly = computed(() => statements.value && !isAdmin.value)
 const visibleGroups = computed(() => modeGroups.filter(group => !(group.modes as readonly string[]).includes('SQL') || isAdmin.value || statements.value))
-let generatedTestParams = '{}'
-
-function fillTestParams(manual = false) {
+// The test parameters follow the declared parameters (added, removed, renamed), keeping the values entered. Input
+// that is not a JSON object is left alone and flagged, for the user to fix.
+const testParamsInvalid = ref(false)
+function syncTestParamsNow(manual = false) {
   if (!parameterized.value) return
-  const template = completeTestParams(form.value.params)!
-  const current = testParams.value === generatedTestParams ? '{}' : testParams.value
-  const completed = completeTestParams(form.value.params, current)
-  if (completed === null) {
-    if (manual) ElMessage.warning('请先将测试参数改为有效的 JSON 对象，当前内容已保留')
+  const synced = syncTestParams(form.value.params, testParams.value)
+  testParamsInvalid.value = synced === null
+  if (synced === null) {
+    if (manual) ElMessage.warning('测试参数不是有效的 JSON 对象，请先修正，当前内容已保留')
     return
   }
-  testParams.value = completed
-  generatedTestParams = template
+  testParams.value = synced
 }
-watch([() => form.value.params, parameterized], () => fillTestParams(), { deep: true, immediate: true })
+watch([() => form.value.params, parameterized], () => syncTestParamsNow(), { deep: true, immediate: true })
+watch(testParams, () => { if (testParamsInvalid.value) testParamsInvalid.value = syncTestParams(form.value.params, testParams.value) === null })
 
 watch(() => form.value.mode, (mode, previous) => {
   if (mode === 'SQL') {
@@ -345,7 +342,7 @@ onMounted(async () => {
       <template v-if="sourced">
         <el-form-item label="数据源" required><el-select v-model="form.datasourceId" placeholder="选择 PostgreSQL 数据源" style="width: 100%"><el-option v-for="source in sources" :key="source.id" :label="source.name" :value="source.id" /></el-select><div v-if="!sources.length" class="field-help">还没有数据源，请先在「连接 → 数据库」中添加。</div></el-form-item>
         <el-form-item label="SELECT SQL" required>
-          <el-input ref="sqlInput" v-model="form.sql" class="mono" type="textarea" :rows="7" :placeholder="form.mode === 'REALTIME' ? 'SELECT id, name FROM customer WHERE id = :id' : 'SELECT id, name FROM product ORDER BY id'" @blur="syncParams" />
+          <SqlEditor ref="sqlEditor" v-model="form.sql" :readonly="readOnly" run-label="执行测试" :placeholder="form.mode === 'REALTIME' ? 'SELECT id, name FROM customer WHERE id = :id' : 'SELECT id, name FROM product ORDER BY id'" @blur="syncParams" @run="test" />
           <div v-if="form.mode === 'REALTIME' && !readOnly && (form.params.some(param => param.name) || identityParams.length)" class="param-chips">
             <span class="muted">插入参数</span>
             <el-button v-for="param in form.params.filter(param => param.name)" :key="param.name" size="small" @click="insertParam(param.name)">:{{ param.name }}</el-button>
@@ -383,12 +380,12 @@ onMounted(async () => {
       <div class="section-heading"><h3>测试</h3><span>无需先保存{{ forwarding ? ' · 星辰测试使用 blocking 模式' : '' }}</span></div>
       <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份凭证"><el-input v-model="testCredential" type="password" clearable autocomplete="off" placeholder="输入身份凭证（不含前缀）" /></el-form-item>
       <template v-if="statements">
-        <el-form-item label="测试 SQL"><el-input v-model="testSql" type="textarea" :autosize="{ minRows: 3, maxRows: 14 }" class="mono" /></el-form-item>
+        <el-form-item label="测试 SQL"><SqlEditor v-model="testSql" :height="140" run-label="执行" @run="test" /></el-form-item>
         <el-form-item label="maxRows（可选）"><el-input-number v-model="testMaxRows" :min="1" :max="form.maxRows" :placeholder="String(Math.min(200, form.maxRows))" /></el-form-item>
       </template>
       <el-form-item v-if="parameterized" label="测试参数（JSON）">
         <el-input v-model="testParams" type="textarea" :autosize="{ minRows: 3, maxRows: 14 }" class="mono" placeholder="{}" />
-        <div class="field-help">已按请求参数生成模板，修改值即可。<el-button link type="primary" @click="fillTestParams(true)">补齐参数模板</el-button></div>
+        <div class="field-help"><span v-if="testParamsInvalid" class="warning-text">不是有效的 JSON 对象，请求参数变化时未能同步。</span><template v-else>随请求参数自动增删，已填写的值保留。</template><el-button link type="primary" @click="syncTestParamsNow(true)">同步测试参数</el-button></div>
       </el-form-item>
       <div class="toolbar">
         <el-button type="primary" plain :loading="testing" @click="test">{{ forwarding ? '测试星辰转发' : sourced ? '执行 SQL 测试' : statements ? '执行 SQL' : '测试身份与权限' }}</el-button>
@@ -398,13 +395,8 @@ onMounted(async () => {
       <el-alert v-if="testError" :title="testError" type="error" :closable="false" show-icon>
         <template v-if="sqlFailure"><div class="mono">{{ sqlFailure.sqlstate }}：{{ sqlFailure.message }}</div><div v-if="sqlFailure.detail">DETAIL：{{ sqlFailure.detail }}</div><div v-if="sqlFailure.hint">HINT：{{ sqlFailure.hint }}</div><div v-if="sqlFailure.position">位置：第 {{ sqlFailure.position }} 个字符</div></template>
       </el-alert>
-      <el-table v-if="result?.columns" :data="result.rows" border size="small" max-height="420" class="result-table">
-        <el-table-column v-for="(column, index) in result.columns" :key="index" min-width="140">
-          <template #header>{{ column.name }} <span class="muted">{{ column.type }}</span></template>
-          <template #default="{ row }">{{ display((row as unknown[])[index]) }}</template>
-        </el-table-column>
-      </el-table>
-      <pre v-else-if="result" class="result">{{ JSON.stringify(result.response ?? result.rows, null, 2) }}</pre>
+      <ResultView v-if="result && (result.rowsJson !== undefined || result.rows)" :rows-json="result.rowsJson ?? JSON.stringify(result.rows)" :columns="result.columns" />
+      <pre v-else-if="result?.response !== undefined" class="result">{{ JSON.stringify(result.response, null, 2) }}</pre>
       <el-collapse v-if="authTrace || requestTrace" v-model="diagnostics">
         <el-collapse-item v-if="authTrace" title="身份服务诊断 · 请求、响应与成功条件" name="auth"><ExternalAuthTrace :trace="authTrace" /></el-collapse-item>
         <el-collapse-item v-if="requestTrace" title="测试请求详情 · 已脱敏" name="request"><TestRequestTrace :trace="requestTrace" :external-auth="form.auth === 'EXTERNAL'" /></el-collapse-item>

@@ -194,6 +194,15 @@ export async function request<T = unknown>(path: string, options: Options = {}):
   }
 }
 
+// Test credentials stay in this browser tab only (sessionStorage), per account, tenant and identity service, so that
+// testing one API after another does not ask again; signing out clears them.
+const CREDENTIAL_PREFIX = 'databridge.testCredential.'
+export const testCredentialKey = (connectionId: number) =>
+  `${CREDENTIAL_PREFIX}${encodeURIComponent(session.account?.username ?? '')}/${session.tenant?.id ?? ''}/${connectionId}`
+export function clearTestCredentials() {
+  for (const key of Object.keys(sessionStorage)) if (key.startsWith(CREDENTIAL_PREFIX)) sessionStorage.removeItem(key)
+}
+
 export const formatTime = (value?: string | null) => value ? new Date(value).toLocaleString() : ''
 export const formatTimeInZone = (value: string, timeZone: string) => new Intl.DateTimeFormat('zh-CN', {
   timeZone, year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',

@@ -504,7 +504,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       const result = await sql.run({ ...draft, tenantId }, body(input.params ?? {}), { tenantCode: c.get('scope')!.code, staffNo: staffOf(draft, identity) },
         emptySqlTrace(), c.req.raw.signal).catch(withDetail)
       return admin(c, { elapsedMs: Math.round(performance.now() - started), queuedMs: result.queuedMs, count: result.rows.length,
-        columns: result.columns, rows: result.rows, truncated: result.truncated, truncatedBy: result.truncatedBy,
+        columns: result.columns, rows: result.rows, rowsJson: stringify(result.rows), truncated: result.truncated, truncatedBy: result.truncatedBy,
         authorization: c.get('authorization'), ...(c.get('externalAuthTrace') ? { externalAuthTrace: c.get('externalAuthTrace') } : {}) })
     }
     if (draft.mode === 'XINGCHEN') {
@@ -513,7 +513,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
         externalAuthTrace: c.get('externalAuthTrace'), authorization: c.get('authorization') })
     }
     const rows = await apis.realtime(draft, body(input.params ?? {}), { truncate: true, identity }).catch(withDetail)
-    return admin(c, { elapsedMs: Math.round(performance.now() - started), count: rows.length, rows,
+    // rowsJson is the result as the API returns it: the admin JSON sends numbers a browser would round as strings.
+    return admin(c, { elapsedMs: Math.round(performance.now() - started), count: rows.length, rows, rowsJson: stringify(rows),
       authorization: c.get('authorization'), ...(c.get('externalAuthTrace') ? { externalAuthTrace: c.get('externalAuthTrace') } : {}) })
   })
   app.get('/admin/apis/:id', c => admin(c, apiView(c, apis.get(tenantOf(c), id(c.req.param('id'))))))

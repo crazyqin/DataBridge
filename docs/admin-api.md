@@ -150,7 +150,7 @@
 | GET | `/admin/apis` | 成员 | 接口列表（不含连接配置） |
 | GET / POST / PUT / DELETE | `/admin/apis[/:id]` | 成员 | 接口配置。`auth` 为 `EXTERNAL` 时必须提供 `authConnectionId`，星辰模式必须提供 `xingchenConnectionId`；不再接受内嵌的身份服务或平台地址。`mode: "SQL"`（自助 SQL）只有租户管理员可以新建、修改、删除，需要 `auth: "EXTERNAL"`、开启的 `accessPolicy` 和 `datasourceId`，可选 `searchPath`；`timeoutSeconds` 1～300（默认 60），`maxRows` 1～10000（默认 1000） |
 | POST | `/admin/apis/:id/enable` / `disable` / `copy` / `sync` | 成员 | 启用、停用、复制（201）、立即同步；自助 SQL 接口需要租户管理员 |
-| POST | `/admin/apis/test` | 成员 | `{api, params}`，测试编辑中的配置；身份凭证放在 `X-DataBridge-Test-Credential`。自助 SQL 接口（租户管理员）的 `params` 为 `{sql, maxRows?}`，返回 `columns`、`rows`、`truncated`、`queuedMs`；SQL 出错时 400 响应带 `error` |
+| POST | `/admin/apis/test` | 成员 | `{api, params}`，测试编辑中的配置；身份凭证放在 `X-DataBridge-Test-Credential`。自助 SQL 接口（租户管理员）的 `params` 为 `{sql, maxRows?}`，返回 `columns`、`rows`、`truncated`、`queuedMs`；SQL 出错时 400 响应带 `error`。实时查询和自助 SQL 的测试结果另含 `rowsJson`：与接口实际返回一致的结果 JSON 文本（`rows` 中浏览器会丢失精度的数字以字符串表示，`rowsJson` 保留原始数字） |
 | GET | `/admin/apis/:id/sync-history` | 成员 | 同步记录（游标分页，`limit` 默认 50，最大 200） |
 | GET | `/admin/apis/:id/rows?search=` | 成员 | 数据行（页码分页，`pageSize` 默认 50，最大 200；另含 `allTotal`） |
 | POST / PUT / DELETE | `/admin/apis/:id/rows[/:key]` | 成员 | 手工数据：新增 `{字段…}`；修改 `{version, data}`；删除 `?version=` |
