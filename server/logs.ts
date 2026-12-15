@@ -31,6 +31,18 @@ function instant(value: string, label: string): string {
   return time.toISOString()
 }
 
+/**
+ * For verifications logged before 2.2.2, which do not record whose identity service it was: the owner of the service
+ * the API uses now (1.11 and 1.12 stored a shared service's details in full). With l the request_log row.
+ */
+export const LEGACY_OWNER = `(SELECT c.tenant_id FROM api p JOIN connection c ON c.id = p.auth_connection_id WHERE p.id = l.api_id)`
+
+/** A logged verification with its owner: as recorded, else as LEGACY_OWNER finds it, else unknown. */
+export function withOwner(detail: string, legacyOwner: number | null): ExternalAuthTrace {
+  const trace = parse(detail) as unknown as ExternalAuthTrace
+  return trace.ownerTenantId === undefined && legacyOwner !== null ? { ...trace, ownerTenantId: legacyOwner } : trace
+}
+
 export class Logs {
   private readonly db: Db
 
@@ -102,21 +114,21 @@ export class Logs {
 
   externalAuthDetail(view: LogView, logId: number): ExternalAuthTrace {
     const scope = this.scope(view, 'l.tenant_id')
-    const row = this.db.prepare(`SELECT a.detail FROM request_auth_log a JOIN request_log l ON l.id = a.log_id
-      WHERE a.log_id = ? AND ${scope.sql}`).get(logId, ...scope.args) as { detail: string } | undefined
+    const row = this.db.prepare(`SELECT a.detail, ${LEGACY_OWNER} AS legacyOwner FROM request_auth_log a JOIN request_log l ON l.id = a.log_id
+      WHERE a.log_id = ? AND ${scope.sql}`).get(logId, ...scope.args) as { detail: string; legacyOwner: number | null } | undefined
     if (!row) throw notFound('该日志没有外部身份验证详情')
-    return parse(row.detail) as unknown as ExternalAuthTrace
+    return withOwner(row.detail, row.legacyOwner)
   }
 
   detail(view: LogView, logId: number) {
     const scope = this.scope(view, 'l.tenant_id')
-    const row = this.db.prepare(`SELECT d.detail AS request, a.detail AS externalAuth FROM request_log l
+    const row = this.db.prepare(`SELECT d.detail AS request, a.detail AS externalAuth, ${LEGACY_OWNER} AS legacyOwner FROM request_log l
       LEFT JOIN request_detail_log d ON d.log_id = l.id LEFT JOIN request_auth_log a ON a.log_id = l.id
       WHERE l.id = ? AND ${scope.sql}`)
-      .get(logId, ...scope.args) as { request: string | null; externalAuth: string | null } | undefined
+      .get(logId, ...scope.args) as { request: string | null; externalAuth: string | null; legacyOwner: number | null } | undefined
     if (!row) throw notFound('调用日志不存在')
     return { request: row.request ? parse(row.request) as unknown as CallRequestTrace : null,
-      externalAuth: row.externalAuth ? parse(row.externalAuth) as unknown as ExternalAuthTrace : null }
+      externalAuth: row.externalAuth ? withOwner(row.externalAuth, row.legacyOwner) : null }
   }
 
   prune(retentionDays: number) {

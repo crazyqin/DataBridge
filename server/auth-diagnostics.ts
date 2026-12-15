@@ -13,6 +13,12 @@ export interface ExternalAuthTrace {
   request: { method: string; url: string; headers: Record<string, string>; body: string | null; truncated: boolean } | null
   response: { status: number; statusText: string; headers: Record<string, string>; body: string | null; truncated: boolean } | null
   checks: { path: string; expected: Json; actual: Json | null; exists: boolean; matched: boolean }[]
+  /**
+   * Call logs only: the tenant that owned the identity service, and the connection, when the call was made. Who may
+   * read the details follows from it, whatever happens to the connection or its sharing later. Absent before 2.2.2.
+   */
+  ownerTenantId?: number
+  connectionId?: number
 }
 
 /**
@@ -26,6 +32,22 @@ export function outcomeOnly(trace: ExternalAuthTrace, detail = '身份服务由�
 
 /** For tenant members, who may use an identity service but not see its address, headers or responses. */
 export const MEMBER_OUTCOME = '身份服务的请求和响应详情只有租户管理员可以查看'
+const SHARED_LOG_OUTCOME = '身份服务由其他租户共享，请求和响应详情只有平台管理员可以查看'
+
+export interface LogReader { tenantId: number; role: 'ADMIN' | 'MEMBER'; platformAdmin: boolean }
+
+/**
+ * A logged verification as a reader may see it. Platform administrators see the details. Tenant administrators see
+ * those of their tenant's own identity service, and the outcome of one another tenant shares; members see the
+ * outcome only. Calls logged before 2.2.2 carry no owner: through a shared service they were stored as the outcome
+ * only, so treating them as the tenant's own shows no more than was kept.
+ */
+export function logTraceFor(trace: ExternalAuthTrace, reader: LogReader): ExternalAuthTrace {
+  if (reader.platformAdmin) return trace
+  if (reader.role !== 'ADMIN') return outcomeOnly(trace, MEMBER_OUTCOME)
+  if (trace.ownerTenantId !== undefined && trace.ownerTenantId !== reader.tenantId) return outcomeOnly(trace, SHARED_LOG_OUTCOME)
+  return trace
+}
 
 export const AUTH_PREVIEW_BYTES = 8192
 const REDACTED = '[REDACTED]'

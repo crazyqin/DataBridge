@@ -7,6 +7,8 @@ import { parentPort, workerData } from 'node:worker_threads'
 import { decrypt } from './config.ts'
 import { archiveFiles } from './export-archive.ts'
 import { parse, stringify } from './json.ts'
+import { logTraceFor } from './auth-diagnostics.ts'
+import { LEGACY_OWNER, withOwner } from './logs.ts'
 
 /** tenantId null exports everything; a number exports only that tenant's own data. */
 interface Input { dbFile: string; directory: string; secretKey: Uint8Array; timezone: string; logRetentionDays: number; filename: string; tenantId: number | null }
@@ -74,9 +76,8 @@ const BY_PARENT: Record<string, string> = {
   sync_log: 'api_id IN (SELECT id FROM api)',
   api_project: 'api_id IN (SELECT id FROM api) AND project_id IN (SELECT id FROM project)',
   api_key_access: 'key_id IN (SELECT id FROM api_key) AND api_id IN (SELECT id FROM api)',
-  // Calls through another tenant's shared identity service: its address, headers and responses stay out.
-  request_auth_log: `log_id IN (SELECT l.id FROM request_log l LEFT JOIN api a ON a.id = l.api_id
-    WHERE a.auth_connection_id IS NULL OR a.auth_connection_id IN (SELECT id FROM connection))`,
+  // Kept for the tenant's calls; those through another tenant's shared service are reduced below (keepTenant).
+  request_auth_log: 'log_id IN (SELECT id FROM request_log)',
   request_detail_log: 'log_id IN (SELECT id FROM request_log)',
   admin: 'username IN (SELECT username FROM tenant_member)',
   // Platform settings; the database limits name other tenants' servers.
@@ -102,6 +103,16 @@ function keepTenant(file: string, tenantId: number) {
     for (const trigger of triggers) db.exec(`DROP TRIGGER ${quote(trigger.name)}`)
     const tables = (db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[]).map(row => row.name)
     const columns = (table: string) => (db.prepare(`PRAGMA table_info(${quote(table)})`).all() as { name: string }[]).map(column => column.name)
+    // The tenant's administrators export it: identity service details as they may read them (logTraceFor), so a
+    // shared service of another tenant leaves only the outcome of each call. Worked out before other tenants' rows
+    // (and with them the shared service's connection, which older logs need for their owner) are deleted.
+    const update = db.prepare('UPDATE request_auth_log SET detail = ? WHERE log_id = ?')
+    for (const row of db.prepare(`SELECT a.log_id AS id, a.detail, ${LEGACY_OWNER} AS legacyOwner FROM request_auth_log a
+      JOIN request_log l ON l.id = a.log_id WHERE l.tenant_id = ?`).all(tenantId) as { id: number; detail: string; legacyOwner: number | null }[]) {
+      const trace = withOwner(row.detail, row.legacyOwner)
+      const visible = logTraceFor(trace, { tenantId, role: 'ADMIN', platformAdmin: false })
+      if (visible !== trace) update.run(stringify(visible), row.id)
+    }
     db.prepare('DELETE FROM tenant WHERE id != ?').run(tenantId)
     // NULL tenants (unmatched calls, platform records) are not this tenant's either.
     for (const table of tables.filter(name => name !== 'tenant' && columns(name).includes('tenant_id'))) {

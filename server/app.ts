@@ -21,7 +21,7 @@ import { emptySqlTrace, SqlRunner } from './sql-api.ts'
 import type { QueryIdentity } from './external-auth.ts'
 import type { Sources } from './sources.ts'
 import { ExternalAuth, TEST_CREDENTIAL_HEADER, validateExternalAuth } from './external-auth.ts'
-import { MEMBER_OUTCOME, outcomeOnly, type ExternalAuthTrace } from './auth-diagnostics.ts'
+import { logTraceFor, MEMBER_OUTCOME, outcomeOnly, type ExternalAuthTrace } from './auth-diagnostics.ts'
 import { Xingchen } from './xingchen.ts'
 import { DataSkill } from './dataskill.ts'
 import { callDiagnostics, dataPreview, withoutStatement } from './request-diagnostics.ts'
@@ -576,19 +576,15 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   const logView = (c: Ctx): LogView => ({ tenantId: tenantOf(c), unrouted: c.get('scope')!.platformAdmin && tenantOf(c) === DEFAULT_TENANT })
   app.get('/admin/logs', c => admin(c, logs.list(logView(c), c.req.query())))
   app.get('/admin/logs/stats', c => admin(c, logs.stats(logView(c))))
-  // Tenant members see how a call went; the identity service's requests and responses, the statements of SQL APIs and
-  // the database's messages about them are for tenant administrators. (A shared service of another tenant was already
-  // recorded as its outcome only.)
-  const memberView = (c: Ctx) => c.get('scope')!.role !== 'ADMIN'
-  app.get('/admin/logs/:id/external-auth', c => {
-    const trace = logs.externalAuthDetail(logView(c), id(c.req.param('id')))
-    return admin(c, memberView(c) ? outcomeOnly(trace, MEMBER_OUTCOME) : trace)
-  })
+  // Tenant members see how a call went; the statements of SQL APIs and the database's messages about them are for
+  // tenant administrators, and identity service details for those who may see the service (logTraceFor).
+  const logReader = (c: Ctx) => { const scope = c.get('scope')!; return { tenantId: scope.tenantId, role: scope.role, platformAdmin: scope.platformAdmin } }
+  app.get('/admin/logs/:id/external-auth', c => admin(c, logTraceFor(logs.externalAuthDetail(logView(c), id(c.req.param('id'))), logReader(c))))
   app.get('/admin/logs/:id/details', c => {
     const detail = logs.detail(logView(c), id(c.req.param('id')))
-    if (!memberView(c)) return admin(c, detail)
-    return admin(c, { request: detail.request && withoutStatement(detail.request),
-      externalAuth: detail.externalAuth && outcomeOnly(detail.externalAuth, MEMBER_OUTCOME) })
+    const reader = logReader(c)
+    return admin(c, { request: detail.request && reader.role !== 'ADMIN' ? withoutStatement(detail.request) : detail.request,
+      externalAuth: detail.externalAuth && logTraceFor(detail.externalAuth, reader) })
   })
 
   // ---- open API ----
@@ -666,11 +662,14 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       if (api.auth === 'API_KEY') auth.authorizeKey(c.req.header('X-API-Key'), api.id)
       if (!userAgentAllowed(api.userAgents, c.req.header('User-Agent'))) throw forbidden('User-Agent 不被允许')
       if (api.auth === 'EXTERNAL') diagnostic.stage('identity')
+      // The service's owner at the time of the call is stored with the details, which readers then see by logTraceFor.
+      // Another tenant's shared service is logged with every secret redacted (as in tests): its details are for
+      // platform administrators, who look after shared services; the tenant's own keeps the original values.
+      const owner = api.authConnectionId === null ? api.tenantId : apis.connections.owner(api.authConnectionId) ?? api.tenantId
       const identity = api.auth === 'EXTERNAL'
         ? await externalAuth.verify(apis.identityConfig(api), api.externalAuth ? c.req.header(api.externalAuth.inputHeader) : undefined,
-          // Stored with the tenant's call log: another tenant's shared service is recorded by its outcome only.
-          trace => { externalAuthTrace = api.authConnectionId !== null && apis.connections.owner(api.authConnectionId) !== api.tenantId ? outcomeOnly(trace) : trace },
-          { redact: 'credentials', tenantId: api.tenantId }) : undefined
+          trace => { externalAuthTrace = { ...trace, ownerTenantId: owner, ...(api.authConnectionId === null ? {} : { connectionId: api.authConnectionId }) } },
+          { redact: owner === api.tenantId ? 'credentials' : true, tenantId: api.tenantId }) : undefined
       if (api.auth === 'EXTERNAL') {
         diagnostic.stage('authorization')
         apis.directory.authorize(api.tenantId, api.accessPolicy, identity, api.version, value => { diagnostic.trace.authorization = value })

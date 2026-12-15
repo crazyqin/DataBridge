@@ -11,6 +11,7 @@ import { Auth } from '../server/auth.ts'
 import { loadConfig } from '../server/config.ts'
 import { openDb } from '../server/db.ts'
 import { Logs } from '../server/logs.ts'
+import { logTraceFor } from '../server/auth-diagnostics.ts'
 import { Sources } from '../server/sources.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
 
@@ -57,7 +58,7 @@ test('a tenant whose identity service is slow uses up only its own verification 
   }
 })
 
-test('calls through another tenant\'s shared identity service log the outcome only', async () => {
+test('calls through another tenant\'s shared identity service log redacted details that only platform administrators read', async () => {
   const verifier = createServer((_request, response) => response.writeHead(200, { 'Content-Type': 'application/json', 'X-Upstream': 'private-marker' })
     .end('{"active":true,"secret_profile":"private-marker"}'))
   await new Promise<void>(resolve => verifier.listen(0, '127.0.0.1', resolve))
@@ -81,11 +82,19 @@ test('calls through another tenant\'s shared identity service log the outcome on
     }
     const view = { tenantId: sales.id, unrouted: false }
     const [ownCall, sharedCall] = logs.list(view, {}).items
+    // Stored with its details, the owner at the time and secrets redacted; readers get what logTraceFor allows.
     const sharedTrace = logs.detail(view, sharedCall.id).externalAuth!
-    assert.equal(sharedTrace.ok, true)
-    assert.ok(!JSON.stringify(sharedTrace).includes('private'), JSON.stringify(sharedTrace))
-    // The tenant's own service keeps its full diagnostics.
-    assert.ok(JSON.stringify(logs.detail(view, ownCall.id).externalAuth).includes('private-marker'))
+    assert.deepEqual([sharedTrace.ok, sharedTrace.ownerTenantId, sharedTrace.redacted], [true, DEFAULT_TENANT, true])
+    assert.ok(JSON.stringify(sharedTrace).includes('private-path'))
+    assert.ok(!JSON.stringify(sharedTrace).includes('caller-token'))
+    assert.equal((sharedTrace.response!.body ?? '').includes('"secret_profile": "[REDACTED]"'), true, sharedTrace.response!.body!)
+    const reader = (role: 'ADMIN' | 'MEMBER', platformAdmin = false) => ({ tenantId: sales.id, role, platformAdmin })
+    assert.ok(logTraceFor(sharedTrace, reader('ADMIN', true)).request)
+    for (const role of ['ADMIN', 'MEMBER'] as const) assert.ok(!JSON.stringify(logTraceFor(sharedTrace, reader(role))).includes('private'))
+    // The tenant's own service keeps its full diagnostics for its administrators.
+    const ownTrace = logs.detail(view, ownCall.id).externalAuth!
+    assert.ok(JSON.stringify(logTraceFor(ownTrace, reader('ADMIN'))).includes('private-marker'))
+    assert.ok(!JSON.stringify(logTraceFor(ownTrace, reader('MEMBER'))).includes('private'))
   } finally {
     apis.stopSchedules(); await apis.close(); await sources.closeAll(); db.close()
     verifier.close(); rmSync(dir, { recursive: true, force: true })
