@@ -24,7 +24,7 @@ function selectParameter(mapping: XingchenConfig['inputMappings'][number], param
   <el-form-item label="public_key">
     <el-input v-model="config.publicKey" type="textarea" :rows="3" placeholder="04 开头的 130 位十六进制 SM2 公钥" />
   </el-form-item>
-  <el-form-item label="工号身份参数">
+  <el-form-item label="工号身份参数" data-check="staff-code">
     <el-select v-model="config.staffCodeBinding" placeholder="选择已验证的工号">
       <el-option v-for="binding in bindings.filter(item => item.type === 'string')" :key="binding.name" :value="binding.name" :label="binding.name" />
     </el-select>

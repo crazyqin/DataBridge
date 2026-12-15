@@ -68,10 +68,14 @@ defineExpose({ insert })
 async function format() {
   if (!view || formatting.value) return
   formatting.value = true
+  // The formatter may still be loading: text typed meanwhile must not be replaced by the layout of what was there
+  // before. Documents are immutable, so any edit gives a new one.
+  const before = view.state.doc
   try {
-    const result = await formatSql(view.state.doc.toString())
+    const result = await formatSql(before.toString())
+    if (!view || view.state.doc !== before) return ElMessage.info('SQL 在格式化期间被修改，已保留最新内容，未应用格式化')
     if ('error' in result) return ElMessage.warning(result.error)
-    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: result.text } })
+    view.dispatch({ changes: { from: 0, to: before.length, insert: result.text } })
   } finally {
     formatting.value = false
   }
