@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { computed, onMounted, ref, watch } from 'vue'
-import { confirm, defaultAccessPolicy, defaultXingchen, display, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type SqlFailure } from '../api'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { confirm, defaultAccessPolicy, defaultXingchen, display, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure } from '../api'
 import XingchenForm from './XingchenForm.vue'
 import FieldTable from './FieldTable.vue'
 import ConnectionEditor from './ConnectionEditor.vue'
@@ -9,6 +9,7 @@ import ExternalAuthTrace from './ExternalAuthTrace.vue'
 import TestRequestTrace from './TestRequestTrace.vue'
 import type { RequestTrace } from '../request-trace'
 import { completeTestParams } from '../test-params'
+import { sqlParams } from '../sql-params'
 import SyncHistoryDialog from './SyncHistoryDialog.vue'
 import ProjectEditor from './ProjectEditor.vue'
 import AccessPolicyForm from './AccessPolicyForm.vue'
@@ -103,6 +104,45 @@ const forwarding = computed(() => form.value.mode === 'XINGCHEN')
 const parameterized = computed(() => form.value.mode === 'REALTIME' || forwarding.value)
 // SQL APIs run the statement each call brings, as the data source's account.
 const statements = computed(() => form.value.mode === 'SQL')
+
+// Realtime parameters follow the SQL: names it uses are added (text, required) when the SQL box is left, and those
+// added that way go again when the SQL stops using them. A parameter the user changed or added stays, marked unused.
+const autoParams = new Set<string>()
+const identityParams = computed(() => form.value.auth === 'EXTERNAL' ? selectedAuth.value?.bindings.map(binding => binding.name) ?? [] : [])
+const sqlNames = computed(() => form.value.mode === 'REALTIME' ? sqlParams(form.value.sql ?? '') : [])
+const unusedParams = computed(() => form.value.mode === 'REALTIME' ? form.value.params.map(param => param.name).filter(name => name && !sqlNames.value.includes(name)) : [])
+function syncParams() {
+  if (form.value.mode !== 'REALTIME') return
+  const used = sqlNames.value.filter(name => !identityParams.value.includes(name) && !name.startsWith('_auth_'))
+  const untouched = (param: Field) => autoParams.has(param.name) && param.type === 'string' && param.required
+  form.value.params = form.value.params.filter(param => used.includes(param.name) || !untouched(param))
+  for (const name of used.filter(name => !form.value.params.some(param => param.name === name))) {
+    form.value.params.push({ name, type: 'string', required: true })
+    autoParams.add(name)
+  }
+}
+const sqlInput = ref<{ textarea?: HTMLTextAreaElement }>()
+/** Puts :name where the cursor was in the SQL box. */
+async function insertParam(name: string) {
+  const sql = form.value.sql ?? '', box = sqlInput.value?.textarea
+  const start = box?.selectionStart ?? sql.length, end = box?.selectionEnd ?? start
+  // Kept apart from a word or parameter right before it, which would otherwise run into it.
+  const text = (/[A-Za-z0-9_]$/.test(sql.slice(0, start)) ? ' ' : '') + `:${name}`
+  form.value.sql = sql.slice(0, start) + text + sql.slice(end)
+  await nextTick()
+  box?.focus()
+  box?.setSelectionRange(start + text.length, start + text.length)
+}
+
+// The test credential is kept for this browser tab, per identity service, so testing one API after another does not
+// ask for it again; it goes when the tab is closed.
+const credentialKey = () => `databridge.testCredential.${form.value.authConnectionId}`
+watch(() => form.value.authConnectionId, () => { testCredential.value = sessionStorage.getItem(credentialKey()) ?? '' }, { immediate: true })
+watch(testCredential, value => {
+  if (!form.value.authConnectionId) return
+  if (value) sessionStorage.setItem(credentialKey(), value)
+  else sessionStorage.removeItem(credentialKey())
+})
 // Only tenant administrators configure SQL APIs (the server checks too); members see one read-only and do not get
 // the data support group offered when they create an API.
 const readOnly = computed(() => statements.value && !isAdmin.value)
@@ -191,6 +231,7 @@ async function confirmDataChanges(next: Api): Promise<boolean> {
 
 async function save() {
   if (saving.value) return
+  syncParams()
   fillCode()
   let body: Api
   try { body = payload() } catch (error) { ElMessage.error((error as Error).message); return }
@@ -229,6 +270,8 @@ async function test() {
   requestTrace.value = undefined
   testError.value = ''
   sqlFailure.value = undefined
+  syncParams()
+  await nextTick() // the test parameter template follows the parameters
   let api: Api
   const params = statements.value ? JSON.stringify({ sql: testSql.value, ...(testMaxRows.value ? { maxRows: testMaxRows.value } : {}) })
     : parameterized.value ? testParams.value.trim() || '{}' : '{}'
@@ -274,7 +317,7 @@ onMounted(async () => {
   </div>
   <el-alert v-if="readOnly" title="自助 SQL 接口由租户管理员配置，这里只能查看。" type="info" :closable="false" style="margin-bottom: 16px" />
   <el-form class="api-editor" label-position="top" :disabled="readOnly" @submit.prevent="save">
-    <section class="editor-section">
+    <section class="editor-section" style="order: 1">
       <div class="section-heading"><h3>基本信息</h3></div>
       <div v-for="group in visibleGroups" :key="group.label" class="mode-group">
         <div class="mode-group-head"><strong>{{ group.label }}</strong><span>{{ group.description }}</span></div>
@@ -286,24 +329,12 @@ onMounted(async () => {
       </div>
       <div class="form-grid" style="margin-top: 24px">
         <el-form-item label="接口名称" required><el-input v-model="form.name" placeholder="如：通讯录查询" /></el-form-item>
-        <el-form-item label="接口路径" required><el-input v-model="pathRest" placeholder="contacts" @blur="fillCode"><template #prepend>{{ prefix }}</template></el-input></el-form-item>
+        <el-form-item label="接口路径" required><el-input v-model="pathRest" placeholder="contacts" @blur="fillCode"><template #prepend>{{ prefix }}</template></el-input><div class="field-help">{{ form.method }} 调用{{ statements || forwarding ? '' : '，可在「更多设置」中修改' }}</div></el-form-item>
       </div>
-      <el-form-item label="调用方式"><el-radio-group v-model="form.method" :disabled="statements"><el-radio-button value="GET">GET · 查询参数</el-radio-button><el-radio-button value="POST">POST · JSON 请求体</el-radio-button></el-radio-group><div v-if="statements" class="field-help">自助 SQL 接口固定使用 POST，SQL 放在 JSON 请求体中。</div></el-form-item>
     </section>
 
-    <section class="editor-section">
-      <div class="section-heading"><h3>谁可以调用</h3></div>
-      <el-form-item>
-        <el-radio-group v-model="form.auth"><el-radio value="EXTERNAL">外部身份验证</el-radio><el-radio value="API_KEY" :disabled="forwarding || statements">API Key</el-radio><el-radio value="PUBLIC" :disabled="forwarding || statements">公开访问</el-radio></el-radio-group>
-      </el-form-item>
-      <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份服务" required>
-        <div class="connection-picker">
-          <el-select v-model="form.authConnectionId" filterable placeholder="选择已配置的身份服务"><el-option v-for="connection in authConnections" :key="connection.id" :label="connectionLabel(connection)" :value="connection.id" /></el-select>
-          <el-button v-if="isAdmin" @click="connectionEditor = { kind: 'EXTERNAL_AUTH' }">新建</el-button>
-          <el-button v-if="selectedAuth && canEdit(selectedAuth)" text @click="connectionEditor = { kind: 'EXTERNAL_AUTH', id: selectedAuth.id }">编辑</el-button>
-        </div>
-        <div v-if="selectedAuth" class="field-help">调用者通过 {{ selectedAuth.inputHeader }} 提供凭证 · 可使用 {{ selectedAuth.bindings.length }} 个身份字段</div>
-      </el-form-item>
+    <section class="editor-section" style="order: 2">
+      <div class="section-heading"><h3>{{ MODE_LABELS[form.mode] }}</h3></div>
       <el-form-item v-if="forwarding" label="星辰平台" required>
         <div class="connection-picker">
           <el-select v-model="form.xingchenConnectionId" filterable placeholder="选择已配置的星辰平台"><el-option v-for="connection in platforms" :key="connection.id" :label="connectionLabel(connection)" :value="connection.id" /></el-select>
@@ -311,17 +342,18 @@ onMounted(async () => {
           <el-button v-if="selectedPlatform && canEdit(selectedPlatform)" text @click="connectionEditor = { kind: 'XINGCHEN', id: selectedPlatform.id }">编辑</el-button>
         </div>
       </el-form-item>
-      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :fixed-binding="forwarding ? form.xingchen?.staffCodeBinding : undefined" :required="statements" :readonly="readOnly" />
-      <el-alert v-if="form.auth === 'API_KEY'" title="保存后在「调用密钥」中为 Key 授权此接口，调用方在 X-API-Key 请求头中携带 Key。" type="info" :closable="false" />
-      <el-alert v-if="form.auth === 'PUBLIC'" title="启用后，任何能访问此地址的调用方都可以获取数据。" type="warning" :closable="false" />
-    </section>
-
-    <section class="editor-section">
-      <div class="section-heading"><h3>{{ MODE_LABELS[form.mode] }}</h3></div>
       <template v-if="sourced">
         <el-form-item label="数据源" required><el-select v-model="form.datasourceId" placeholder="选择 PostgreSQL 数据源" style="width: 100%"><el-option v-for="source in sources" :key="source.id" :label="source.name" :value="source.id" /></el-select><div v-if="!sources.length" class="field-help">还没有数据源，请先在「连接 → 数据库」中添加。</div></el-form-item>
-        <el-form-item label="SELECT SQL" required><el-input v-model="form.sql" class="mono" type="textarea" :rows="7" :placeholder="form.mode === 'REALTIME' ? 'SELECT id, name FROM customer WHERE id = :id' : 'SELECT id, name FROM product ORDER BY id'" /></el-form-item>
-        <div v-if="form.mode === 'REALTIME' && form.auth === 'EXTERNAL' && selectedAuth?.bindings.length" class="identity-hint"><strong>可用身份参数</strong><div class="tag-list"><code v-for="binding in selectedAuth.bindings" :key="binding.name">:{{ binding.name }}</code></div><p class="muted">直接在 SQL 中引用，调用者不能覆盖。</p></div>
+        <el-form-item label="SELECT SQL" required>
+          <el-input ref="sqlInput" v-model="form.sql" class="mono" type="textarea" :rows="7" :placeholder="form.mode === 'REALTIME' ? 'SELECT id, name FROM customer WHERE id = :id' : 'SELECT id, name FROM product ORDER BY id'" @blur="syncParams" />
+          <div v-if="form.mode === 'REALTIME' && !readOnly && (form.params.some(param => param.name) || identityParams.length)" class="param-chips">
+            <span class="muted">插入参数</span>
+            <el-button v-for="param in form.params.filter(param => param.name)" :key="param.name" size="small" @click="insertParam(param.name)">:{{ param.name }}</el-button>
+            <el-tooltip v-for="name in identityParams" :key="name" content="身份参数：由身份服务提供，调用者不能覆盖" placement="top">
+              <el-button size="small" type="primary" plain @click="insertParam(name)">:{{ name }}</el-button>
+            </el-tooltip>
+          </div>
+        </el-form-item>
       </template>
       <template v-if="statements">
         <el-form-item label="数据源" required><el-select v-model="form.datasourceId" placeholder="选择 PostgreSQL 数据源" style="width: 100%"><el-option v-for="source in sources" :key="source.id" :label="`${source.name}（${source.username}@${source.database}）`" :value="source.id" /></el-select>
@@ -329,7 +361,7 @@ onMounted(async () => {
         <el-form-item label="默认 search_path（可选）"><el-input v-model="form.searchPath" class="mono" placeholder="如 dw, public；留空使用账号默认值" /></el-form-item>
         <div class="identity-hint"><strong>调用方式</strong><p class="muted">POST JSON 请求体 <code>{"sql": "SELECT …", "maxRows": 200}</code>。只接受一条 SELECT、WITH、VALUES、TABLE、SHOW 或 EXPLAIN 语句，在只读事务中执行；每次调用使用独立的数据库连接。<code>maxRows</code> 默认 200，不能超过「最大行数」，超出时截断。SQL 出错时返回数据库的原始错误。</p></div>
       </template>
-      <el-form-item v-if="parameterized" label="请求参数"><FieldTable v-model="form.params" add-label="添加参数" /><div v-if="!forwarding" class="field-help">SQL 中用 :参数名 引用。</div></el-form-item>
+      <el-form-item v-if="parameterized" label="请求参数"><FieldTable v-model="form.params" add-label="添加参数" :unused="unusedParams" /><div v-if="!forwarding" class="field-help">写完 SQL 后自动按 :参数名 添加（文本、必填），按需修改类型；也可以先在这里添加，再点上方按钮插入 SQL。</div></el-form-item>
       <XingchenForm v-if="forwarding && form.xingchen" v-model="form.xingchen" :params="form.params" :bindings="selectedAuth?.bindings ?? []" />
       <template v-if="!parameterized && !statements">
         <el-form-item :label="form.mode === 'MANUAL' ? '数据字段' : '需要类型转换的字段（可选）'"><FieldTable v-model="form.fields" /></el-form-item>
@@ -347,7 +379,7 @@ onMounted(async () => {
       </template>
     </section>
 
-    <section v-if="!readOnly && (sourced || forwarding || form.auth === 'EXTERNAL')" class="editor-section">
+    <section v-if="!readOnly && (sourced || forwarding || form.auth === 'EXTERNAL')" class="editor-section" :style="{ order: form.mode === 'MANUAL' ? 5 : 3 }">
       <div class="section-heading"><h3>测试</h3><span>无需先保存{{ forwarding ? ' · 星辰测试使用 blocking 模式' : '' }}</span></div>
       <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份凭证"><el-input v-model="testCredential" type="password" clearable autocomplete="off" placeholder="输入身份凭证（不含前缀）" /></el-form-item>
       <template v-if="statements">
@@ -378,9 +410,28 @@ onMounted(async () => {
         <el-collapse-item v-if="requestTrace" title="测试请求详情 · 已脱敏" name="request"><TestRequestTrace :trace="requestTrace" :external-auth="form.auth === 'EXTERNAL'" /></el-collapse-item>
       </el-collapse>
     </section>
-    <div v-if="form.mode === 'MANUAL'" class="info-strip">保存后在「数据维护」中录入数据，再启用接口。</div>
 
-    <el-collapse class="advanced-panel"><el-collapse-item title="更多设置 · 编码、项目、超时与 User-Agent" name="advanced">
+    <section class="editor-section" style="order: 4">
+      <div class="section-heading"><h3>谁可以调用</h3></div>
+      <el-form-item>
+        <el-radio-group v-model="form.auth"><el-radio value="EXTERNAL">外部身份验证</el-radio><el-radio value="API_KEY" :disabled="forwarding || statements">API Key</el-radio><el-radio value="PUBLIC" :disabled="forwarding || statements">公开访问</el-radio></el-radio-group>
+      </el-form-item>
+      <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份服务" required>
+        <div class="connection-picker">
+          <el-select v-model="form.authConnectionId" filterable placeholder="选择已配置的身份服务"><el-option v-for="connection in authConnections" :key="connection.id" :label="connectionLabel(connection)" :value="connection.id" /></el-select>
+          <el-button v-if="isAdmin" @click="connectionEditor = { kind: 'EXTERNAL_AUTH' }">新建</el-button>
+          <el-button v-if="selectedAuth && canEdit(selectedAuth)" text @click="connectionEditor = { kind: 'EXTERNAL_AUTH', id: selectedAuth.id }">编辑</el-button>
+        </div>
+        <div v-if="selectedAuth" class="field-help">调用者通过 {{ selectedAuth.inputHeader }} 提供凭证 · 可使用 {{ selectedAuth.bindings.length }} 个身份字段</div>
+      </el-form-item>
+      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :fixed-binding="forwarding ? form.xingchen?.staffCodeBinding : undefined" :required="statements" :readonly="readOnly" />
+      <el-alert v-if="form.auth === 'API_KEY'" title="保存后在「调用密钥」中为 Key 授权此接口，调用方在 X-API-Key 请求头中携带 Key。" type="info" :closable="false" />
+      <el-alert v-if="form.auth === 'PUBLIC'" title="启用后，任何能访问此地址的调用方都可以获取数据。" type="warning" :closable="false" />
+    </section>
+    <div v-if="form.mode === 'MANUAL'" class="info-strip" style="order: 6">保存后在「数据维护」中录入数据，再启用接口。</div>
+
+    <el-collapse class="advanced-panel" style="order: 7"><el-collapse-item title="更多设置 · 调用方式、编码、项目、超时与 User-Agent" name="advanced">
+      <el-form-item v-if="!statements && !forwarding" label="调用方式"><el-radio-group v-model="form.method"><el-radio-button value="GET">GET · 查询参数</el-radio-button><el-radio-button value="POST">POST · JSON 请求体</el-radio-button></el-radio-group></el-form-item>
       <div class="form-grid">
         <el-form-item label="接口编码（英文）"><el-input v-model="form.code" maxlength="100" placeholder="留空按接口路径自动生成" /><div class="field-help">以字母开头，可含字母、数字和下划线；不影响调用地址。</div></el-form-item>
         <el-form-item label="所属项目">
@@ -397,7 +448,7 @@ onMounted(async () => {
       <el-form-item label="允许的 User-Agent"><el-input v-model="lists.userAgents" type="textarea" :rows="2" placeholder="留空不限制；每行一条，末尾 * 表示前缀匹配" /></el-form-item>
     </el-collapse-item></el-collapse>
 
-    <div v-if="!readOnly" class="editor-footer"><div><el-switch v-model="form.enabled" active-text="启用接口" /><span class="muted">{{ form.enabled ? '保存后立即可调用' : '保存为草稿，暂不对外提供服务' }}</span></div><el-button type="primary" native-type="submit" :loading="saving">{{ form.enabled ? '保存并启用' : '保存草稿' }}</el-button></div>
+    <div v-if="!readOnly" class="editor-footer" style="order: 8"><div><el-switch v-model="form.enabled" active-text="启用接口" /><span class="muted">{{ form.enabled ? '保存后立即可调用' : '保存为草稿，暂不对外提供服务' }}</span></div><el-button type="primary" native-type="submit" :loading="saving">{{ form.enabled ? '保存并启用' : '保存草稿' }}</el-button></div>
   </el-form>
   <ConnectionEditor v-if="connectionEditor" :key="`${connectionEditor.kind}-${connectionEditor.id}`" :id="connectionEditor.id" :kind="connectionEditor.kind" @close="connectionEditor = undefined" @saved="connectionSaved" />
   <SyncHistoryDialog v-if="showHistory && saved?.id" :api="saved" @close="showHistory = false" />

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { FIELD_TYPES, FIELD_TYPE_LABELS, type Field } from '../api'
 
-defineProps<{ addLabel?: string }>()
+/** unused: names to mark as not used where they should be, such as parameters missing from the SQL. */
+defineProps<{ addLabel?: string; unused?: string[] }>()
 const fields = defineModel<Field[]>({ required: true })
 </script>
 
@@ -9,7 +10,7 @@ const fields = defineModel<Field[]>({ required: true })
   <div style="width: 100%">
     <el-table :data="fields" size="small" class="field-table" empty-text="暂无，点击下方添加">
       <el-table-column label="字段名">
-        <template #default="{ row }"><el-input v-model="row.name" /></template>
+        <template #default="{ row }"><el-input v-model="row.name"><template #suffix><el-tag v-if="unused?.includes(row.name)" size="small" type="warning">SQL 中未使用</el-tag></template></el-input></template>
       </el-table-column>
       <el-table-column label="类型" width="150">
         <template #default="{ row }">

@@ -172,7 +172,10 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .setup-state .ui-icon { width: 13px; height: 13px; transition: transform .16s; }
 .setup-card:hover .setup-state .ui-icon { transform: translateX(3px); }
 .method-badge { display: inline-block; color: #496bb0; background: #eff4ff; border: 1px solid #dce6fb; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 650; margin-right: 6px; line-height: 1.5; letter-spacing: .2px; }
-.api-editor { max-width: 1200px; margin: 0 auto; }
+.api-editor { max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; }
+.param-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; }
+.param-chips .el-button + .el-button { margin-left: 0; }
+.param-chips .el-button { font-family: var(--el-font-family-mono, monospace); }
 .el-tabs__active-bar { height: 2px; border-radius: 2px; }
 .mode-group + .mode-group { margin-top: 20px; }
 .mode-group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 10px; font-size: 12px; }
