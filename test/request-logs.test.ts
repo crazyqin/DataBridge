@@ -287,3 +287,39 @@ test('client address respects proxy trust and stored API snapshots do not follow
     assert.equal(f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, first.id).request!.api!.code, definition.code)
   } finally { await f.close() }
 })
+
+test('a page of the log holds the newest matching calls, with their names, whatever is filtered or scoped', async () => {
+  const { db, logs, close } = fixture()
+  try {
+    db.exec("INSERT INTO tenant (id, code, name, created_at, updated_at) VALUES (2, 'other', '其他', 'now', 'now')")
+    const at = (minute: number) => new Date(Date.UTC(2026, 11, 1, 0, minute)).toISOString()
+    // 300 calls: every third failed, every fifth another tenant's, every seventh matched no API.
+    for (let n = 1; n <= 300; n++) {
+      const tenantId = n % 7 === 0 ? null : n % 5 === 0 ? 2 : DEFAULT_TENANT
+      logs.write({ tenantId, requestId: `r${n}`, at: at(n), apiId: n % 7 === 0 ? null : 1, mode: 'MANUAL', elapsedMs: 1, rowCount: 0,
+        ok: n % 3 !== 0, error: null, requestTrace: { method: 'GET', path: '/open/x', api: { name: `接口 ${n}` } } as never })
+    }
+    const expected = (keep: (n: number) => boolean, view = { tenantId: DEFAULT_TENANT, unrouted: false }) =>
+      Array.from({ length: 300 }, (_, i) => 300 - i).filter(n => keep(n) && (n % 7 === 0 ? view.unrouted : (n % 5 === 0 ? 2 : DEFAULT_TENANT) === view.tenantId))
+    const own = { tenantId: DEFAULT_TENANT, unrouted: false }
+    const names = (items: { requestId: string; apiName: string | null }[]) => items.map(item => Number(item.requestId.slice(1)))
+    const first = logs.list(own, { limit: '8' })
+    assert.deepEqual(names(first.items), expected(() => true).slice(0, 8))
+    assert.equal(first.items[0].apiName, `接口 ${expected(() => true)[0]}`)
+    // Following pages continue where the last one ended, without gaps or repeats.
+    const all: number[] = []
+    for (let before: number | null | undefined; ;) {
+      const page = logs.list(own, { limit: '50', ...(before ? { before: String(before) } : {}) })
+      all.push(...names(page.items))
+      if (!page.nextBefore) break
+      before = page.nextBefore
+    }
+    assert.deepEqual(all, expected(() => true))
+    assert.deepEqual(names(logs.list(own, { ok: 'false', limit: '10' }).items), expected(n => n % 3 === 0).slice(0, 10))
+    assert.deepEqual(names(logs.list(own, { from: at(100), to: at(110) }).items), expected(n => n >= 100 && n <= 110))
+    const platform = { tenantId: DEFAULT_TENANT, unrouted: true }
+    assert.deepEqual(names(logs.list(platform, { limit: '20' }).items), expected(() => true, platform).slice(0, 20))
+  } finally {
+    await close()
+  }
+})

@@ -81,13 +81,15 @@ export class Logs {
     const { before, limit } = cursor(query as Record<string, string | undefined>, 500, 100)
     if (before !== undefined) { where.push('id < ?'); args.push(before) }
     if (args.some(arg => typeof arg === 'number' && !Number.isSafeInteger(arg))) throw bad('查询条件无效')
+    // The page's rows are chosen first: SQLite works out the columns of every matching row before it sorts, and the
+    // API name is read from each call's details (about 6 KB), so over a month of calls this would take seconds.
     const items = this.db.prepare(`SELECT id, request_id AS requestId, at, api_id AS apiId, mode, elapsed_ms AS elapsedMs,
       row_count AS rowCount, ok = 1 AS ok, error, method, path, status,
       (SELECT json_extract(detail, '$.api.name') FROM request_detail_log WHERE log_id = request_log.id) AS apiName,
       EXISTS (SELECT 1 FROM request_auth_log WHERE log_id = request_log.id) AS hasExternalAuth,
       EXISTS (SELECT 1 FROM request_detail_log WHERE log_id = request_log.id) AS hasRequest
-      FROM request_log WHERE ${where.join(' AND ')}
-      ORDER BY id DESC LIMIT ?`).all(...args, limit + 1) as (Omit<LogEntry, 'externalAuthTrace' | 'requestTrace' | 'ok'> & {
+      FROM request_log WHERE id IN (SELECT id FROM request_log WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?)
+      ORDER BY id DESC`).all(...args, limit + 1) as (Omit<LogEntry, 'externalAuthTrace' | 'requestTrace' | 'ok'> & {
         id: number; ok: number; hasExternalAuth: number; hasRequest: number; method: string | null; path: string | null; status: number | null
         /** The API's name when it was called; null for calls that matched none and for logs that kept no details. */
         apiName: string | null
