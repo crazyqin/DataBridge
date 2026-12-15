@@ -22,16 +22,16 @@ docker compose up -d --build
 在能联网的机器上构建并导出镜像：
 
 ```bash
-docker build --platform linux/amd64 -t databridge:2.1.7 .
+docker build --platform linux/amd64 -t databridge:2.2.0 .
 mkdir -p release
-docker save databridge:2.1.7 | gzip > release/databridge-2.1.7-amd64.tar.gz
+docker save databridge:2.2.0 | gzip > release/databridge-2.2.0-amd64.tar.gz
 ```
 
-在 Portainer 的 **Images → Import** 中上传压缩包；也可以在目标机器执行 `gzip -dc release/databridge-2.1.7-amd64.tar.gz | docker load`。镜像归档保存在本地 `release/`，不会提交到 Git。导入后在 **Containers → Add container** 中填写：
+在 Portainer 的 **Images → Import** 中上传压缩包；也可以在目标机器执行 `gzip -dc release/databridge-2.2.0-amd64.tar.gz | docker load`。镜像归档保存在本地 `release/`，不会提交到 Git。导入后在 **Containers → Add container** 中填写：
 
 | 项目 | 值 |
 | --- | --- |
-| Image | `databridge:2.1.7` |
+| Image | `databridge:2.2.0` |
 | Port | 宿主机 `8080` → 容器 `8080` |
 | Volume | 命名卷（如 `databridge_data`）挂载到 `/data` |
 | Env | `TZ=Asia/Shanghai` |
@@ -558,7 +558,7 @@ DOCKER="sudo docker" scripts/backup.sh # docker 需要 sudo 时
 ```bash
 docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}' <容器名>
 docker stop <容器名>
-docker run --rm --user 0 --entrypoint sh -v <数据卷名>:/data -v "$PWD":/backup databridge:2.1.7 \
+docker run --rm --user 0 --entrypoint sh -v <数据卷名>:/data -v "$PWD":/backup databridge:2.2.0 \
   -c 'find /data -mindepth 1 -delete && tar xzf /backup/<归档文件名> -C /data && chown -R 1000:1000 /data'
 docker start <容器名>
 ```
