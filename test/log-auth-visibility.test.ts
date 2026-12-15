@@ -23,6 +23,8 @@ import { DEFAULT_TENANT } from '../server/tenants.ts'
 const CALLER_TOKEN = 'caller-token-0123456789abcdef'
 const CLIENT_SECRET = 'shared-client-secret-0123456789'
 const ISSUED_TOKEN = 'issued-access-token-0123456789'
+const OWN_SECRET = 'own-client-secret-0123456789'
+const SECRETS = [CALLER_TOKEN, CLIENT_SECRET, ISSUED_TOKEN, OWN_SECRET]
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-auth-log-'))
@@ -54,8 +56,14 @@ const manual = (code: string, authConnectionId: number) => ({ name: code, code, 
 
 test('identity service details in call logs follow who owned the service when the call was made', async t => {
   const f = fixture()
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ active: true, staff: '0001', access_token: ISSUED_TOKEN, unit: '城区' },
-    { headers: { 'Set-Cookie': `session=${ISSUED_TOKEN}` } }))
+  // The identity services answer with business fields beside a token and a session cookie; a failure can be chosen.
+  let answer: 'ok' | 'rejected' | 'unreachable' = 'ok'
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (answer === 'unreachable') throw new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) })
+    return Response.json({ active: answer === 'ok', staff: '0001', name: '张三', unit: '城区',
+      data: { org: { path: '公司/城区分公司' }, credentials: { access_token: ISSUED_TOKEN, refreshToken: ISSUED_TOKEN } } },
+    { headers: { 'Set-Cookie': `session=${ISSUED_TOKEN}` } })
+  })
   try {
     await f.auth.bootstrap()
     const admin = await f.session('admin', 'synthetic-admin-password')
@@ -66,7 +74,7 @@ test('identity service details in call logs follow who owned the service when th
     const shared = (await admin('POST', '/admin/connections', { name: 'UAP', kind: 'EXTERNAL_AUTH', shared: true,
       config: verifier('https://uap.shared.example/verify', { body: { clientId: 'databridge', clientSecret: CLIENT_SECRET } }) })).json
     const bob = await f.session('bob', 'bob-password-12'), carol = await f.session('carol', 'carol-password-12')
-    const own = (await bob('POST', '/admin/connections', { name: '自建验证', kind: 'EXTERNAL_AUTH', config: verifier('https://auth.sales.example/verify') }, 'sales')).json
+    const own = (await bob('POST', '/admin/connections', { name: '自建验证', kind: 'EXTERNAL_AUTH', config: verifier('https://auth.sales.example/verify', { body: { clientId: 'sales', clientSecret: OWN_SECRET } }) }, 'sales')).json
     const viaShared = (await bob('POST', '/admin/apis', manual('via_shared', shared.id), 'sales')).json
     const viaOwn = (await bob('POST', '/admin/apis', manual('via_own', own.id), 'sales')).json
     const stillShared = (await bob('POST', '/admin/apis', manual('still_shared', shared.id), 'sales')).json
@@ -81,29 +89,45 @@ test('identity service details in call logs follow who owned the service when th
     assert.deepEqual([JSON.parse(sharedRow).ownerTenantId, JSON.parse(sharedRow).connectionId], [DEFAULT_TENANT, shared.id])
     assert.deepEqual([JSON.parse(ownRow).ownerTenantId, JSON.parse(ownRow).connectionId], [sales.id, own.id])
     assert.ok(JSON.parse(sharedRow).request && JSON.parse(sharedRow).response && JSON.parse(sharedRow).checks.length)
-    for (const secret of [CALLER_TOKEN, CLIENT_SECRET, ISSUED_TOKEN]) assert.doesNotMatch(sharedRow, new RegExp(secret), secret)
-    assert.match(sharedRow, /城区/) // other values stay for troubleshooting
-    assert.doesNotMatch(ownRow, new RegExp(CALLER_TOKEN)) // the tenant's own keeps today's masking of the caller's credential
+    // One redaction for both: no token, secret or cookie in the database, in headers, bodies or nested JSON...
+    for (const row of [sharedRow, ownRow]) {
+      for (const secret of SECRETS) assert.doesNotMatch(row, new RegExp(secret), secret)
+      // ...while what troubleshooting needs stays: identity fields, organization, result and condition checks.
+      for (const kept of ['0001', '张三', '城区', '公司/城区分公司', 'clientId']) assert.match(row, new RegExp(kept), kept)
+      const trace = JSON.parse(row)
+      assert.deepEqual([trace.ok, trace.redacted, trace.checks[0].matched, trace.response.headers['set-cookie']], [true, true, true, '[REDACTED]'])
+    }
 
     const details = (read: typeof admin) => async (id: number) => {
       const [single, combined] = [await read('GET', `/admin/logs/${id}/external-auth`, undefined, 'sales'), await read('GET', `/admin/logs/${id}/details`, undefined, 'sales')]
       assert.deepEqual(single.json, combined.json.externalAuth) // the two routes agree
       return single.json
     }
-    const full = (trace: { request: unknown; response: unknown }) => trace.request !== null && trace.response !== null
+    const full = (trace: { request: unknown; response: unknown; detailsHidden?: boolean }) => trace.request !== null && trace.response !== null && !trace.detailsHidden
     // Platform administrator: details of both.
     for (const id of [logIds.shared, logIds.own]) assert.ok(full(await details(admin)(id)))
     // Tenant administrator: the own service's details; the shared one's outcome.
     assert.ok(full(await details(bob)(logIds.own)))
     const outcome = await details(bob)(logIds.shared)
-    assert.deepEqual([outcome.ok, outcome.request, outcome.response, outcome.checks, outcome.redacted], [true, null, null, [], true])
+    assert.deepEqual([outcome.ok, outcome.request, outcome.response, outcome.checks, outcome.redacted, outcome.detailsHidden], [true, null, null, [], true, true])
     assert.match(outcome.detail, /平台管理员/)
     assert.doesNotMatch(JSON.stringify(outcome), /uap\.shared|城区/)
     // Member: the outcome of both.
     for (const id of [logIds.shared, logIds.own]) {
       const seen = await details(carol)(id)
-      assert.deepEqual([seen.ok, seen.request, seen.response], [true, null, null])
+      assert.deepEqual([seen.ok, seen.request, seen.response, seen.detailsHidden], [true, null, null, true])
     }
+
+    // Real failures keep their diagnostics for those who may read them: withheld is not the same as not sent.
+    for (const [mode, status] of [['rejected', 401], ['unreachable', 502]] as const) {
+      answer = mode
+      assert.equal((await f.app.request(viaOwn.path, { headers: { Authorization: `Bearer ${CALLER_TOKEN}` } })).status, status)
+      const failed = await details(bob)(f.logs.list({ tenantId: sales.id, unrouted: false }, {}).items[0].id)
+      assert.deepEqual([failed.ok, failed.detailsHidden, failed.request !== null], [false, undefined, true], mode)
+      if (mode === 'rejected') assert.deepEqual([failed.response.status, failed.checks[0].matched], [200, false])
+      else assert.deepEqual([failed.response, /ECONNREFUSED/.test(failed.detail)], [null, true])
+    }
+    answer = 'ok'
 
     // The owner at the time decides, not the API's connection now.
     f.db.prepare('UPDATE api SET auth_connection_id = ? WHERE id = ?').run(own.id, viaShared.id)
@@ -120,7 +144,10 @@ test('identity service details in call logs follow who owned the service when th
     const oldOwn = historic(legacyOwn)
     const oldShared = historic({ at: legacyOwn.at, elapsedMs: 3, ok: true, error: null, redacted: true, detail: '身份服务由其他租户共享', request: null, response: null, checks: [] })
     assert.ok(full(await details(bob)(oldOwn)))
-    for (const read of [admin, bob]) assert.equal((await details(read)(oldShared)).request, null) // nothing to restore
+    for (const read of [admin, bob]) {
+      const seen = await details(read)(oldShared)
+      assert.deepEqual([seen.request, seen.detailsHidden], [null, true]) // nothing to restore; withheld, not unsent
+    }
     // 1.11 and 1.12 stored a shared service's details in full: its owner is taken from the service the API uses.
     const v111 = historic({ ...legacyOwn, request: { ...legacyOwn.request, url: 'https://uap.shared.example/verify' } }, stillShared.id)
     assert.ok(full(await details(admin)(v111)))
@@ -144,6 +171,8 @@ test('identity service details in call logs follow who owned the service when th
       offset += 512 + Math.ceil(size / 512) * 512
     }
     assert.ok(exported.get(logIds.own)!.request)
+    for (const secret of SECRETS) assert.doesNotMatch(JSON.stringify([...exported.values()]), new RegExp(secret), secret)
+    assert.match(JSON.stringify(exported.get(logIds.own)), /张三/)
     assert.equal(exported.get(v111)!.request, null)
     assert.equal(exported.get(logIds.shared)!.request, null)
     assert.match(exported.get(logIds.shared)!.detail!, /平台管理员/)

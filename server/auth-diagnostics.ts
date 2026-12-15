@@ -3,8 +3,13 @@ import type { AuthHeaderValue, ExternalAuthConfig } from './external-auth.ts'
 
 export interface ExternalAuthTrace {
   redacted?: boolean
-  /** Original values except the credential and secret headers sent to the identity service. */
+  /** Logs before 2.2.3: original values except the credential and secret headers sent to the identity service. */
   credentialsMasked?: boolean
+  /**
+   * The reader may see the outcome only (outcomeOnly): request, response and checks are withheld, not missing. Pages
+   * decide by this, not by request being null, which also means the request was never sent.
+   */
+  detailsHidden?: boolean
   at: string
   elapsedMs: number
   ok: boolean
@@ -26,7 +31,7 @@ export interface ExternalAuthTrace {
  * responses, which belong to the sharing tenant.
  */
 export function outcomeOnly(trace: ExternalAuthTrace, detail = '身份服务由其他租户共享，请求和响应详情仅平台管理员测试时可见'): ExternalAuthTrace {
-  return { at: trace.at, elapsedMs: trace.elapsedMs, ok: trace.ok, error: trace.error, redacted: true,
+  return { at: trace.at, elapsedMs: trace.elapsedMs, ok: trace.ok, error: trace.error, redacted: true, detailsHidden: true,
     detail, request: null, response: null, checks: [] }
 }
 
@@ -50,6 +55,7 @@ export function logTraceFor(trace: ExternalAuthTrace, reader: LogReader): Extern
 }
 
 export const AUTH_PREVIEW_BYTES = 8192
+const MIN_SECRET = 6
 const REDACTED = '[REDACTED]'
 export const sensitiveName = (name: string) => /authorization|cookie|token|secret|password|passwd|credential|digest|signature|(?:api|service)[_-]?key/i.test(name)
 
@@ -81,7 +87,9 @@ export function authRedactor(config: ExternalAuthConfig | null, credential?: str
   const hiddenHeaders = new Set<string>()
   const visibleValues = new Set(Object.entries(config?.headers ?? {}).filter(([name]) => !sensitiveName(name)).map(([, value]) => value))
   function secret(value: string | undefined) {
-    if (!value) return
+    // Values this short are masked where they stand (by header, field or parameter name), not wherever the same
+    // characters occur: a one-digit credential would otherwise blank out every digit of phone numbers and IDs.
+    if (!value || value.length < MIN_SECRET) return
     secrets.add(value)
     secrets.add(encodeURIComponent(value))
     secrets.add(new URLSearchParams({ v: value }).toString().slice(2))

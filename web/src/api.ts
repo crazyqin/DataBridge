@@ -50,6 +50,8 @@ export const defaultExternalAuth = (): ExternalAuthConfig => ({
 export interface ExternalAuthTrace {
   redacted?: boolean
   credentialsMasked?: boolean
+  /** The reader may see the outcome only; request, response and checks are withheld (not missing). */
+  detailsHidden?: boolean
   at: string; elapsedMs: number; ok: boolean; error: string | null; detail: string | null
   request: { method: string; url: string; headers: Record<string, string>; body: string | null; truncated: boolean } | null
   response: { status: number; statusText: string; headers: Record<string, string>; body: string | null; truncated: boolean } | null

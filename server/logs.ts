@@ -37,10 +37,17 @@ function instant(value: string, label: string): string {
  */
 export const LEGACY_OWNER = `(SELECT c.tenant_id FROM api p JOIN connection c ON c.id = p.auth_connection_id WHERE p.id = l.api_id)`
 
-/** A logged verification with its owner: as recorded, else as LEGACY_OWNER finds it, else unknown. */
+/**
+ * A logged verification with its owner: as recorded, else as LEGACY_OWNER finds it, else unknown. Calls through
+ * another tenant's shared service from 2.0 to 2.2.1 were stored as their outcome only (outcomeOnly, before it marked
+ * them): without an owner, redacted (calls were logged with redacted: false then) and with nothing else kept. They
+ * are marked as withheld rather than shown as a request that was never sent.
+ */
 export function withOwner(detail: string, legacyOwner: number | null): ExternalAuthTrace {
   const trace = parse(detail) as unknown as ExternalAuthTrace
-  return trace.ownerTenantId === undefined && legacyOwner !== null ? { ...trace, ownerTenantId: legacyOwner } : trace
+  if (trace.ownerTenantId !== undefined) return trace
+  const reduced = trace.redacted === true && trace.request === null && trace.response === null && !trace.checks.length
+  return { ...trace, ...(legacyOwner !== null ? { ownerTenantId: legacyOwner } : {}), ...(reduced ? { detailsHidden: true } : {}) }
 }
 
 export class Logs {

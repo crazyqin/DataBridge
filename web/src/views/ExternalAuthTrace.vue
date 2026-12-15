@@ -12,9 +12,16 @@ function body(value: string | null) {
 
 <template>
   <div class="auth-trace">
+    <!-- Withheld details: the outcome and why nothing more is shown, not a request that was never sent. -->
+    <template v-if="trace.detailsHidden">
+      <el-alert :title="trace.ok ? '身份验证通过' : trace.error || '身份验证失败'" :type="trace.ok ? 'success' : 'error'" :closable="false" show-icon />
+      <div class="muted trace-meta">{{ formatTime(trace.at) }} · 验证耗时 {{ trace.elapsedMs }} ms</div>
+      <p class="muted trace-hidden">{{ trace.detail || '没有查看请求和响应详情的权限' }}</p>
+    </template>
+    <template v-else>
     <el-alert :title="trace.ok ? '身份验证通过' : trace.error || '身份验证失败'" :type="trace.ok ? 'success' : 'error'"
               :description="trace.detail || undefined" :closable="false" show-icon />
-    <div class="muted trace-meta">{{ formatTime(trace.at) }} · 验证耗时 {{ trace.elapsedMs }} ms<span v-if="trace.redacted !== false"> · 凭证、密码和签名摘要已脱敏</span><span v-else-if="trace.credentialsMasked"> · 发往验证服务的凭证和密钥 Header 已隐藏</span></div>
+    <div class="muted trace-meta">{{ formatTime(trace.at) }} · 验证耗时 {{ trace.elapsedMs }} ms<span v-if="trace.redacted !== false"> · 令牌、密码、密钥、签名和 Cookie 已脱敏</span><span v-else-if="trace.credentialsMasked"> · 发往验证服务的凭证和密钥 Header 已隐藏</span></div>
     <template v-if="trace.request">
       <h4>DataBridge → 外部身份服务：实际验证请求</h4>
       <pre class="result">{{ trace.request.method }} {{ trace.request.url }}</pre>
@@ -43,12 +50,14 @@ function body(value: string | null) {
         <el-table-column label="结果" width="80"><template #default="{ row }"><el-tag :type="row.matched ? 'success' : 'danger'">{{ row.matched ? '通过' : '失败' }}</el-tag></template></el-table-column>
       </el-table>
     </template>
+    </template>
   </div>
 </template>
 
 <style scoped>
 .auth-trace { margin-top: 14px; }
 .trace-meta { margin-top: 10px; }
+.trace-hidden { margin-top: 8px; }
 h4 { margin: 18px 0 8px; }
 pre.result { white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

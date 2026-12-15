@@ -189,22 +189,22 @@ test('admin identity tests and persisted call details are available without expo
       assert.equal(detail.status, 200)
       assert.equal(detail.body.response.status, 500)
       assert.match(detail.body.response.body, /upstream failure details/)
-      assert.equal(detail.body.redacted, false)
-      assert.equal(detail.body.credentialsMasked, true)
-      // The token sent to the service is hidden; the service's response keeps its original values.
+      assert.equal(detail.body.redacted, true)
+      assert.equal(detail.body.detailsHidden, undefined)
+      // Secrets are redacted wherever they are, the token sent and the one returned; the rest keeps its values.
       assert.equal(new URL(detail.body.request.url).searchParams.get('userToken'), '[REDACTED]')
-      assert.equal(JSON.parse(detail.body.response.body).token, 'private-rotated-token')
+      assert.equal(JSON.parse(detail.body.response.body).token, '[REDACTED]')
+      assert.equal(JSON.parse(detail.body.response.body).msg, 'upstream failure details')
       const combined = await call(`/admin/logs/${list.items[0].id}/details`)
       assert.equal(combined.status, 200)
       assert.equal(combined.body.request.status, 502)
       assert.equal(combined.body.request.method, 'GET')
       assert.equal(combined.body.externalAuth.response.status, 500)
       assert.equal(JSON.parse(combined.body.request.headers)['x-access-token'], '[REDACTED]')
-      assert.doesNotMatch(combined.body.externalAuth.response.body, /\[REDACTED\]/)
+      assert.match(combined.body.externalAuth.response.body, /upstream failure details/)
       const stored = JSON.stringify(f.db.prepare('SELECT detail FROM request_auth_log').all()) +
         JSON.stringify(f.db.prepare('SELECT detail FROM request_detail_log').all())
-      assert.doesNotMatch(stored, /private-user-token/)
-      assert.match(stored, /private-rotated-token/)
+      assert.doesNotMatch(stored, /private-user-token|private-rotated-token/)
     })
     await t.test('numeric credentials do not mask matching digits or numeric fields in persisted identity details', async () => {
       responseStatus = 200
@@ -214,15 +214,15 @@ test('admin identity tests and persisted call details are available without expo
       const detail = await call(`/admin/logs/${logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].id}/details`)
       assert.equal(detail.status, 200)
       const trace = detail.body.externalAuth
-      assert.equal(trace.redacted, false)
+      assert.equal(trace.redacted, true)
       assert.equal(new URL(trace.request.url).searchParams.get('userToken'), '[REDACTED]')
-      for (const literal of ['9007199254740993', '1.10', '13800138000', '"tokenCount": 1', '"token": "1"']) {
-        assert.ok(trace.response.body.includes(literal))
+      // A credential this short is masked where it stands (header, parameter, token fields), not as a substring, so
+      // the digit "1" elsewhere in the response is untouched.
+      for (const literal of ['9007199254740993', '1.10', '13800138000', '"state": "A"', '"token": "[REDACTED]"']) {
+        assert.ok(trace.response.body.includes(literal), literal)
       }
       assert.deepEqual(trace.checks.map((check: { actual: unknown }) => check.actual), [200, 'A'])
       assert.equal(JSON.parse(detail.body.request.headers)['x-access-token'], '[REDACTED]')
-      // Masking works by position, so the digit "1" elsewhere in the response is untouched.
-      assert.doesNotMatch(trace.response.body, /\[REDACTED\]/)
       responseStatus = 500
       responseBody = '{"msg":"upstream failure details","token":"private-rotated-token"}'
     })

@@ -3,7 +3,7 @@ import { bad, HttpError, unauthorized } from './errors.ts'
 import { body as object, choice, integer, list, NAME, text } from './input.ts'
 import { isObject, parse, stringify, type Json, type JsonObject } from './json.ts'
 import { convert, FIELD_TYPES, identity, type FieldType } from './values.ts'
-import { AUTH_PREVIEW_BYTES, authRedactor, maskCredential, plainDiagnostics, sensitiveName, readAuthResponse, transportDetail, type ExternalAuthTrace } from './auth-diagnostics.ts'
+import { AUTH_PREVIEW_BYTES, authRedactor, plainDiagnostics, readAuthResponse, transportDetail, type ExternalAuthTrace } from './auth-diagnostics.ts'
 import { TenantSlots } from './slots.ts'
 import { DEFAULT_TENANT } from './tenants.ts'
 
@@ -206,12 +206,11 @@ export class ExternalAuth {
 
   /** tenantId is whose share of concurrent verifications the call uses. */
   async verify(config: ExternalAuthConfig | null, credential: string | undefined,
-    diagnostic?: (trace: ExternalAuthTrace) => void, options: { redact?: boolean | 'credentials'; tenantId?: number } = {}): Promise<QueryIdentity> {
+    diagnostic?: (trace: ExternalAuthTrace) => void, options: { redact?: boolean; tenantId?: number } = {}): Promise<QueryIdentity> {
     const started = performance.now()
-    // 'credentials' keeps original values but hides the token and secret headers sent to the service.
     const redact = options.redact ?? true
     const trace: ExternalAuthTrace = { at: new Date().toISOString(), elapsedMs: 0, ok: false, error: null, detail: null,
-      request: null, response: null, checks: [], redacted: redact === true, ...(redact === 'credentials' ? { credentialsMasked: true } : {}) }
+      request: null, response: null, checks: [], redacted: redact }
     const preview = trace.redacted ? authRedactor(config, credential) : plainDiagnostics
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -235,15 +234,12 @@ export class ExternalAuth {
         headers.set(name, renderHeaderValue(expression, now))
       }
       if (!headers.has('Accept')) headers.set('Accept', 'application/json')
-      const shown = new Headers(headers)
-      if (redact === 'credentials') for (const [name, value] of headers) if (sensitiveName(name)) shown.set(name, maskCredential(value))
       const outgoing = config.tokenPrefix + token
       const { url, body: requestBody } = serviceRequest(config, headers, outgoing)
       if (diagnostic) {
-        const logged = redact === 'credentials' ? serviceRequest(config, shown, maskCredential(outgoing)) : { url, body: requestBody }
-        const requestHeaders = preview.headers(redact === 'credentials' ? shown : headers, true)
-        const requestPreview = logged.body === undefined ? null : preview.body(logged.body, headers.get('Content-Type') ?? '')
-        trace.request = { method: config.method, url: preview.url(logged.url.toString()), headers: requestHeaders,
+        const requestHeaders = preview.headers(headers, true)
+        const requestPreview = requestBody === undefined ? null : preview.body(requestBody, headers.get('Content-Type') ?? '')
+        trace.request = { method: config.method, url: preview.url(url.toString()), headers: requestHeaders,
           body: requestPreview?.text ?? null, truncated: requestPreview?.truncated ?? false }
       }
       response = await fetch(url, {

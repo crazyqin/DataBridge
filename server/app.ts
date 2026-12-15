@@ -663,13 +663,12 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       if (!userAgentAllowed(api.userAgents, c.req.header('User-Agent'))) throw forbidden('User-Agent 不被允许')
       if (api.auth === 'EXTERNAL') diagnostic.stage('identity')
       // The service's owner at the time of the call is stored with the details, which readers then see by logTraceFor.
-      // Another tenant's shared service is logged with every secret redacted (as in tests): its details are for
-      // platform administrators, who look after shared services; the tenant's own keeps the original values.
+      // Every secret is redacted before the details are stored, whoever owns the service (as in tests).
       const owner = api.authConnectionId === null ? api.tenantId : apis.connections.owner(api.authConnectionId) ?? api.tenantId
       const identity = api.auth === 'EXTERNAL'
         ? await externalAuth.verify(apis.identityConfig(api), api.externalAuth ? c.req.header(api.externalAuth.inputHeader) : undefined,
           trace => { externalAuthTrace = { ...trace, ownerTenantId: owner, ...(api.authConnectionId === null ? {} : { connectionId: api.authConnectionId }) } },
-          { redact: owner === api.tenantId ? 'credentials' : true, tenantId: api.tenantId }) : undefined
+          { tenantId: api.tenantId }) : undefined
       if (api.auth === 'EXTERNAL') {
         diagnostic.stage('authorization')
         apis.directory.authorize(api.tenantId, api.accessPolicy, identity, api.version, value => { diagnostic.trace.authorization = value })
