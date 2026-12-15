@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
-import { confirm, MODE_LABELS, request, type Api, type Project } from '../api'
+import { confirm, MODE_LABELS, request, session, type Api, type Project } from '../api'
 import ApiForm from './ApiForm.vue'
 import ProjectEditor from './ProjectEditor.vue'
 import SyncHistoryDialog from './SyncHistoryDialog.vue'
 import UiIcon from '../components/UiIcon.vue'
+
+// Tenant administrators configure SQL APIs; members see them read-only (the server refuses their changes anyway).
+const readOnly = (api: Api) => api.mode === 'SQL' && session.tenant?.role !== 'ADMIN'
 
 const props = defineProps<{ initialCreate?: boolean }>()
 const apis = ref<Api[]>([])
@@ -169,7 +172,7 @@ async function closeForm() {
           <el-tag v-if="row.auth === 'EXTERNAL'" :type="row.accessPolicy.enabled ? 'success' : 'warning'" size="small">{{ row.accessPolicy.enabled ? '人员授权已开启' : '未开启人员授权' }}</el-tag>
           <div v-if="row.xingchenConnectionName" class="muted">{{ row.xingchenConnectionName }}</div>
         </template></el-table-column>
-        <el-table-column label="启用" width="75"><template #default="{ row }"><el-switch :model-value="row.enabled" :loading="changing === row.id" :aria-label="`${row.name} 启用状态`" @change="toggle(row)" /></template></el-table-column>
+        <el-table-column label="启用" width="75"><template #default="{ row }"><el-switch :model-value="row.enabled" :loading="changing === row.id" :disabled="readOnly(row)" :aria-label="`${row.name} 启用状态`" @change="toggle(row)" /></template></el-table-column>
         <el-table-column v-if="apis.some(api => api.mode === 'SNAPSHOT')" label="同步" width="90">
           <template #default="{ row }">
             <el-tooltip v-if="row.syncError" :content="row.syncError"><el-tag type="danger">失败</el-tag></el-tooltip>
@@ -179,8 +182,8 @@ async function closeForm() {
         <el-table-column label="操作" width="120" fixed="right">
           <template #default="{ row }">
             <div class="api-row-actions">
-              <el-button link type="primary" :disabled="copying !== undefined" @click="edit(row)">编辑</el-button>
-              <el-dropdown trigger="click" :disabled="copying !== undefined"><el-button link type="primary" :loading="copying === row.id" :disabled="copying !== undefined">更多</el-button><template #dropdown><el-dropdown-menu>
+              <el-button link type="primary" :disabled="copying !== undefined" @click="edit(row)">{{ readOnly(row) ? '查看' : '编辑' }}</el-button>
+              <el-dropdown v-if="!readOnly(row)" trigger="click" :disabled="copying !== undefined"><el-button link type="primary" :loading="copying === row.id" :disabled="copying !== undefined">更多</el-button><template #dropdown><el-dropdown-menu>
                 <el-dropdown-item v-if="row.mode === 'SNAPSHOT'" @click="sync(row)">立即同步</el-dropdown-item>
                 <el-dropdown-item v-if="row.mode === 'SNAPSHOT'" @click="historyApi = row">同步详情</el-dropdown-item>
                 <el-dropdown-item @click="copy(row)">复制接口</el-dropdown-item>

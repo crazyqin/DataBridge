@@ -174,9 +174,14 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .method-badge { display: inline-block; color: #496bb0; background: #eff4ff; border: 1px solid #dce6fb; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 650; margin-right: 6px; line-height: 1.5; letter-spacing: .2px; }
 .api-editor { max-width: 1200px; margin: 0 auto; }
 .el-tabs__active-bar { height: 2px; border-radius: 2px; }
-.mode-group + .mode-group { margin-top: 16px; }
-.mode-group-label { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
-.mode-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.mode-group + .mode-group { margin-top: 20px; }
+.mode-group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 10px; font-size: 12px; }
+.mode-group-head strong { color: var(--secondary); font-weight: 550; }
+.mode-group-head span { color: var(--muted); }
+.mode-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.mode-grid.single { grid-template-columns: 1fr; }
+.mode-card:disabled { cursor: default; }
+.mode-card:disabled:not(.selected) { opacity: .55; }
 .mode-tag { margin-left: 8px; vertical-align: 1px; font-weight: 400; }
 .mode-card { border: 1px solid var(--line); background: #fafbfe; border-radius: 9px; padding: 16px; cursor: pointer; text-align: left; line-height: 1.7; }
 .mode-card > strong, .mode-card > span { display: block; }

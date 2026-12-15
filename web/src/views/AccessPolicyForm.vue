@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { request, type AccessPolicy, type AccessRule, type AccessDecision, type StaffMember, type ExternalAuthConfig } from '../api'
 const policy = defineModel<AccessPolicy>({ required: true })
-const props = defineProps<{ bindings?: ExternalAuthConfig['bindings']; fixedBinding?: string; required?: boolean }>()
+const props = defineProps<{ bindings?: ExternalAuthConfig['bindings']; fixedBinding?: string; required?: boolean; readonly?: boolean }>()
 const options = ref<{ departments: (string | null)[][]; employmentUnified: string[]; employmentLocal: string[]; posts: string[] }>({ departments: [], employmentUnified: [], employmentLocal: [], posts: [] })
 const members = ref<StaffMember[]>([])
 const searchBusy = ref(false)
@@ -53,10 +53,10 @@ onMounted(async () => { await Promise.all([request<typeof options.value>('/admin
       <el-form-item v-if="fixedBinding === undefined" label="授权使用的工号映射" required><el-select v-model="policy.staffBinding" placeholder="选择身份服务返回的工号"><el-option v-for="binding in (bindings ?? []).filter(item => item.type === 'string')" :key="binding.name" :value="binding.name" :label="`${binding.name} ← ${binding.path}`" /></el-select></el-form-item>
       <p class="muted">每组内所有条件同时满足，组间任一满足。同一条件多选为任一命中；拒绝规则优先。人员必须存在于当前目录。</p>
       <section v-for="group in groups" :key="group.key" class="policy-group">
-        <div class="section-heading"><h3>{{ group.label }}</h3><el-button @click="policy[group.key].push(emptyRule())">添加规则</el-button></div>
+        <div class="section-heading"><h3>{{ group.label }}</h3><el-button v-if="!readonly" @click="policy[group.key].push(emptyRule())">添加规则</el-button></div>
         <p v-if="!policy[group.key].length" class="muted">{{ group.key === 'allow' ? '尚无允许规则，开启授权后所有人均无法调用。' : '未配置拒绝规则。' }}</p>
         <div v-for="(rule, index) in policy[group.key]" :key="index" class="policy-rule">
-          <div class="section-heading"><strong>规则 {{ index + 1 }}</strong><el-button type="danger" text @click="policy[group.key].splice(index, 1)">删除规则</el-button></div>
+          <div class="section-heading"><strong>规则 {{ index + 1 }}</strong><el-button v-if="!readonly" type="danger" text @click="policy[group.key].splice(index, 1)">删除规则</el-button></div>
           <el-form-item label="指定人员"><el-select v-model="rule.staffNos" multiple filterable remote :remote-method="search" :loading="searchBusy" placeholder="搜索工号或姓名；留空不限人员"><el-option v-for="person in members" :key="person.staffNo" :value="person.staffNo" :label="`${person.name}（${person.staffNo}）`" /></el-select></el-form-item>
           <el-form-item label="部门"><el-tree-select :model-value="rule.departments.map(scope => JSON.stringify(scope.path))" :data="tree" multiple filterable check-strictly show-checkbox placeholder="选择部门；留空不限部门" @update:model-value="setDepartments(rule, $event)" /></el-form-item>
           <div v-for="scope in rule.departments" :key="JSON.stringify(scope.path)" class="department-scope"><span>{{ scope.path.filter(Boolean).join(' / ') }}</span><el-checkbox v-model="scope.descendants">包含下级</el-checkbox><el-tag v-if="!options.departments.some(path => JSON.stringify(path) === JSON.stringify(scope.path))" type="warning">目录中已不存在</el-tag></div>
@@ -64,7 +64,7 @@ onMounted(async () => { await Promise.all([request<typeof options.value>('/admin
         </div>
       </section>
     </template>
-    <div class="toolbar"><el-select v-model="previewStaff" aria-label="选择人员预览权限" filterable remote :remote-method="search" :loading="searchBusy" placeholder="选择人员预览权限"><el-option v-for="person in members" :key="person.staffNo" :value="person.staffNo" :label="`${person.name}（${person.staffNo}）`" /></el-select><el-button :disabled="!previewStaff" :loading="previewBusy" @click="preview">预览权限</el-button></div>
+    <div v-if="!readonly" class="toolbar"><el-select v-model="previewStaff" aria-label="选择人员预览权限" filterable remote :remote-method="search" :loading="searchBusy" placeholder="选择人员预览权限"><el-option v-for="person in members" :key="person.staffNo" :value="person.staffNo" :label="`${person.name}（${person.staffNo}）`" /></el-select><el-button :disabled="!previewStaff" :loading="previewBusy" @click="preview">预览权限</el-button></div>
     <el-alert v-if="decision" :type="decision.allowed ? 'success' : 'warning'" :title="`${decision.allowed ? '允许' : '拒绝'}：${decision.reason}${decision.rule ? ' · ' + decision.rule : ''} · 目录版本 ${decision.directoryVersion}`" :closable="false" />
   </div>
 </template>

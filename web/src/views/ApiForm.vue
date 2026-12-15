@@ -67,10 +67,13 @@ const authConnections = computed(() => connections.value.filter(item => item.kin
 const platforms = computed(() => connections.value.filter(item => item.kind === 'XINGCHEN'))
 const selectedAuth = computed(() => authConnections.value.find(item => item.id === form.value.authConnectionId))
 const selectedPlatform = computed(() => platforms.value.find(item => item.id === form.value.xingchenConnectionId))
-const modeHints = { REALTIME: '每次调用执行预设的 SQL，返回最新数据', SNAPSHOT: '按计划把 SQL 结果存为快照，调用读快照', MANUAL: '在页面上录入和维护数据，无需数据库',
-  XINGCHEN: '验证身份后把请求转发给星辰智能体', SQL: '调用方自己写只读 SQL，按数据库账号权限查询' }
-// Grouped by what an API is for: serving data from a database or the page, or serving agents.
-const modeGroups = [{ label: '提供数据', modes: ['REALTIME', 'SNAPSHOT', 'MANUAL'] }, { label: '面向智能体', modes: ['XINGCHEN', 'SQL'] }] as const
+const modeHints = { REALTIME: '执行预设 SQL，实时获取数据库最新数据', SNAPSHOT: '按计划同步数据，通过本地快照提供查询', MANUAL: '在线维护业务数据，无需连接数据库',
+  XINGCHEN: '转发请求至星辰智能体，获取智能体响应', SQL: '由 Agent 自主编写只读 SQL，在数据库账号授权范围内查询数据' }
+// Grouped by who the API serves: Skills for business users, or the few people doing data support.
+const modeGroups = [
+  { label: 'Skill 服务', description: '为 Skill 提供标准化的数据与智能体能力，供业务人员使用', modes: ['REALTIME', 'SNAPSHOT', 'MANUAL', 'XINGCHEN'] },
+  { label: '数据支撑', description: '面向专业数据支撑人员，提供灵活的自助数据分析能力', modes: ['SQL'] },
+] as const
 async function loadConnections() {
   connections.value = await request<ConnectionSummary[]>('/admin/connections')
   if (!form.value.authConnectionId && authConnections.value.length === 1) form.value.authConnectionId = authConnections.value[0].id
@@ -100,6 +103,10 @@ const forwarding = computed(() => form.value.mode === 'XINGCHEN')
 const parameterized = computed(() => form.value.mode === 'REALTIME' || forwarding.value)
 // SQL APIs run the statement each call brings, as the data source's account.
 const statements = computed(() => form.value.mode === 'SQL')
+// Only tenant administrators configure SQL APIs (the server checks too); members see one read-only and do not get
+// the data support group offered when they create an API.
+const readOnly = computed(() => statements.value && !isAdmin.value)
+const visibleGroups = computed(() => modeGroups.filter(group => !(group.modes as readonly string[]).includes('SQL') || isAdmin.value || statements.value))
 let generatedTestParams = '{}'
 
 function fillTestParams(manual = false) {
@@ -265,15 +272,15 @@ onMounted(async () => {
     <h2>{{ saved?.id ? form.name || '编辑接口' : '创建接口' }}</h2>
     <div class="page-actions"><el-button v-if="saved?.id" text @click="reload">重新载入</el-button><el-button @click="emit('close')">返回列表</el-button></div>
   </div>
-  <el-alert v-if="statements && !isAdmin" title="自助 SQL 接口只有租户管理员可以修改和测试。" type="info" :closable="false" style="margin-bottom: 16px" />
-  <el-form class="api-editor" label-position="top" @submit.prevent="save">
+  <el-alert v-if="readOnly" title="自助 SQL 接口由租户管理员配置，这里只能查看。" type="info" :closable="false" style="margin-bottom: 16px" />
+  <el-form class="api-editor" label-position="top" :disabled="readOnly" @submit.prevent="save">
     <section class="editor-section">
       <div class="section-heading"><h3>基本信息</h3></div>
-      <div v-for="group in modeGroups" :key="group.label" class="mode-group">
-        <div class="mode-group-label">{{ group.label }}</div>
-        <div class="mode-grid">
-          <button v-for="mode in group.modes" v-show="mode !== 'SQL' || isAdmin || form.mode === 'SQL'" :key="mode" type="button" class="mode-card" :class="{ selected: form.mode === mode }" :aria-pressed="form.mode === mode" @click="form.mode = mode">
-            <strong>{{ MODE_LABELS[mode] }}<el-tag v-if="mode === 'SQL'" size="small" type="info" class="mode-tag">仅管理员</el-tag></strong><span>{{ modeHints[mode] }}</span>
+      <div v-for="group in visibleGroups" :key="group.label" class="mode-group">
+        <div class="mode-group-head"><strong>{{ group.label }}</strong><span>{{ group.description }}</span></div>
+        <div class="mode-grid" :class="{ single: group.modes.length === 1 }">
+          <button v-for="mode in group.modes" :key="mode" type="button" class="mode-card" :class="{ selected: form.mode === mode }" :aria-pressed="form.mode === mode" :disabled="readOnly" @click="form.mode = mode">
+            <strong>{{ MODE_LABELS[mode] }}<el-tag v-if="mode === 'SQL'" size="small" type="info" class="mode-tag">仅管理员配置</el-tag></strong><span>{{ modeHints[mode] }}</span>
           </button>
         </div>
       </div>
@@ -304,7 +311,7 @@ onMounted(async () => {
           <el-button v-if="selectedPlatform && canEdit(selectedPlatform)" text @click="connectionEditor = { kind: 'XINGCHEN', id: selectedPlatform.id }">编辑</el-button>
         </div>
       </el-form-item>
-      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :fixed-binding="forwarding ? form.xingchen?.staffCodeBinding : undefined" :required="statements" />
+      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :fixed-binding="forwarding ? form.xingchen?.staffCodeBinding : undefined" :required="statements" :readonly="readOnly" />
       <el-alert v-if="form.auth === 'API_KEY'" title="保存后在「调用密钥」中为 Key 授权此接口，调用方在 X-API-Key 请求头中携带 Key。" type="info" :closable="false" />
       <el-alert v-if="form.auth === 'PUBLIC'" title="启用后，任何能访问此地址的调用方都可以获取数据。" type="warning" :closable="false" />
     </section>
@@ -340,7 +347,7 @@ onMounted(async () => {
       </template>
     </section>
 
-    <section v-if="sourced || forwarding || form.auth === 'EXTERNAL'" class="editor-section">
+    <section v-if="!readOnly && (sourced || forwarding || form.auth === 'EXTERNAL')" class="editor-section">
       <div class="section-heading"><h3>测试</h3><span>无需先保存{{ forwarding ? ' · 星辰测试使用 blocking 模式' : '' }}</span></div>
       <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份凭证"><el-input v-model="testCredential" type="password" clearable autocomplete="off" placeholder="输入身份凭证（不含前缀）" /></el-form-item>
       <template v-if="statements">
@@ -381,7 +388,7 @@ onMounted(async () => {
             <el-select v-model="form.projectIds" multiple filterable clearable collapse-tags collapse-tags-tooltip :max-collapse-tags="3" placeholder="未归类">
               <el-option v-for="project in projects" :key="project.id" :value="project.id" :label="project.name" />
             </el-select>
-            <el-button @click="creatingProject = true">新建项目</el-button>
+            <el-button v-if="!readOnly" @click="creatingProject = true">新建项目</el-button>
           </div>
         </el-form-item>
         <el-form-item v-if="sourced || forwarding || statements" label="请求超时（秒）"><el-input-number v-model="form.timeoutSeconds" :min="1" :max="statements ? 300 : 120" /></el-form-item>
@@ -390,7 +397,7 @@ onMounted(async () => {
       <el-form-item label="允许的 User-Agent"><el-input v-model="lists.userAgents" type="textarea" :rows="2" placeholder="留空不限制；每行一条，末尾 * 表示前缀匹配" /></el-form-item>
     </el-collapse-item></el-collapse>
 
-    <div class="editor-footer"><div><el-switch v-model="form.enabled" active-text="启用接口" /><span class="muted">{{ form.enabled ? '保存后立即可调用' : '保存为草稿，暂不对外提供服务' }}</span></div><el-button type="primary" native-type="submit" :loading="saving">{{ form.enabled ? '保存并启用' : '保存草稿' }}</el-button></div>
+    <div v-if="!readOnly" class="editor-footer"><div><el-switch v-model="form.enabled" active-text="启用接口" /><span class="muted">{{ form.enabled ? '保存后立即可调用' : '保存为草稿，暂不对外提供服务' }}</span></div><el-button type="primary" native-type="submit" :loading="saving">{{ form.enabled ? '保存并启用' : '保存草稿' }}</el-button></div>
   </el-form>
   <ConnectionEditor v-if="connectionEditor" :key="`${connectionEditor.kind}-${connectionEditor.id}`" :id="connectionEditor.id" :kind="connectionEditor.kind" @close="connectionEditor = undefined" @saved="connectionSaved" />
   <SyncHistoryDialog v-if="showHistory && saved?.id" :api="saved" @close="showHistory = false" />
