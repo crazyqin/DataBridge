@@ -2,6 +2,7 @@
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref } from 'vue'
 import { request, session } from '../api'
+import { copyText } from '../clipboard.ts'
 import UiIcon from '../components/UiIcon.vue'
 
 /** Renders the OpenAPI document the server generates from the tenant's enabled APIs. */
@@ -73,8 +74,8 @@ function example(entry: Entry) {
   return `curl -X POST${header} -H 'Content-Type: application/json' '${origin.value}${entry.path}' --data '${body}'`
 }
 async function copy(text: string) {
-  await navigator.clipboard.writeText(text)
-  ElMessage.success('已复制')
+  if (await copyText(text)) ElMessage.success('已复制')
+  else ElMessage.warning('浏览器不允许复制，请手动选择文本复制')
 }
 onMounted(load)
 </script>

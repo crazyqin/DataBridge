@@ -179,6 +179,32 @@ describe('DataBridge', { skip: !PG_URL && 'set TEST_PG_URL to run integration te
     assert.match(tested.json.message, /secret-value/)
   })
 
+  test('a connection dropped mid-query fails that call, not the process', async () => {
+    await createApi({ name: 'dropped', code: 'dropped', path: '/open/dropped', mode: 'REALTIME',
+      sql: "SELECT pg_sleep(5) IS NULL AS slept, 'dropped-connection-test' AS marker" })
+    const pending = open('/open/dropped')
+    let terminated = false
+    for (let i = 0; i < 50 && !terminated; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100))
+      const result = await source.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+        WHERE query LIKE '%dropped-connection-test%' AND pid <> pg_backend_pid()`)
+      terminated = result.rowCount! > 0
+    }
+    assert.ok(terminated)
+    const response = await pending
+    assert.equal(response.status, 502, response.text)
+    assert.equal((await open('/open/types')).status, 200)
+  })
+
+  test('a data source whose connections all stay busy answers 503, not a connection failure', async () => {
+    await createApi({ name: 'busy', code: 'busy', path: '/open/busy', mode: 'REALTIME', sql: 'SELECT pg_sleep(6) IS NULL AS slept' })
+    // Each data source has five pooled connections; the sixth call waits five seconds for one.
+    const responses = await Promise.all(Array.from({ length: 6 }, () => open('/open/busy')))
+    const statuses = responses.map(response => response.status).sort()
+    assert.deepEqual(statuses, [200, 200, 200, 200, 200, 503], responses.map(response => response.text).join('\n'))
+    assert.match(responses.find(response => response.status === 503)!.json.message, /数据源连接繁忙/)
+  })
+
   test('SQL runs read-only and must be one SELECT', async () => {
     const draft = { name: 'd', code: 'd', path: '/open/d', mode: 'REALTIME', datasourceId }
     const write = await call('POST', '/admin/apis/test', { api: { ...draft, sql: 'WITH gone AS (DELETE FROM databridge_test.item RETURNING id) SELECT * FROM gone' } })

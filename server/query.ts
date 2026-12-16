@@ -60,6 +60,8 @@ export interface QueryResult { rows: Record<string, Json>[]; truncated: boolean;
 export interface Statement { text: string; values: (string | null)[]; maxRows: number }
 interface RawResult { rows: Json[][]; truncated: boolean; columns: string[] }
 const READ_BATCH = 5000
+/** pg-pool's error when no pooled connection became free within connectionTimeoutMillis. */
+const POOL_WAIT_TIMEOUT = 'timeout exceeded when trying to connect'
 
 /** Rows as objects; a large result is converted in slices so that other requests are served in between. */
 async function objects(result: RawResult): Promise<QueryResult> {
@@ -84,8 +86,14 @@ export async function runStatements(pool: pg.Pool, statements: Statement[], time
   try {
     client = await pool.connect()
   } catch (error) {
+    // Every connection of the data source stayed busy for the whole wait: the database is reachable, just saturated.
+    if ((error as Error).message === POOL_WAIT_TIMEOUT) throw new SourceError(503, '数据源连接繁忙，请稍后重试', POOL_WAIT_TIMEOUT)
     throw sourceError(error)
   }
+  // The pool stops listening for errors on a connection it lends out; a connection dropped mid-query (server
+  // restart, terminated backend) would otherwise emit an unhandled 'error' and end the process. The query fails anyway.
+  const dropped = () => {}
+  client.on('error', dropped)
   let broken = false
   let timer: NodeJS.Timeout | undefined
   // Backstop for a hung network, covering every round trip: the server-side timeout normally fires first.
@@ -111,6 +119,7 @@ export async function runStatements(pool: pg.Pool, statements: Statement[], time
   } finally {
     if (!broken) await bounded(client.query('ROLLBACK')).catch(() => { broken = true })
     clearTimeout(timer)
+    client.off('error', dropped)
     client.release(broken)
   }
   // Converted after the connection is back in the pool.

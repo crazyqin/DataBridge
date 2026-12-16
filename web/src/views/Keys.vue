@@ -2,6 +2,7 @@
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref } from 'vue'
 import { confirm, formatTime, request, type Api } from '../api'
+import { copyText } from '../clipboard.ts'
 
 interface Key { id: number; name: string; prefix: string; createdAt: string; lastUsedAt: string | null; version: number; apiIds: number[] }
 
@@ -57,8 +58,8 @@ async function save() {
 }
 
 async function copy() {
-  await navigator.clipboard.writeText(created.value!)
-  ElMessage.success('已复制')
+  if (await copyText(created.value!)) ElMessage.success('已复制')
+  else ElMessage.warning('浏览器不允许复制，请手动选择 Key 复制')
 }
 
 async function revoke(key: Key) {

@@ -95,9 +95,10 @@ export class RequestError extends Error {
   }
 }
 
+/** Tenant members get only the ID, name and status; the connection settings are for administrators. */
 export interface Datasource {
-  id: number; name: string; host: string; port: number; database: string; username: string
-  ssl: 'disable' | 'require' | 'verify'; enabled: boolean; version: number
+  id: number; name: string; host?: string; port?: number; database?: string; username?: string
+  ssl?: 'disable' | 'require' | 'verify'; enabled: boolean; version: number
 }
 
 export interface XingchenConfig {

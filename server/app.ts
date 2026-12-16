@@ -176,7 +176,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     c.get('completeCall')?.(c.res)
   })
 
-  app.use(bodyLimit({ maxSize: 2 * 1024 * 1024, onError: c => send(c, { code: 41301, message: '请求体过大', request_id: c.get('requestId') }, 413) }))
+  const tooLarge = (c: Ctx) => send(c, { code: 41301, message: '请求体过大', request_id: c.get('requestId') }, 413)
+  app.use(bodyLimit({ maxSize: 2 * 1024 * 1024, onError: tooLarge }))
 
   app.onError((error, c) => {
     const requestId = c.get('requestId')
@@ -215,7 +216,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     return admin(c, username ? tenants.account(username) : { username: null })
   })
 
-  app.post('/auth/login', async c => {
+  // Parsed before the password check and its throttling, so anyone could send it: a large body would hold up every request.
+  app.post('/auth/login', bodyLimit({ maxSize: 16 * 1024, onError: tooLarge }), async c => {
     requireCsrfHeader(c)
     const input = await readJson(c)
     const username = typeof input.username === 'string' ? input.username : ''
@@ -287,7 +289,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     return { ...api, externalAuth: member || foreign(api.authConnectionId) ? null : api.externalAuth,
       xingchen: api.xingchen && (member || foreign(api.xingchenConnectionId) ? { ...api.xingchen, baseUrl: '' } : api.xingchen) }
   }
-  const connectionActor = (c: Ctx) => ({ platformAdmin: c.get('scope')!.platformAdmin })
+  /** Who changes something that may be shared with every tenant (connections, the staff directory and its data source). */
+  const sharingActor = (c: Ctx) => ({ platformAdmin: c.get('scope')!.platformAdmin })
   /** Whether a test's identity service belongs to another tenant and its details must stay hidden; platform administrators see them. */
   const sharedFrom = (c: Ctx, owner: number | undefined) => owner !== c.get('scope')!.tenantId && !c.get('scope')!.platformAdmin
   /**
@@ -378,7 +381,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     return c.body(null, 204)
   })
   // all=true is the platform view: every tenant's records and those outside any tenant.
-  app.get('/admin/audit', c => {
+  app.get('/admin/audit', tenantAdmin, c => {
     const all = c.req.query('all') === 'true'
     if (all && !c.get('scope')!.platformAdmin) throw forbidden('需要平台管理员权限')
     return admin(c, audit.list(all ? null : tenantOf(c), c.req.query()))
@@ -396,9 +399,15 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
 
   // ---- data sources ----
 
-  app.get('/admin/datasources', c => admin(c, sources.list(tenantOf(c))))
+  // Members choose a data source for an API by its name; where it points and as whom is for administrators.
+  app.get('/admin/datasources', c => {
+    const list = sources.list(tenantOf(c))
+    return admin(c, c.get('scope')!.role === 'ADMIN' ? list
+      : list.map(({ id, name, enabled, version, createdAt, updatedAt }) => ({ id, name, enabled, version, createdAt, updatedAt })))
+  })
   app.post('/admin/datasources', audited('新增数据源', 'datasource'), tenantAdmin, async c => admin(c, sources.save(tenantOf(c), undefined, await readJson(c)), 201))
-  app.put('/admin/datasources/:id', audited('修改数据源', 'datasource'), tenantAdmin, async c => admin(c, sources.save(tenantOf(c), id(c.req.param('id')), await readJson(c))))
+  app.put('/admin/datasources/:id', audited('修改数据源', 'datasource'), tenantAdmin,
+    async c => admin(c, sources.save(tenantOf(c), id(c.req.param('id')), await readJson(c), sharingActor(c))))
   app.delete('/admin/datasources/:id', audited('删除数据源', 'datasource'), tenantAdmin, c => {
     sources.remove(tenantOf(c), id(c.req.param('id')))
     return c.body(null, 204)
@@ -410,7 +419,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
 
   // Members read the directory to edit access policies; changing it is for administrators.
   app.get('/admin/directory', c => admin(c, apis.directory.get(tenantOf(c))))
-  app.put('/admin/directory', audited('修改人员目录配置'), tenantAdmin, async c => admin(c, apis.directory.save(tenantOf(c), await readJson(c))))
+  app.put('/admin/directory', audited('修改人员目录配置'), tenantAdmin, async c => admin(c, apis.directory.save(tenantOf(c), await readJson(c), sharingActor(c))))
   app.put('/admin/directory/sharing', audited('修改人员目录共享'), platformAdmin, async c => admin(c, apis.directory.setShared(tenantOf(c), await readJson(c))))
   app.put('/admin/directory/source', audited('切换人员目录来源'), tenantAdmin, async c => admin(c, apis.directory.useShared(tenantOf(c), await readJson(c))))
   app.post('/admin/directory/preview', audited('预览人员目录'), tenantAdmin, async c => admin(c, await apis.directory.preview(tenantOf(c), await readJson(c)).catch(withDetail)))
@@ -419,7 +428,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.get('/admin/directory/members', c => admin(c, apis.directory.members(tenantOf(c), (c.req.query('search') ?? '').slice(0, 200), paging(c.req.query(), 200, 50))))
   app.get('/admin/directory/options', c => admin(c, apis.directory.options(tenantOf(c))))
   app.get('/admin/directory/history/:id/candidate', c => admin(c, apis.directory.candidate(tenantOf(c), id(c.req.param('id')), paging(c.req.query(), 200, 50))))
-  app.post('/admin/directory/history/:id/force', audited('强制覆盖人员目录'), tenantAdmin, c => admin(c, apis.directory.force(tenantOf(c), id(c.req.param('id')))))
+  app.post('/admin/directory/history/:id/force', audited('强制覆盖人员目录'), tenantAdmin,
+    c => admin(c, apis.directory.force(tenantOf(c), id(c.req.param('id')), sharingActor(c))))
   app.post('/admin/access/preview', audited('预览人员授权'), async c => {
     const input = await readJson(c)
     if (typeof input.staffNo !== 'string' || !input.staffNo.trim() || input.staffNo.length > 300) throw bad('请填写工号')
@@ -430,11 +440,11 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.get('/admin/connections', c => admin(c, apis.connections.list(tenantOf(c))))
   app.get('/admin/connections/:id', tenantAdmin, c => admin(c, apis.connections.publicView(apis.connections.get(tenantOf(c), id(c.req.param('id'))))))
   app.post('/admin/connections', audited('新建连接', 'connection'), tenantAdmin,
-    async c => admin(c, apis.connections.publicView(apis.connections.save(tenantOf(c), undefined, await readJson(c), connectionActor(c))), 201))
+    async c => admin(c, apis.connections.publicView(apis.connections.save(tenantOf(c), undefined, await readJson(c), sharingActor(c))), 201))
   app.put('/admin/connections/:id', audited('修改连接', 'connection'), tenantAdmin,
-    async c => admin(c, apis.connections.publicView(apis.connections.save(tenantOf(c), id(c.req.param('id')), await readJson(c), connectionActor(c)))))
+    async c => admin(c, apis.connections.publicView(apis.connections.save(tenantOf(c), id(c.req.param('id')), await readJson(c), sharingActor(c)))))
   app.delete('/admin/connections/:id', audited('删除连接', 'connection'), tenantAdmin, c => {
-    apis.connections.remove(tenantOf(c), id(c.req.param('id')), connectionActor(c))
+    apis.connections.remove(tenantOf(c), id(c.req.param('id')), sharingActor(c))
     return c.body(null, 204)
   })
 

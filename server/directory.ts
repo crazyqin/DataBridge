@@ -16,6 +16,8 @@ export interface DirectoryConfig {
   mapping: { staffNo: string; name: string; departments: string[]; employmentUnified: string; employmentLocal: string; posts: string[] }
 }
 interface State { config: string; version: number; snapshot_version: number; synced_at: string | null; shared: number }
+/** Who changes a directory: a shared one is the platform administrators' to change. */
+export interface DirectoryActor { platformAdmin: boolean }
 interface SyncRow {
   id: number; status: string; candidate: string | null; config_version: number; source_version: number; baseline_version: number
 }
@@ -142,7 +144,16 @@ export class Directory {
     return result
   }
 
-  save(tenantId: number, input: JsonObject) {
+  /**
+   * A shared directory decides access for other tenants too, so while it is shared only platform administrators
+   * change what it holds: its settings, a forced overwrite and the data source it reads (Sources.save).
+   */
+  private guardShared(tenantId: number, actor: DirectoryActor, action: string) {
+    if (this.state(tenantId)?.shared === 1 && !actor.platformAdmin) throw forbidden(`共享的人员目录只能由平台管理员${action}`)
+  }
+
+  save(tenantId: number, input: JsonObject, actor: DirectoryActor = { platformAdmin: false }) {
+    this.guardShared(tenantId, actor, '修改')
     const settings = this.validate(tenantId, input)
     const expected = integer(input, 'version', '目录配置版本', 0, Number.MAX_SAFE_INTEGER)
     transaction(this.db, () => {
@@ -240,8 +251,9 @@ export class Directory {
     this.db.prepare('UPDATE staff_directory SET snapshot_version = snapshot_version + 1, synced_at = ? WHERE tenant_id = ?').run(now(), tenantId)
     this.db.prepare('UPDATE directory_sync SET status = ?, candidate = NULL, finished_at = ? WHERE id = ?').run(forced ? 'FORCED' : 'SUCCESS', now(), id)
   }
-  force(tenantId: number, id: number) {
+  force(tenantId: number, id: number, actor: DirectoryActor = { platformAdmin: false }) {
     if (this.running.has(tenantId)) throw conflict('目录正在同步，请稍后覆盖')
+    this.guardShared(tenantId, actor, '强制覆盖')
     transaction(this.db, () => this.publish(tenantId, id, true))
     return this.get(tenantId)
   }

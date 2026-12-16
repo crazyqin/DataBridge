@@ -222,10 +222,13 @@ test('members work on APIs while administrators manage connections, keys and mem
       url: 'https://identity.example.invalid/verify', inputHeader: 'Authorization', bindings: [] } }, 'sales')).json
 
     assert.equal((await c('GET', '/admin/apis')).status, 200)
-    assert.equal((await c('GET', '/admin/datasources')).status, 200)
+    // Members pick a data source by name; where it points and as whom stays with the administrators.
+    const hr = (await bob('POST', '/admin/datasources', { ...datasource, name: 'HR' }, 'sales')).json
+    assert.deepEqual(Object.keys((await c('GET', '/admin/datasources')).json[0]).sort(), ['createdAt', 'enabled', 'id', 'name', 'updatedAt', 'version'])
+    assert.equal((await bob('GET', '/admin/datasources', undefined, 'sales')).json[0].host, hr.host)
     assert.equal((await c('GET', '/admin/connections')).status, 200)
     for (const [method, path, body] of [
-      ['GET', '/admin/keys'], ['POST', '/admin/keys', { name: 'x', apiIds: [] }], ['GET', '/admin/members'],
+      ['GET', '/admin/keys'], ['POST', '/admin/keys', { name: 'x', apiIds: [] }], ['GET', '/admin/members'], ['GET', '/admin/audit'],
       ['POST', '/admin/datasources', datasource], ['GET', `/admin/connections/${identity.id}`],
       ['POST', '/admin/connections', { name: 'x', kind: 'XINGCHEN', config: { baseUrl: 'https://agent.example.invalid/v1' } }],
       ['PUT', '/admin/directory', {}], ['POST', '/admin/directory/sync'],
@@ -430,6 +433,19 @@ test('a platform administrator shares one staff directory; each tenant decides a
 
     // The other way round: the default tenant uses the sales directory, so sales cannot be deleted.
     assert.equal((await admin('PUT', '/admin/directory/sharing', { shared: true }, 'sales')).status, 200)
+    // While shared, it decides access in other tenants: its own tenant's administrators can no longer change what it
+    // holds, through its settings, a forced overwrite or the data source it reads. Platform administrators can.
+    const hr = (await s('POST', '/admin/datasources', { name: 'HR', host: 'hr.example.invalid', database: 'hr', username: 'reader', password: 'synthetic-password' })).json
+    f.db.prepare('UPDATE staff_directory SET config = ? WHERE tenant_id = ?')
+      .run(encrypt(f.config.secretKey, JSON.stringify({ datasourceId: hr.id, sql: 'SELECT * FROM sales_staff' })), sales)
+    const shared = (await s('GET', '/admin/directory')).json
+    assert.equal((await s('PUT', '/admin/directory', { ...shared.config, version: shared.version })).status, 403)
+    assert.equal((await s('POST', '/admin/directory/history/1/force')).status, 403)
+    assert.equal((await s('PUT', `/admin/datasources/${hr.id}`, { ...hr, host: 'elsewhere.example.invalid' })).status, 403)
+    assert.equal((await admin('POST', '/admin/directory/history/1/force', undefined, 'sales')).status, 409, 'past the guard: no such batch')
+    assert.equal((await admin('PUT', `/admin/datasources/${hr.id}`, { ...hr, name: 'HR 主库' }, 'sales')).status, 200)
+    const other = (await s('POST', '/admin/datasources', { name: 'CRM', host: 'crm.example.invalid', database: 'crm', username: 'reader', password: 'synthetic-password' })).json
+    assert.equal((await s('PUT', `/admin/datasources/${other.id}`, { ...other, name: 'CRM 主库' })).status, 200, 'other data sources stay the tenant\'s')
     assert.equal((await admin('PUT', '/admin/directory/source', { useShared: true })).json.sharedDirectory.name, '销售')
     assert.equal((await admin('POST', `/admin/tenants/${sales}/disable`)).status, 200)
     assert.equal((await admin('DELETE', `/admin/tenants/${sales}`)).status, 409)

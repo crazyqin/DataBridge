@@ -144,6 +144,38 @@ test('previews remain bounded in UTF-8 and malformed JSON retains its original t
   assert.ok(!malformed.trace.body!.endsWith('\uFFFD'))
 })
 
+test('a large body sent before any check does not hold up the server', async () => {
+  // Parsing 2 MiB of numbers with exact-number handling took about 1.5 seconds on the main thread.
+  const numbers = '[' + Array(1024 * 1024 - 1).fill('1').join(',') + ']'
+  const diagnostic = callDiagnostics(new Request('https://bridge.example.invalid/open/test', { method: 'POST' }))
+  let started = performance.now()
+  diagnostic.captureBody(numbers)
+  assert.ok(performance.now() - started < 300)
+  assert.equal(diagnostic.trace.body, numbers.slice(0, 8192))
+  assert.equal(diagnostic.trace.bodyTruncated, true)
+  assert.match(diagnostic.trace.bodyNote!, /超过 16 KiB/)
+
+  const f = fixture()
+  try {
+    const api = f.apis.save(DEFAULT_TENANT, undefined, { ...definition, method: 'POST', auth: 'API_KEY' })
+    started = performance.now()
+    const rejected = await f.app.request('/open/request-logs', { method: 'POST', headers: { 'X-API-Key': 'invalid-synthetic-key' }, body: numbers })
+    assert.equal(rejected.status, 401)
+    assert.ok(performance.now() - started < 500)
+    assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].apiId, api.id)
+
+    started = performance.now()
+    const login = await f.app.request('/auth/login', { method: 'POST', headers: { 'X-Requested-With': 'DataBridge' }, body: numbers })
+    assert.equal(login.status, 413)
+    assert.equal((await login.json()).code, 41301)
+    assert.ok(performance.now() - started < 300)
+    await f.auth.bootstrap()
+    const signedIn = await f.app.request('/auth/login', { method: 'POST', headers: { 'X-Requested-With': 'DataBridge' },
+      body: JSON.stringify({ username: 'admin', password: 'synthetic-log-password' }) })
+    assert.equal(signedIn.status, 200)
+  } finally { await f.close() }
+})
+
 test('GET, POST, rejected authorization and invalid parameters retain request details with actual status', async () => {
   const f = fixture()
   try {

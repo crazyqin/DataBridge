@@ -8,7 +8,7 @@
 
 | 项目 | 规则 |
 | --- | --- |
-| 登录 | `POST /auth/login` 接收 `{"username","password"}`，成功后返回 HttpOnly 会话 Cookie `databridge_session`。会话空闲 4 小时失效 |
+| 登录 | `POST /auth/login` 接收 `{"username","password"}`（请求体最多 16 KiB，超过返回 413），成功后返回 HttpOnly 会话 Cookie `databridge_session`。会话空闲 4 小时失效 |
 | CSRF | 除 GET 外，`/auth/*` 和 `/admin/*` 的请求必须带 `X-Requested-With: DataBridge`，否则返回 403 |
 | 租户 | `X-DataBridge-Tenant: {租户编码}` 指定请求作用的租户，缺省为默认空间（`default`）。下载链接无法带请求头，GET 请求也可以用查询参数 `?tenant={编码}`。平台级接口（第 3 节）忽略租户 |
 | 内容 | 请求和响应都是 JSON（`application/json; charset=utf-8`）。大整数和精确小数原样输出，不会变成浮点数 |
@@ -110,7 +110,7 @@
 | POST | `/admin/members` | 管理员 | `{username, role: "ADMIN" \| "MEMBER"}`，账号须已存在 |
 | PUT | `/admin/members/:username` | 管理员 | `{role}`；租户至少保留一名管理员 |
 | DELETE | `/admin/members/:username` | 管理员 | 204 |
-| GET | `/admin/audit` | 成员 | 本租户操作记录（游标分页，`limit` 默认 100，最大 500；可加 `username`） |
+| GET | `/admin/audit` | 管理员 | 本租户操作记录（游标分页，`limit` 默认 100，最大 500；可加 `username`） |
 | GET/POST | `/admin/tenant-exports` | 管理员 | 本租户数据导出：列表 / 开始（202）。不含其他租户共享的连接和人员目录、平台加密密钥及密码哈希 |
 | GET/DELETE | `/admin/tenant-exports/:id`、`…/:id/download` | 管理员 | 状态、下载（链接可带 `?tenant=`）、删除 |
 
@@ -118,8 +118,8 @@
 
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/admin/datasources` | 成员 | 数据源列表（不含密码） |
-| POST / PUT / DELETE | `/admin/datasources[/:id]` | 管理员 | `{name, host, port, database, username, password, ssl, enabled, version}`；更新时密码留空保留原值 |
+| GET | `/admin/datasources` | 成员 | 数据源列表（不含密码）。成员只得到 `id`、`name`、`enabled`、`version` 和时间，不含地址、库名和账号 |
+| POST / PUT / DELETE | `/admin/datasources[/:id]` | 管理员 | `{name, host, port, database, username, password, ssl, enabled, version}`；更新时密码留空保留原值。共享人员目录所用的数据源只有平台管理员能修改（403） |
 | POST | `/admin/datasources/:id/test` | 管理员 | 测试连接 |
 | GET | `/admin/connections` | 成员 | 本租户连接及其他租户共享的连接；不含地址和凭据。`owned: false` 表示只能选用 |
 | GET | `/admin/connections/:id` | 管理员 | 本租户连接的完整配置（Studio 服务凭据不返回） |
@@ -131,13 +131,13 @@
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/admin/directory` | 成员 | 本租户目录状态，含 `usingShared`、`sharedDirectory`、`shared`、`usedByOtherTenants` |
-| PUT | `/admin/directory` | 管理员 | 保存同步配置（含 `version`） |
+| PUT | `/admin/directory` | 管理员 | 保存同步配置（含 `version`）；目录共享期间只有平台管理员可以保存（403） |
 | PUT | `/admin/directory/sharing` | 平台管理员 | `{shared}`：把本租户的目录共享给所有租户 |
 | PUT | `/admin/directory/source` | 管理员 | `{useShared}`：人员授权改用共享目录或切回自己的 |
 | POST | `/admin/directory/preview`、`/admin/directory/sync` | 管理员 | 预览 SQL 和映射、立即同步 |
 | GET | `/admin/directory/history` | 成员 | 同步历史（游标分页，`limit` 默认 50，最大 200） |
 | GET | `/admin/directory/history/:id/candidate` | 成员 | 待覆盖批次的差异（页码分页，`pageSize` 默认 50，最大 200） |
-| POST | `/admin/directory/history/:id/force` | 管理员 | 强制覆盖 |
+| POST | `/admin/directory/history/:id/force` | 管理员 | 强制覆盖；目录共享期间只有平台管理员可以执行（403） |
 | GET | `/admin/directory/members?search=` | 成员 | 授权依据的目录中的人员（页码分页，`pageSize` 默认 50，最大 200） |
 | GET | `/admin/directory/options` | 成员 | 部门、用工方式、岗位选项 |
 | POST | `/admin/access/preview` | 成员 | `{policy, staffNo}`，预览人员授权结果 |

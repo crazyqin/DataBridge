@@ -1,7 +1,7 @@
 import pg from 'pg'
 import { decrypt, encrypt, type Config } from './config.ts'
 import { now, type Db } from './db.ts'
-import { bad, conflict, notFound } from './errors.ts'
+import { bad, conflict, forbidden, notFound } from './errors.ts'
 import { choice, flag, integer, text } from './input.ts'
 import type { JsonObject } from './json.ts'
 import { runQuery } from './query.ts'
@@ -65,7 +65,7 @@ export class Sources {
     return toSource(this.row(undefined, id))
   }
 
-  save(tenantId: number, id: number | undefined, input: JsonObject): Datasource {
+  save(tenantId: number, id: number | undefined, input: JsonObject, actor: { platformAdmin: boolean } = { platformAdmin: false }): Datasource {
     const name = text(input, 'name', '名称', { max: 100 })
     const host = text(input, 'host', '主机', { max: 255, pattern: /^[A-Za-z0-9.\-:\[\]_]+$/ })
     const port = integer(input, 'port', '端口', 1, 65535, 5432)
@@ -87,6 +87,8 @@ export class Sources {
       const version = integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
       const current = this.row(tenantId, id)
       if (current.version !== version) throw conflict('数据源已被修改，请刷新后再保存')
+      // The people of a shared directory decide access in other tenants too; see Directory.guardShared.
+      if (!actor.platformAdmin && this.directoryConfig(tenantId, true)?.datasourceId === id) throw forbidden('共享的人员目录使用的数据源只能由平台管理员修改')
       const secret = password ? encrypt(this.config.secretKey, password) : current.password
       this.db.prepare(`UPDATE datasource SET name = ?, host = ?, port = ?, database = ?, username = ?, password = ?, ssl = ?,
         enabled = ?, version = version + 1, updated_at = ? WHERE id = ?`)
@@ -99,10 +101,15 @@ export class Sources {
     return this.get(tenantId, id)
   }
 
+  /** The tenant's own staff directory settings, if it has any (and, with sharedOnly, shares them). */
+  private directoryConfig(tenantId: number, sharedOnly = false): { datasourceId: number } | undefined {
+    const directory = this.db.prepare(`SELECT config FROM staff_directory WHERE tenant_id = ?${sharedOnly ? ' AND shared = 1' : ''}`).get(tenantId)
+    return directory ? JSON.parse(decrypt(this.config.secretKey, String(directory.config))) : undefined
+  }
+
   remove(tenantId: number, id: number) {
     this.row(tenantId, id)
-    const directory = this.db.prepare('SELECT config FROM staff_directory WHERE tenant_id = ?').get(tenantId)
-    if (directory && JSON.parse(decrypt(this.config.secretKey, String(directory.config))).datasourceId === id) throw conflict('数据源正在被人员目录使用，无法删除')
+    if (this.directoryConfig(tenantId)?.datasourceId === id) throw conflict('数据源正在被人员目录使用，无法删除')
     try {
       this.db.prepare('DELETE FROM datasource WHERE id = ?').run(id)
     } catch (error) {

@@ -442,7 +442,7 @@ onMounted(async () => {
         </el-form-item>
       </template>
       <template v-if="statements">
-        <el-form-item label="数据源" required data-check="datasource"><el-select v-model="form.datasourceId" placeholder="选择 PostgreSQL 数据源" style="width: 100%"><el-option v-for="source in sources" :key="source.id" :label="`${source.name}（${source.username}@${source.database}）`" :value="source.id" /></el-select>
+        <el-form-item label="数据源" required data-check="datasource"><el-select v-model="form.datasourceId" placeholder="选择 PostgreSQL 数据源" style="width: 100%"><el-option v-for="source in sources" :key="source.id" :label="source.username ? `${source.name}（${source.username}@${source.database}）` : source.name" :value="source.id" /></el-select>
           <div class="field-help">调用方能查询的表、视图和函数，完全由这个数据源的数据库账号权限决定。不同人群需要不同权限时，请分别建接口、绑定不同账号。</div></el-form-item>
         <el-form-item label="默认 search_path（可选）"><el-input v-model="form.searchPath" class="mono" placeholder="如 dw, public；留空使用账号默认值" /></el-form-item>
         <div class="identity-hint"><strong>调用方式</strong><p class="muted">POST JSON 请求体 <code>{"sql": "SELECT …", "maxRows": 200}</code>。只接受一条 SELECT、WITH、VALUES、TABLE、SHOW 或 EXPLAIN 语句，在只读事务中执行；每次调用使用独立的数据库连接。<code>maxRows</code> 默认 200，不能超过「最大行数」，超出时截断。SQL 出错时返回数据库的原始错误。</p></div>
