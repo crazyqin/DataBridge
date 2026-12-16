@@ -118,7 +118,7 @@ export function dataPreview(rows: Json[], meta: Json): { text: string; truncated
 
 const CREDENTIAL_HEADERS = ['authorization', 'proxy-authorization', 'cookie', 'x-api-key']
 const UNMATCHED_NOTE = '未匹配到启用的接口，不记录请求内容'
-const FORMATTED_BODY_CHARS = 16 * 1024
+const FORMATTED_BODY_BYTES = 16 * 1024
 const LARGE_BODY_NOTE = '请求体超过 16 KiB，以下为未格式化的原文预览'
 
 /**
@@ -166,7 +166,7 @@ export function callDiagnostics(request: Request, api?: Api, clientAddress = 'un
       if (!recordContent) return
       // Captured before the caller is verified. Formatting parses the whole body, which costs about a second per
       // 2 MB of numbers, so only bodies that fit a formatted preview are formatted; the query parses the rest later.
-      if (raw.length > FORMATTED_BODY_CHARS) {
+      if (Buffer.byteLength(raw, 'utf8') > FORMATTED_BODY_BYTES) {
         const preview = diagnosticPreview(raw)
         trace.body = preview.text; trace.bodyTruncated = preview.truncated; trace.bodyNote = LARGE_BODY_NOTE
         return

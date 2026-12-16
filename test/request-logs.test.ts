@@ -155,6 +155,23 @@ test('a large body sent before any check does not hold up the server', async () 
   assert.equal(diagnostic.trace.bodyTruncated, true)
   assert.match(diagnostic.trace.bodyNote!, /超过 16 KiB/)
 
+  // The limit counts UTF-8 bytes: 5000 Chinese characters are 15000 bytes but only 5000 UTF-16 code units.
+  const chinese = (padding: number) => `{"q":"${'长'.repeat(5000)}${'a'.repeat(padding)}"}`
+  const atLimit = chinese(16 * 1024 - 8 - 15000)
+  assert.equal(Buffer.byteLength(atLimit, 'utf8'), 16 * 1024)
+  const formatted = callDiagnostics(new Request('https://bridge.example.invalid/open/test', { method: 'POST' }))
+  formatted.captureBody(atLimit)
+  assert.match(formatted.trace.body!, /^\{\n {2}"q": "长/)
+  assert.equal(formatted.trace.bodyNote, null)
+  const overLimit = chinese(16 * 1024 - 8 - 15000 + 1)
+  assert.ok(overLimit.length < 16 * 1024)
+  const raw = callDiagnostics(new Request('https://bridge.example.invalid/open/test', { method: 'POST' }))
+  raw.captureBody(overLimit)
+  assert.match(raw.trace.body!, /^\{"q":"长/)
+  assert.ok(Buffer.byteLength(raw.trace.body!) <= 8192)
+  assert.equal(raw.trace.bodyTruncated, true)
+  assert.match(raw.trace.bodyNote!, /超过 16 KiB/)
+
   const f = fixture()
   try {
     const api = f.apis.save(DEFAULT_TENANT, undefined, { ...definition, method: 'POST', auth: 'API_KEY' })
