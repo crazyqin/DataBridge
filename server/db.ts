@@ -505,6 +505,8 @@ const MIGRATIONS: Migration[] = [
     error TEXT,
     result TEXT
   );`,
+  // 2.4.0: realtime APIs may let identical calls in flight share one query (see Flights); off unless switched on.
+  `ALTER TABLE api ADD COLUMN coalesce_requests INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 /**

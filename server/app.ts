@@ -5,7 +5,7 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono, type Context, type MiddlewareHandler } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
-import type { Api, Apis, Row } from './apis.ts'
+import type { Api, Apis, CallOptions, Row } from './apis.ts'
 import { userAgentAllowed } from './apis.ts'
 import { Exports, type ExportOwner } from './exports.ts'
 import type { Auth } from './auth.ts'
@@ -16,7 +16,7 @@ import { bad, forbidden, HttpError, notFound, unauthorized } from './errors.ts'
 import { body, cursor, id, integer, paging } from './input.ts'
 import { parse, stringify, stringifyForBrowser, type Json, type JsonObject } from './json.ts'
 import type { Logs, LogView } from './logs.ts'
-import { SourceError, SqlError, type SqlResult } from './query.ts'
+import { emptyTiming, SourceError, SqlError, type SqlResult } from './query.ts'
 import { emptySqlTrace, SqlRunner } from './sql-api.ts'
 import type { QueryIdentity } from './external-auth.ts'
 import type { Sources } from './sources.ts'
@@ -24,7 +24,7 @@ import { ExternalAuth, TEST_CREDENTIAL_HEADER, validateExternalAuth } from './ex
 import { logTraceFor, MEMBER_OUTCOME, outcomeOnly, type ExternalAuthTrace } from './auth-diagnostics.ts'
 import { Xingchen } from './xingchen.ts'
 import { DataSkill } from './dataskill.ts'
-import { callDiagnostics, dataPreview, withoutStatement } from './request-diagnostics.ts'
+import { callDiagnostics, dataPreview, withoutStatement, type QueryCallTiming } from './request-diagnostics.ts'
 import { pause } from './row-store.ts'
 import type { OpenResult } from './row-worker.ts'
 import { validatePolicy, type AccessDecision } from './access.ts'
@@ -755,25 +755,37 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       }
       const paging = pagination(api, input)
       diagnostic.parameters(paging.input, paging.page, paging.pageSize)
-      // Stored rows are read by the row workers; only queries against the tenant's databases take a slot.
-      const release = api.mode === 'REALTIME' ? queries.take(api.tenantId) : () => {}
-      if (!release) throw new HttpError(503, '服务繁忙，请稍后再试')
       let rows: Row[] | undefined
       let stored: OpenResult | undefined
       let total: number | undefined
-      try {
-        if (api.mode !== 'REALTIME') {
-          stored = await apis.queryStored(api, paging.input, identity, paging.page, paging.pageSize)
-          total = stored.total
-        } else if (paging.page !== undefined && paging.pageSize !== undefined) {
-          const result = await apis.queryPage(api, paging.input, paging.page, paging.pageSize, identity)
-          rows = result.rows
-          total = result.total
-        } else {
-          rows = await apis.query(api, paging.input, identity)
+      if (api.mode !== 'REALTIME') {
+        stored = await apis.queryStored(api, paging.input, identity, paging.page, paging.pageSize)
+        total = stored.total
+      } else {
+        // Stored rows are read by the row workers; only queries against the tenant's databases take a slot, and a call
+        // that waits for an identical one in flight takes none.
+        const timing = emptyTiming()
+        const queryTiming: QueryCallTiming = { slots: null, acquireMs: 0, newConnection: false, pool: null, executeMs: 0, readMs: 0,
+          convertMs: 0, serializeMs: 0, joined: null }
+        diagnostic.trace.queryTiming = queryTiming
+        const call: CallOptions = { requestId, timing, joined: leader => { queryTiming.joined = leader },
+          slot: () => {
+            queryTiming.slots = queries.usage(api.tenantId)
+            return queries.take(api.tenantId)
+          } }
+        try {
+          if (paging.page !== undefined && paging.pageSize !== undefined) {
+            const result = await apis.queryPage(api, paging.input, paging.page, paging.pageSize, identity, call)
+            rows = result.rows
+            total = result.total
+          } else {
+            rows = await apis.query(api, paging.input, identity, call)
+          }
+        } finally {
+          Object.assign(queryTiming, { acquireMs: Math.round(timing.acquireMs), newConnection: timing.newConnection,
+            pool: queryTiming.joined || !timing.pool.max ? null : timing.pool, executeMs: Math.round(timing.executeMs),
+            readMs: Math.round(timing.readMs), convertMs: Math.round(timing.convertMs) })
         }
-      } finally {
-        release()
       }
       count = stored ? stored.count : rows!.length
       const meta: Record<string, Json> = { count, source: api.mode, request_id: requestId }
@@ -786,7 +798,11 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
         meta.has_more = paging.page! * paging.pageSize! < total
       }
       diagnostic.stage('response')
-      return stored ? sendRows(c, stored.chunks, stored.preview.map(row => parse(row)), meta) : sendRows(c, await rowChunks(rows!), rows!, meta)
+      if (stored) return sendRows(c, stored.chunks, stored.preview.map(row => parse(row)), meta)
+      const serializing = performance.now()
+      const chunks = await rowChunks(rows!)
+      if (diagnostic.trace.queryTiming) diagnostic.trace.queryTiming.serializeMs = Math.round(performance.now() - serializing)
+      return sendRows(c, chunks, rows!, meta)
     } catch (e) {
       error = e instanceof HttpError ? e.message : '服务器内部错误'
       throw e

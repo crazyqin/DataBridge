@@ -39,7 +39,7 @@ const blank: Api = {
   externalAuth: null, xingchen: null, authConnectionId: null, xingchenConnectionId: null,
   sql: '', params: [], fields: [], filters: [], keyFields: [], cron: '0 */30 * * * *',
   cronTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', allowEmpty: false,
-  timeoutSeconds: 10, maxRows: 10000, enabled: false,
+  timeoutSeconds: 10, maxRows: 10000, enabled: false, coalesce: false,
 }
 
 // Deep copy through JSON: the prop is a reactive proxy, which structuredClone rejects.
@@ -567,6 +567,10 @@ onMounted(async () => {
         </el-form-item>
         <el-form-item v-if="sourced || forwarding || statements" label="请求超时（秒）"><el-input-number v-model="form.timeoutSeconds" :min="1" :max="statements ? 300 : 120" /></el-form-item>
         <el-form-item v-if="!forwarding" label="最大行数"><el-input-number v-model="form.maxRows" :min="1" :max="statements ? 10000 : 1000000" /></el-form-item>
+        <el-form-item v-if="form.mode === 'REALTIME'" label="合并相同的并发请求">
+          <el-switch v-model="form.coalesce" />
+          <div class="field-help">开启后，参数、调用人身份完全相同且正在执行的请求只查询一次数据库，其余请求等待同一结果；不缓存已完成的结果，每个请求仍各自验证身份、检查权限和记录日志。仅适用于结果只取决于参数和身份、没有副作用的查询。</div>
+        </el-form-item>
       </div>
       <el-form-item label="允许的 User-Agent"><el-input v-model="lists.userAgents" type="textarea" :rows="2" placeholder="留空不限制；每行一条，末尾 * 表示前缀匹配" /></el-form-item>
     </el-collapse-item></el-collapse>

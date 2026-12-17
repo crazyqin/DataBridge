@@ -131,6 +131,20 @@ onMounted(async () => {
       <div v-if="detail.request?.steps?.length" class="call-steps" aria-label="各处理阶段耗时">
         <div v-for="(step, index) in detail.request.steps" :key="index" :class="{ failed: !step.ok }"><span>{{ stages[step.stage] }}</span><strong>{{ step.elapsedMs }} ms</strong><small>{{ step.ok ? '完成' : '失败' }}</small></div>
       </div>
+      <template v-if="detail.request?.queryTiming">
+        <h4>查询耗时细分</h4>
+        <p v-if="detail.request.queryTiming.joined" class="muted">与正在执行的相同请求合并，等待并共用了它的结果，本次没有单独查询数据库（Request ID <code>{{ detail.request.queryTiming.joined }}</code>）。</p>
+        <div class="call-steps" aria-label="查询耗时细分">
+          <div v-if="detail.request.queryTiming.slots"><span>租户并发名额</span><strong>{{ detail.request.queryTiming.slots.active }} / {{ detail.request.queryTiming.slots.limit }}</strong><small>申请时已占用</small></div>
+          <div v-if="!detail.request.queryTiming.joined"><span>{{ detail.request.queryTiming.newConnection ? '建立数据库连接' : '等待数据源连接' }}</span><strong>{{ detail.request.queryTiming.acquireMs }} ms</strong>
+            <small v-if="detail.request.queryTiming.pool">连接池 {{ detail.request.queryTiming.pool.total - detail.request.queryTiming.pool.idle }}/{{ detail.request.queryTiming.pool.max }} 在用 · {{ detail.request.queryTiming.pool.waiting }} 排队</small></div>
+          <div v-if="!detail.request.queryTiming.joined"><span>执行 SQL</span><strong>{{ detail.request.queryTiming.executeMs }} ms</strong><small>至返回首批数据</small></div>
+          <div v-if="!detail.request.queryTiming.joined"><span>读取结果</span><strong>{{ detail.request.queryTiming.readMs }} ms</strong><small>其余数据</small></div>
+          <div v-if="!detail.request.queryTiming.joined"><span>数据转换</span><strong>{{ detail.request.queryTiming.convertMs }} ms</strong><small>DataBridge 处理</small></div>
+          <div><span>序列化</span><strong>{{ detail.request.queryTiming.serializeMs }} ms</strong><small>生成响应</small></div>
+        </div>
+        <p class="muted">响应发送到网络的时间不在其中：日志在响应交给网络时写入。</p>
+      </template>
       <el-tabs v-model="detailTab">
         <el-tab-pane label="请求与结果" name="request">
           <template v-if="detail.request">

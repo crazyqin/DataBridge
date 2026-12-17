@@ -72,6 +72,9 @@ export interface CallRequestTrace {
   statusText?: string; responseHeaders?: string; responseHeadersTruncated?: boolean
   responseBody?: string | null; responseBodyTruncated?: boolean; responseBodyNote?: string | null; responseBytes?: number
   stream?: { bytes: number; events: number; lastEvent: string | null }
+  queryTiming?: { slots: { active: number; limit: number } | null; acquireMs: number; newConnection: boolean
+    pool: { total: number; idle: number; waiting: number; max: number } | null; executeMs: number; readMs: number; convertMs: number
+    serializeMs: number; joined: string | null }
   sql?: { text: string | null; maxRows: number | null; staffNo: string | null; datasourceId: number | null; queuedMs: number | null
     executionMs: number | null; columns: string[] | null; truncated: boolean | null; sqlstate: string | null
     truncatedBy?: 'rows' | 'bytes' | null; bytes?: number | null; message?: string | null; position?: number | null; hidden?: boolean }
@@ -155,7 +158,7 @@ export interface Api {
   xingchen: XingchenConfig | null
   userAgents: string[]; mode: Mode; datasourceId: number | null; sql: string | null; searchPath?: string | null
   params: Field[]; fields: Field[]; filters: string[]; keyFields: string[]; cron: string | null; cronTimezone: string | null; allowEmpty: boolean
-  timeoutSeconds: number; maxRows: number; enabled: boolean; version?: number
+  timeoutSeconds: number; maxRows: number; enabled: boolean; coalesce?: boolean; version?: number
   syncAt?: string | null; syncStatus?: string | null; syncCount?: number | null; syncError?: string | null; nextSyncAt?: string | null
 }
 

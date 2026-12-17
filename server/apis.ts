@@ -12,7 +12,8 @@ import { bad, conflict, forbidden, HttpError, notFound } from './errors.ts'
 import { AUTH_PARAM_PREFIX, type ExternalAuthConfig, type QueryIdentity } from './external-auth.ts'
 import { choice, flag, integer, list, NAME, names, text, type Cursor } from './input.ts'
 import { isObject, parse, stringify, type Json, type JsonObject } from './json.ts'
-import { emptyTiming, runQuery, runStatements, SourceError } from './query.ts'
+import { emptyTiming, runQuery, runStatements, SourceError, type QueryTiming } from './query.ts'
+import { Flights } from './singleflight.ts'
 import type { Sources } from './sources.ts'
 import { parseSql, positional } from './sql.ts'
 import { filterSignature, NULL_KEY, REMARK_FIELD, type RowFilter } from './row-data.ts'
@@ -59,6 +60,8 @@ export interface Api {
   timeoutSeconds: number
   maxRows: number
   enabled: boolean
+  /** Realtime APIs: identical calls in flight wait for the running one's result instead of querying again. */
+  coalesce: boolean
   version: number
   syncAt: string | null
   syncStatus: string | null
@@ -93,6 +96,16 @@ export interface SyncStats extends WriteProgress {
 const emptySyncStats = (): SyncStats => ({ ...emptyProgress('connect'), stage: 'connect', rows: 0, connectMs: 0, queryMs: 0, prepareMs: 0,
   switchMs: 0, totalMs: 0, rowsPerSecond: null, cleanupMs: null, failedStage: null })
 
+/** How an open call runs its query; without requestId it is not counted or joined with identical calls. */
+export interface CallOptions {
+  requestId?: string
+  timing?: QueryTiming
+  /** Takes the tenant's query slot; a call that waits for an identical one in flight needs none. */
+  slot?: () => (() => void) | undefined
+  /** Told the request ID of the identical call whose result this one takes. */
+  joined?: (leader: string) => void
+}
+
 export type Row = Record<string, Json>
 export interface PageResult { rows: Row[]; total: number; page: number; pageSize: number }
 
@@ -107,7 +120,7 @@ interface ApiRow {
   id: number; tenant_id: number; name: string; code: string; path: string; method: Api['method']; auth: Api['auth']; user_agents: string
   xingchen: string | null; auth_connection_id: number | null; xingchen_connection_id: number | null
   mode: Mode; datasource_id: number | null; sql_text: string | null; search_path: string | null; params: string; fields: string; filters: string
-  key_fields: string; row_key_fields: string | null; cron: string | null; cron_timezone: string | null; allow_empty: number; timeout_seconds: number; max_rows: number; enabled: number
+  key_fields: string; row_key_fields: string | null; cron: string | null; cron_timezone: string | null; allow_empty: number; timeout_seconds: number; max_rows: number; enabled: number; coalesce_requests: number
   version: number; sync_at: string | null; sync_status: string | null; sync_count: number | null; sync_error: string | null
   created_at: string; updated_at: string
 }
@@ -127,7 +140,7 @@ const toApi = (row: ApiRow, config: Config, connections: Connections, projects: 
   userAgents: JSON.parse(row.user_agents), mode: row.mode, datasourceId: row.datasource_id, sql: row.sql_text, searchPath: row.search_path,
   params: JSON.parse(row.params), fields: JSON.parse(row.fields), filters: JSON.parse(row.filters),
   keyFields: JSON.parse(row.key_fields), rowKeyFields: row.row_key_fields === null ? null : JSON.parse(row.row_key_fields), cron: row.cron, cronTimezone: row.cron_timezone, allowEmpty: row.allow_empty === 1,
-  timeoutSeconds: row.timeout_seconds, maxRows: row.max_rows, enabled: row.enabled === 1, version: row.version,
+  timeoutSeconds: row.timeout_seconds, maxRows: row.max_rows, enabled: row.enabled === 1, coalesce: row.coalesce_requests === 1, version: row.version,
   syncAt: row.sync_at, syncStatus: row.sync_status, syncCount: row.sync_count, syncError: row.sync_error,
   createdAt: row.created_at, updatedAt: row.updated_at,
   })
@@ -190,6 +203,8 @@ export class Apis {
   /** Snapshot filter indexes being rebuilt after a filter change; a sync cancels the rebuild and writes its own. */
   private readonly rebuilding = new Map<number, { cancelled: boolean; done: Promise<void> }>()
   private readonly store: RowStore
+  /** Identical realtime calls in flight (see Flights). */
+  readonly flights = new Flights()
   private readonly db: Db
   private readonly sources: Sources
   private readonly config: Config
@@ -298,6 +313,7 @@ export class Apis {
         : sourced || mode === 'XINGCHEN' ? integer(input, 'timeoutSeconds', '请求超时', 1, 120, mode === 'XINGCHEN' ? 60 : 10) : 10,
       maxRows: statements ? integer(input, 'maxRows', '最大行数', 1, 10_000, 1000) : integer(input, 'maxRows', '最大行数', 1, 1_000_000, 10_000),
       enabled: flag(input, 'enabled', '启用状态', false),
+      coalesce: mode === 'REALTIME' && flag(input, 'coalesce', '合并相同请求', false),
     }
     if (mode === 'XINGCHEN' && values.auth !== 'EXTERNAL') throw bad('星辰转发必须使用外部身份验证获取工号')
     if (statements && values.auth !== 'EXTERNAL') throw bad('自助 SQL 接口必须使用外部身份验证，以便识别每个调用人')
@@ -374,7 +390,8 @@ export class Apis {
         this.db.prepare(`INSERT INTO api (id, name, code, path, method, auth, user_agents, mode, datasource_id, sql_text,
           params, fields, filters, key_fields, cron, cron_timezone, allow_empty, timeout_seconds, max_rows, enabled, xingchen, auth_connection_id, xingchen_connection_id, created_at, updated_at, tenant_id)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(apiId, ...columns, time, time, tenantId)
-        this.db.prepare('UPDATE api SET access_policy = ?, search_path = ? WHERE id = ?').run(JSON.stringify(v.accessPolicy), v.searchPath, apiId)
+        this.db.prepare('UPDATE api SET access_policy = ?, search_path = ?, coalesce_requests = ? WHERE id = ?')
+          .run(JSON.stringify(v.accessPolicy), v.searchPath, v.coalesce ? 1 : 0, apiId)
         // Manual data starts empty and fully indexed; a snapshot's index comes with its first sync.
         if (v.mode === 'MANUAL') this.store.reindexInPlace({ id: apiId, fields: v.fields, filters: v.filters })
         if (input.projectIds !== undefined) this.projects.assign(tenantId, apiId, input.projectIds)
@@ -403,7 +420,8 @@ export class Apis {
         this.store.retire(stored)
         rows = 'stale'
       }
-      this.db.prepare('UPDATE api SET access_policy = ?, search_path = ? WHERE id = ?').run(JSON.stringify(v.accessPolicy), v.searchPath, id)
+      this.db.prepare('UPDATE api SET access_policy = ?, search_path = ?, coalesce_requests = ? WHERE id = ?')
+        .run(JSON.stringify(v.accessPolicy), v.searchPath, v.coalesce ? 1 : 0, id)
       return id
     })
     this.schedule(saved)
@@ -937,38 +955,59 @@ export class Apis {
 
   // ---- open queries ----
 
-  async query(api: Api, input: JsonObject, identity?: QueryIdentity): Promise<Row[]> {
+  async query(api: Api, input: JsonObject, identity?: QueryIdentity, call: CallOptions = {}): Promise<Row[]> {
     if (api.mode === 'XINGCHEN' || api.mode === 'SQL') throw bad('该模式不按参数查询')
     if (api.auth === 'EXTERNAL' && !identity) throw forbidden('缺少已验证的身份')
-    return api.mode === 'REALTIME' ? this.realtime(api, input, { identity }) : storedRows(await this.queryStored(api, input, identity))
+    return api.mode === 'REALTIME' ? this.realtime(api, input, { identity, call }) : storedRows(await this.queryStored(api, input, identity))
   }
 
-  async queryPage(api: Api, input: JsonObject, page: number, pageSize: number, identity?: QueryIdentity): Promise<PageResult> {
+  async queryPage(api: Api, input: JsonObject, page: number, pageSize: number, identity?: QueryIdentity, call: CallOptions = {}): Promise<PageResult> {
     if (api.mode === 'XINGCHEN' || api.mode === 'SQL') throw bad('该模式不按参数查询')
     if (api.auth === 'EXTERNAL' && !identity) throw forbidden('缺少已验证的身份')
     if (api.mode !== 'REALTIME') {
       const result = await this.queryStored(api, input, identity, page, pageSize)
       return { rows: storedRows(result), total: result.total!, page, pageSize }
     }
-    const { sql, values, pool } = this.realtimeStatement(api, input, identity)
-    const source = `(${sql}) AS databridge_source`
+    const { sql, values, pool, source } = this.realtimeStatement(api, input, identity)
+    const sourceSql = `(${sql}) AS databridge_source`
     // One snapshot for both, so the total matches the page even while the source changes.
-    const [count, result] = await runStatements(pool, [
-      { text: `SELECT count(*)::text AS total FROM ${source}`, values, maxRows: 1 },
-      { text: `SELECT * FROM ${source} LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, values, maxRows: pageSize },
-    ], api.timeoutSeconds)
+    const [count, result] = await this.flight(api, call, { sql, values, page, pageSize, identity, source: [source.id, source.version] },
+      () => runStatements(pool, [
+        { text: `SELECT count(*)::text AS total FROM ${sourceSql}`, values, maxRows: 1 },
+        { text: `SELECT * FROM ${sourceSql} LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, values, maxRows: pageSize },
+      ], api.timeoutSeconds, call.timing))
     const total = Number(count.rows[0].total)
     if (!Number.isSafeInteger(total)) throw new HttpError(422, '结果总数过大，无法分页')
     return { rows: result.rows, total, page, pageSize }
   }
 
   /** Runs the API's SQL with request parameters; used by open calls and by the editor's test button. */
-  async realtime(api: Pick<Api, 'auth' | 'externalAuth' | 'datasourceId' | 'sql' | 'params' | 'timeoutSeconds' | 'maxRows'>, input: JsonObject,
-                 options: { truncate?: boolean; identity?: QueryIdentity } = {}): Promise<Row[]> {
-    const { sql, values, pool } = this.realtimeStatement(api, input, options.identity)
-    const result = await runQuery(pool, sql, values, api)
+  async realtime(api: Pick<Api, 'auth' | 'externalAuth' | 'datasourceId' | 'sql' | 'params' | 'timeoutSeconds' | 'maxRows'> & Partial<Pick<Api, 'id' | 'tenantId' | 'version' | 'coalesce'>>,
+                 input: JsonObject, options: { truncate?: boolean; identity?: QueryIdentity; call?: CallOptions } = {}): Promise<Row[]> {
+    const call = options.call ?? {}
+    const { sql, values, pool, source } = this.realtimeStatement(api, input, options.identity)
+    const result = await this.flight(api, call, { sql, values, identity: options.identity, source: [source.id, source.version] },
+      () => runQuery(pool, sql, values, api, call.timing))
     if (result.truncated && !options.truncate) throw new HttpError(422, `查询结果超过最大行数 ${api.maxRows}`)
     return result.rows
+  }
+
+  /**
+   * Runs a realtime query of an open call (in the tenant's slot), or with coalescing on waits for an identical call
+   * already running. Calls without a request ID (the editor's tests) run on their own and are not counted.
+   */
+  private flight<T>(api: Partial<Pick<Api, 'id' | 'tenantId' | 'version' | 'coalesce' | 'timeoutSeconds'>>, call: CallOptions,
+                    parts: { sql: string; values: (string | null)[]; identity?: QueryIdentity; source: number[]; page?: number; pageSize?: number },
+                    work: () => Promise<T>): Promise<T> {
+    const run = async () => {
+      const release = call.slot ? call.slot() : () => {}
+      if (!release) throw new HttpError(503, '服务繁忙，请稍后再试')
+      try { return await work() } finally { release() }
+    }
+    if (!call.requestId || api.id === undefined) return run()
+    const key = Flights.key({ tenant: api.tenantId, api: api.id, version: api.version, source: parts.source, sql: parts.sql, values: parts.values,
+      page: parts.page, pageSize: parts.pageSize, identity: (parts.identity ?? null) as Json })
+    return this.flights.run(api.id, key, call.requestId, api.coalesce === true, ((api.timeoutSeconds ?? 10) + 5) * 1000, run, call.joined)
   }
 
   private realtimeStatement(api: Pick<Api, 'auth' | 'externalAuth' | 'datasourceId' | 'sql' | 'params'>, input: JsonObject, identity?: QueryIdentity) {
@@ -997,8 +1036,8 @@ export class Apis {
       const value = values[parsed.names.indexOf(name)]
       return type === 'timestamp' && value?.endsWith('Z') ? 'timestamptz::timestamp' : type
     })
-    const { pool } = this.sources.pool(api.datasourceId!)
-    return { sql, values, pool }
+    const { pool, source } = this.sources.pool(api.datasourceId!)
+    return { sql, values, pool, source }
   }
 
   /**

@@ -13,6 +13,16 @@ export class TenantSlots {
     this.limitOf = typeof limit === 'number' ? () => limit : limit
   }
 
+  /** The tenant's calls running and its limit. */
+  usage(tenantId: number): { active: number; limit: number } {
+    return { active: this.active.get(tenantId) ?? 0, limit: this.limitOf(tenantId) }
+  }
+
+  /** Calls running per tenant. */
+  all(): Map<number, number> {
+    return new Map(this.active)
+  }
+
   /** A release function, or undefined when the tenant has no free slot. Releasing twice has no effect. */
   take(tenantId: number): (() => void) | undefined {
     const count = this.active.get(tenantId) ?? 0

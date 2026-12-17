@@ -40,6 +40,27 @@ export interface CallRequestTrace {
   responseBytes?: number
   stream?: CallStreamSummary
   sql?: SqlTrace
+  queryTiming?: QueryCallTiming
+}
+
+/**
+ * Where a realtime query's time went, in milliseconds, to tell a slow database from a full connection pool or slow
+ * processing in DataBridge. Sending the response is not included: the call is logged when the response is handed over.
+ */
+export interface QueryCallTiming {
+  /** The tenant's realtime calls running, and its limit, when this one asked for a slot (null: it needed none). */
+  slots: { active: number; limit: number } | null
+  /** Getting a pooled connection: waiting for a free one, or opening one (newConnection). */
+  acquireMs: number
+  newConnection: boolean
+  pool: { total: number; idle: number; waiting: number; max: number } | null
+  executeMs: number
+  readMs: number
+  convertMs: number
+  /** Turning the rows into the response. */
+  serializeMs: number
+  /** The request ID of the identical call whose result this one took (it ran no query of its own). */
+  joined: string | null
 }
 
 /**
