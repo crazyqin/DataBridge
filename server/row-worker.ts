@@ -168,11 +168,22 @@ function keys(task: KeysTask): KeysResult {
       })
     }
   })
-  const encoder = new TextEncoder()
-  const entries = values.map(column => {
+  // Written straight into one buffer per filter: building the lines as strings first took several times the memory.
+  const entries = values.map((column, filter) => {
     // Row keys are in order already, so a stable sort by value gives (value, row key) order.
     const order = Array.from(column.keys()).sort((a, b) => column[a] < column[b] ? -1 : column[a] > column[b] ? 1 : 0)
-    return encoder.encode(order.map(index => `${column[index]}\u0000${rowKeys[index]}\n`).join(''))
+    let size = 0
+    for (let index = 0; index < column.length; index++) size += Buffer.byteLength(column[index]) + Buffer.byteLength(rowKeys[index]) + 2
+    const buffer = Buffer.from(new ArrayBuffer(size))
+    let offset = 0
+    for (const index of order) {
+      offset += buffer.write(column[index], offset)
+      buffer[offset++] = 0
+      offset += buffer.write(rowKeys[index], offset)
+      buffer[offset++] = 10
+    }
+    values[filter] = []
+    return new Uint8Array(buffer.buffer)
   })
   return { rows: rowKeys.length, entries, present }
 }
