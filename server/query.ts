@@ -86,6 +86,16 @@ export interface QueryTiming {
 export const emptyTiming = (): QueryTiming => ({ acquireMs: 0, connected: false, newConnection: false, pool: { total: 0, idle: 0, waiting: 0, max: 0 },
   executeMs: 0, readMs: 0, convertMs: 0 })
 
+/** Failures per pool since it was created, for the monitor: no free connection in time, connection failures, timeouts. */
+export interface PoolCounters { busy: number; connectFailures: number; queryTimeouts: number }
+const counters = new WeakMap<pg.Pool, PoolCounters>()
+export const poolCounters = (pool: pg.Pool): PoolCounters => counters.get(pool) ?? { busy: 0, connectFailures: 0, queryTimeouts: 0 }
+function count(pool: pg.Pool, key: keyof PoolCounters) {
+  const entry = counters.get(pool) ?? { busy: 0, connectFailures: 0, queryTimeouts: 0 }
+  entry[key]++
+  counters.set(pool, entry)
+}
+
 /** Connections already handed out once; a client not in it was opened for this query. */
 const opened = new WeakSet<pg.PoolClient>()
 
@@ -123,7 +133,11 @@ export async function runStatements(pool: pg.Pool, statements: Statement[], time
     opened.add(client)
   } catch (error) {
     // Every connection of the data source stayed busy for the whole wait: the database is reachable, just saturated.
-    if ((error as Error).message === POOL_WAIT_TIMEOUT) throw new SourceError(503, '数据源连接繁忙，请稍后重试', POOL_WAIT_TIMEOUT)
+    if ((error as Error).message === POOL_WAIT_TIMEOUT) {
+      count(pool, 'busy')
+      throw new SourceError(503, '数据源连接繁忙，请稍后重试', POOL_WAIT_TIMEOUT)
+    }
+    count(pool, 'connectFailures')
     throw sourceError(error)
   }
   // The pool stops listening for errors on a connection it lends out; a connection dropped mid-query (server
@@ -153,7 +167,9 @@ export async function runStatements(pool: pg.Pool, statements: Statement[], time
     // PostgreSQL errors leave the connection usable; network failures and our deadline do not.
     const fromServer = /^[0-9A-Z]{5}$/.test(String((error as { code?: unknown }).code ?? ''))
     broken = error instanceof SourceError || (!fromServer && !(error instanceof HttpError))
-    throw sourceError(error)
+    const failure = sourceError(error)
+    if (failure.status === 504) count(pool, 'queryTimeouts')
+    throw failure
   } finally {
     if (!broken) await bounded(client.query('ROLLBACK')).catch(() => { broken = true })
     clearTimeout(timer)

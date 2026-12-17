@@ -10,6 +10,7 @@ import { Sources } from './sources.ts'
 import { Exports } from './exports.ts'
 import { Audit } from './audit.ts'
 import { LogMaintenance, LogSettings } from './retention.ts'
+import { Monitor } from './monitor.ts'
 
 process.umask(0o077) // the data directory holds keys and password hashes
 const config = loadConfig()
@@ -41,7 +42,8 @@ housekeeping.unref()
 void maintenance.cleanup('SCHEDULED')
 maintenance.resume()
 
-const app = createApp({ config, db, auth, sources, apis, logs, audit, exports, logSettings, maintenance, checkpointer })
+const monitor = new Monitor(db, config.dbFile, { apis, sources, maintenance, exports, checkpointer })
+const app = createApp({ config, db, auth, sources, apis, logs, audit, exports, logSettings, maintenance, checkpointer, monitor })
 const server = serve({ fetch: app.fetch, port: config.port }, info => {
   console.log(`DataBridge listening on port ${info.port} (time zone ${config.timezone})`)
 })
@@ -55,7 +57,7 @@ async function shutdown() {
   await new Promise(resolve => server.close(resolve))
   clearTimeout(grace)
   // Each step runs even if an earlier one fails, so the database is always closed.
-  for (const step of [() => exports.close(), () => apis.close(), () => maintenance.close(), () => sources.closeAll(), () => checkpointer.stop(), () => db.close()]) {
+  for (const step of [() => monitor.close(), () => exports.close(), () => apis.close(), () => maintenance.close(), () => sources.closeAll(), () => checkpointer.stop(), () => db.close()]) {
     try {
       await step()
     } catch (error) {

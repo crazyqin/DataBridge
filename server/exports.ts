@@ -45,6 +45,11 @@ export class Exports {
     return [...this.tasks.values()].filter(task => task.job.tenantId === (owner?.tenantId ?? null))
   }
   list(owner: ExportOwner): ExportJob[] { return this.owned(owner).map(task => ({ ...task.job })).reverse() }
+  /** Exports of every owner running now, for the monitor. */
+  running() {
+    return [...this.tasks.values()].filter(task => task.job.status === 'RUNNING')
+      .map(({ job }) => ({ id: job.id, tenantId: job.tenantId, stage: job.stage, detail: job.detail, createdAt: job.createdAt }))
+  }
 
   /** Another owner's job is reported as missing. */
   private task(owner: ExportOwner, id: string) {

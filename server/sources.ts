@@ -4,7 +4,7 @@ import { now, type Db } from './db.ts'
 import { bad, conflict, forbidden, notFound } from './errors.ts'
 import { choice, flag, integer, text } from './input.ts'
 import type { JsonObject } from './json.ts'
-import { runQuery } from './query.ts'
+import { poolCounters, runQuery } from './query.ts'
 
 const SSL_MODES = ['disable', 'require', 'verify'] as const
 
@@ -130,6 +130,16 @@ export class Sources {
     pool.on('error', () => {}) // idle connection dropped by the server; the pool replaces it
     this.pools.set(id, { version: row.version, pool })
     return { source: toSource(row), pool }
+  }
+
+  /** The connection pools open now, for the monitor. */
+  poolStats() {
+    return [...this.pools].map(([id, { pool }]) => {
+      const row = this.db.prepare('SELECT d.name, t.code AS tenant FROM datasource d JOIN tenant t ON t.id = d.tenant_id WHERE d.id = ?').get(id) as
+        { name: string; tenant: string } | undefined
+      return { id, name: row?.name ?? null, tenant: row?.tenant ?? null, total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount,
+        max: pool.options.max ?? 10, ...poolCounters(pool) }
+    })
   }
 
   /**

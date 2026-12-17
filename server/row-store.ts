@@ -456,6 +456,14 @@ export class RowStore {
     void run()
   }
 
+  /** Index builds and removals of old data running now, for the monitor. */
+  activity() {
+    return {
+      indexBuilds: [...this.indexing].map(([apiId, build]) => ({ apiId, field: build.spec.name, type: build.spec.type, built: build.built, rows: build.rows })),
+      cleanups: [...this.collecting],
+    }
+  }
+
   /** Whether close has been called; background index builds stop at their next chunk. */
   get closed() {
     return this.stopped

@@ -52,7 +52,7 @@ test('the key tells apart everything that can change a result, including who cal
   assert.equal(Flights.key({ ...base }), key)
   for (const change of [{ tenant: 2 }, { api: 8 }, { version: 4 }, { source: [2, 6] }, { sql: 'SELECT $1 ' }, { values: ['y'] },
     { identity: { staff: 'B' } }, { identity: { staff: 'A', dept: 'x' } }, { page: 2, pageSize: 10 }]) {
-    assert.notEqual(Flights.key({ ...base, ...change }), key, JSON.stringify(change))
+    assert.notEqual(Flights.key({ ...base, ...change } as never), key, JSON.stringify(change))
   }
 })
 

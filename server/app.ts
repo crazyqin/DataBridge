@@ -34,6 +34,7 @@ import { openApi } from './openapi.ts'
 import { Tours } from './tours.ts'
 import { LogMaintenance, LogSettings } from './retention.ts'
 import type { Checkpointer } from './checkpoint.ts'
+import { Monitor } from './monitor.ts'
 
 type Env = { Variables: { requestId: string; user: string; scope: Scope | undefined; externalAuthTrace: ExternalAuthTrace | undefined;
   authorization: AccessDecision | undefined; audit: { action: string; target: string | null } | null | undefined;
@@ -42,7 +43,7 @@ type Ctx = Context<Env>
 
 export interface Services {
   config: Config; db: Db; auth: Auth; sources: Sources; apis: Apis; logs: Logs; audit?: Audit; exports?: Exports
-  logSettings?: LogSettings; maintenance?: LogMaintenance; checkpointer?: Checkpointer
+  logSettings?: LogSettings; maintenance?: LogMaintenance; checkpointer?: Checkpointer; monitor?: Monitor
 }
 
 const COOKIE = 'databridge_session'
@@ -121,6 +122,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   logSettings.ensure(config)
   const maintenance = services.maintenance ?? new LogMaintenance(db, logSettings)
   const checkpointer = services.checkpointer
+  const monitor = services.monitor ?? new Monitor(db, config.dbFile, { apis, sources, maintenance, exports, checkpointer })
   const app = new Hono<Env>()
   const tenants = apis.tenants
   // Each tenant has its own share of realtime queries, identity verifications and Xingchen forwards: its own limit,
@@ -385,6 +387,11 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     await maintenance.pauseCompression()
     return admin(c, logState())
   })
+
+  // The platform's running state; the space per table is worked out on request (see Monitor).
+  app.get('/admin/monitor', platformAdmin, c => admin(c, { ...monitor.state(), latency: monitor.latencies() }))
+  app.get('/admin/monitor/storage', platformAdmin, c => admin(c, monitor.storageReport()))
+  app.post('/admin/monitor/storage', platformAdmin, c => admin(c, monitor.refreshStorage(), 202))
 
   // Complete exports hold every tenant's data and the encryption key; tenant exports hold one tenant's own data.
   const exportRoutes = (path: string, guard: MiddlewareHandler<Env>, owner: (c: Ctx) => ExportOwner) => {

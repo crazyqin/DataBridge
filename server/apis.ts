@@ -586,6 +586,17 @@ export class Apis {
     }
   }
 
+  /** Syncs, index builds, cleanups and deletions running now, for the monitor. */
+  backgroundWork() {
+    return {
+      syncs: [...this.progress].map(([apiId, { logId, started, stats }]) => ({ apiId, logId, stage: stats.stage, rows: stats.rows,
+        written: stats.written, elapsedMs: Math.round(performance.now() - started) })),
+      ...this.store.activity(),
+      apiRemovals: [...this.removing],
+      tenantDeletions: [...this.purging],
+    }
+  }
+
   /** Stops background row work and the row readers; call after stopSchedules when shutting down. */
   async close() {
     for (const job of this.rebuilding.values()) job.cancelled = true
