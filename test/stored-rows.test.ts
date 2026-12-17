@@ -169,3 +169,39 @@ test('a sync writes a new generation while calls keep reading the previous snaps
     assert.equal((await f.open('/open/sync?bucket=1&page=1&pageSize=1')).json.meta.total, 2000)
   } finally { await f.close() }
 })
+
+test('a sync records where its time went, stage by stage, and how far a running sync got', { skip: !PG_URL && 'set TEST_PG_URL to run integration tests' }, async () => {
+  const f = fixture()
+  const url = new URL(PG_URL!)
+  try {
+    const source = f.sources.save(DEFAULT_TENANT, undefined, { name: 'pg', host: url.hostname, port: Number(url.port || 5432), database: url.pathname.slice(1),
+      username: decodeURIComponent(url.username), password: decodeURIComponent(url.password) })
+    const created = f.apis.save(DEFAULT_TENANT, undefined, {
+      name: 'stats', code: 'stats', path: '/open/stats', mode: 'SNAPSHOT', auth: 'PUBLIC', enabled: true, datasourceId: source.id,
+      sql: 'SELECT g AS id, g % 10 AS bucket, md5(g::text) AS label FROM generate_series(1, 20000) g', keyFields: ['id'], cron: '0 0 3 * * *',
+      maxRows: 100_000, fields: [{ name: 'bucket', type: 'integer' }, { name: 'label', type: 'string' }], filters: ['bucket', 'label'],
+    })
+    await f.apis.sync(DEFAULT_TENANT, created.id)
+    const running = f.apis.sync(DEFAULT_TENANT, created.id)
+    // While it runs, the history shows its stage and the rows written so far.
+    await f.settle(() => {
+      const stats = f.apis.syncHistory(DEFAULT_TENANT, created.id).items[0].stats
+      return stats !== null && stats.stage === 'write' && stats.written > 0
+    })
+    assert.equal(f.apis.syncHistory(DEFAULT_TENANT, created.id).items[0].status, 'RUNNING')
+    await running
+    await f.settle(() => f.apis.syncHistory(DEFAULT_TENANT, created.id).items[0].stats?.cleanupMs !== null)
+    const { status, rowCount, stats } = f.apis.syncHistory(DEFAULT_TENANT, created.id).items[0]
+    assert.deepEqual([status, rowCount, stats!.stage, stats!.rows, stats!.written, stats!.failedStage], ['SUCCESS', 20_000, 'done', 20_000, 20_000, null])
+    const parts = stats!.connectMs + stats!.queryMs + stats!.prepareMs + stats!.writeMs + stats!.indexMs + stats!.waitMs + stats!.switchMs
+    assert.ok(parts <= stats!.totalMs + 7, `stages ${parts} ms > total ${stats!.totalMs} ms`)
+    assert.ok(stats!.writeMs > 0 && stats!.indexMs > 0 && stats!.queryMs > 0 && stats!.batches > 2)
+    assert.ok(stats!.rowsPerSecond! > 0 && stats!.cleanupMs! >= 0)
+    // A failed sync records the stage it failed in.
+    const current = f.apis.get(DEFAULT_TENANT, created.id)
+    f.apis.save(DEFAULT_TENANT, created.id, { ...current, sql: 'SELECT 1 / 0 AS id', version: current.version, projectVersion: current.projectVersion } as never)
+    await assert.rejects(f.apis.sync(DEFAULT_TENANT, created.id))
+    const failed = f.apis.syncHistory(DEFAULT_TENANT, created.id).items[0]
+    assert.deepEqual([failed.status, failed.stats!.failedStage], ['FAILED', 'query'])
+  } finally { await f.close() }
+})

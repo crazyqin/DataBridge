@@ -1,7 +1,7 @@
 import { availableParallelism } from 'node:os'
 import type { StatementSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
-import { writePause } from './checkpoint.ts'
+import { writePause, type WriteStats } from './checkpoint.ts'
 import { transaction, type Db } from './db.ts'
 import { HttpError } from './errors.ts'
 import { parse, type JsonObject } from './json.ts'
@@ -29,15 +29,34 @@ export const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
 class Batch {
   private static readonly TARGET_MS = 15
   size = 500
+  /** How long the last transaction took, in milliseconds. */
+  elapsed = 0
 
   run<T>(db: Db, work: (size: number) => T): T {
     const started = performance.now()
     const result = transaction(db, () => work(this.size))
-    const factor = Math.min(2, Math.max(0.5, Batch.TARGET_MS / Math.max(performance.now() - started, 1)))
+    this.elapsed = performance.now() - started
+    const factor = Math.min(2, Math.max(0.5, Batch.TARGET_MS / Math.max(this.elapsed, 1)))
     this.size = Math.round(Math.min(20_000, Math.max(50, this.size * factor)))
     return result
   }
 }
+
+/**
+ * How a write of a generation is going: its stage, rows written, transactions, and where the time went (in
+ * milliseconds): writing rows, building the filter index (sorting and writing its keys), and waiting for the
+ * write-ahead log to be copied back.
+ */
+export interface WriteProgress extends WriteStats {
+  stage: string
+  written: number
+  batches: number
+  writeMs: number
+  indexMs: number
+}
+
+export const emptyProgress = (stage: string): WriteProgress =>
+  ({ stage, written: 0, batches: 0, writeMs: 0, indexMs: 0, waitMs: 0, walPeakBytes: 0 })
 
 /** The indexes 0..count-1 in sorted order, sorted in slices so that a large snapshot never blocks requests for long. */
 export async function sortedOrder(count: number, by: (a: number, b: number) => number): Promise<Uint32Array> {
@@ -77,6 +96,8 @@ export class RowStore {
   private readonly building = new Map<number, number>()
   private readonly collecting = new Set<number>()
   private readonly collectAgain = new Set<number>()
+  /** Who waits to hear that an API's old generations are gone. */
+  private readonly cleaned = new Map<number, (() => void)[]>()
   private readonly statements = new Map<string, StatementSync>()
   private stopped = false
 
@@ -167,33 +188,45 @@ export class RowStore {
    * Call finish afterwards in either case.
    */
   async write(api: IndexedApi, keys: string[], values: string[][], check: () => void,
-              writeRows: (generation: number, start: number, end: number) => void): Promise<number> {
+              writeRows: (generation: number, start: number, end: number) => void, progress = emptyProgress('write')): Promise<number> {
     if (this.building.has(api.id)) throw new HttpError(409, '该 API 的数据正在写入，请稍后再试')
     const generation = this.nextGeneration(api.id)
     this.building.set(api.id, generation)
     try {
       const count = keys.length
       const batch = new Batch()
-      const chunks = async (write: (start: number, end: number) => void) => {
+      const chunks = async (write: (start: number, end: number) => void, rows: boolean) => {
         for (let start = 0; start < count;) {
           check()
-          start = batch.run(this.db, size => {
+          const end = batch.run(this.db, size => {
             const end = Math.min(start + size, count)
             write(start, end)
             return end
           })
-          await writePause(this.db)
+          progress.batches++
+          if (rows) {
+            progress.writeMs += batch.elapsed
+            progress.written += end - start
+          } else {
+            progress.indexMs += batch.elapsed
+          }
+          start = end
+          await writePause(this.db, progress)
         }
       }
       const byKey = (a: number, b: number) => compare(keys[a], keys[b])
-      await chunks((start, end) => writeRows(generation, start, end))
+      progress.stage = 'write'
+      await chunks((start, end) => writeRows(generation, start, end), true)
+      progress.stage = 'index'
       const insert = this.statement('INSERT INTO api_row_filter (api_id, generation, name, value, row_key) VALUES (?, ?, ?, ?, ?)')
       for (const [index, name] of api.filters.entries()) {
         const column = values[index]
+        const started = performance.now()
         const order = await sortedOrder(count, (a, b) => compare(column[a], column[b]) || byKey(a, b))
+        progress.indexMs += performance.now() - started
         await chunks((start, end) => {
           for (let k = start; k < end; k++) insert.run(api.id, generation, name, column[order[k]], keys[order[k]])
-        })
+        }, false)
       }
       check()
       return generation
@@ -209,15 +242,22 @@ export class RowStore {
       .run(generation, filterSignature(api.fields, api.filters), api.id)
   }
 
-  /** Ends a write, whether it was switched in or abandoned, and removes the generations no longer used. */
-  finish(apiId: number) {
+  /**
+   * Ends a write, whether it was switched in or abandoned, and removes the generations no longer used. cleaned is told
+   * how long the removal took once it is done.
+   */
+  finish(apiId: number, cleaned?: (ms: number) => void) {
     this.building.delete(apiId)
-    this.collect(apiId)
+    this.collect(apiId, cleaned)
   }
 
   /** Deletes generations other than the current one and the one being written, a chunk at a time. */
-  collect(apiId: number) {
+  collect(apiId: number, cleaned?: (ms: number) => void) {
     if (this.stopped) return
+    if (cleaned) {
+      const started = performance.now()
+      this.cleaned.set(apiId, [...this.cleaned.get(apiId) ?? [], () => cleaned(performance.now() - started)])
+    }
     if (this.collecting.has(apiId)) {
       this.collectAgain.add(apiId)
       return
@@ -249,7 +289,9 @@ export class RowStore {
     }
     const done = () => {
       this.collecting.delete(apiId)
-      if (this.collectAgain.delete(apiId)) this.collect(apiId)
+      if (this.collectAgain.delete(apiId)) return this.collect(apiId)
+      for (const report of this.cleaned.get(apiId) ?? []) report()
+      this.cleaned.delete(apiId)
     }
     const run = async () => {
       try {

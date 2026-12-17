@@ -63,28 +63,64 @@ const READ_BATCH = 5000
 /** pg-pool's error when no pooled connection became free within connectionTimeoutMillis. */
 const POOL_WAIT_TIMEOUT = 'timeout exceeded when trying to connect'
 
+/**
+ * Where a query's time went (filled in by runStatements), to tell a slow database from a full pool or slow conversion.
+ * Times are in milliseconds.
+ */
+export interface QueryTiming {
+  /** Getting a connection from the pool: waiting for a free one, or opening a new one (newConnection). */
+  acquireMs: number
+  /** Whether a connection was got; a query that failed without one failed to connect. */
+  connected: boolean
+  newConnection: boolean
+  /** The pool when the query asked for a connection; waiting counts the requests queued before it. */
+  pool: { total: number; idle: number; waiting: number; max: number }
+  /** From starting the transaction to the first rows of each statement. */
+  executeMs: number
+  /** Reading the rest of the rows. */
+  readMs: number
+  /** Turning the rows into objects. */
+  convertMs: number
+}
+
+export const emptyTiming = (): QueryTiming => ({ acquireMs: 0, connected: false, newConnection: false, pool: { total: 0, idle: 0, waiting: 0, max: 0 },
+  executeMs: 0, readMs: 0, convertMs: 0 })
+
+/** Connections already handed out once; a client not in it was opened for this query. */
+const opened = new WeakSet<pg.PoolClient>()
+
 /** Rows as objects; a large result is converted in slices so that other requests are served in between. */
-async function objects(result: RawResult): Promise<QueryResult> {
+async function objects(result: RawResult, timing?: QueryTiming): Promise<QueryResult> {
   const rows: Record<string, Json>[] = []
   for (let start = 0; start < result.rows.length; start += 5000) {
     if (start) await pause()
+    const started = performance.now()
     for (const row of result.rows.slice(start, start + 5000)) rows.push(Object.fromEntries(result.columns.map((name, i) => [name, row[i]])))
+    if (timing) timing.convertMs += performance.now() - started
   }
   return { rows, truncated: result.truncated, columns: result.columns }
 }
 
 /** Runs one read-only statement and returns at most maxRows rows. */
 export async function runQuery(pool: pg.Pool, text: string, values: (string | null)[],
-                               options: { timeoutSeconds: number; maxRows: number }): Promise<QueryResult> {
-  const [result] = await runStatements(pool, [{ text, values, maxRows: options.maxRows }], options.timeoutSeconds)
+                               options: { timeoutSeconds: number; maxRows: number }, timing?: QueryTiming): Promise<QueryResult> {
+  const [result] = await runStatements(pool, [{ text, values, maxRows: options.maxRows }], options.timeoutSeconds, timing)
   return result
 }
 
 /** Runs statements in one read-only transaction; with several, they all see the same snapshot. */
-export async function runStatements(pool: pg.Pool, statements: Statement[], timeoutSeconds: number): Promise<QueryResult[]> {
+export async function runStatements(pool: pg.Pool, statements: Statement[], timeoutSeconds: number, timing?: QueryTiming): Promise<QueryResult[]> {
   let client: pg.PoolClient
+  const asked = performance.now()
+  if (timing) timing.pool = { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount, max: pool.options.max ?? 10 }
   try {
     client = await pool.connect()
+    if (timing) {
+      timing.acquireMs += performance.now() - asked
+      timing.connected = true
+      timing.newConnection ||= !opened.has(client)
+    }
+    opened.add(client)
   } catch (error) {
     // Every connection of the data source stayed busy for the whole wait: the database is reachable, just saturated.
     if ((error as Error).message === POOL_WAIT_TIMEOUT) throw new SourceError(503, '数据源连接繁忙，请稍后重试', POOL_WAIT_TIMEOUT)
@@ -108,9 +144,11 @@ export async function runStatements(pool: pg.Pool, statements: Statement[], time
   }
   const results: RawResult[] = []
   try {
+    const started = performance.now()
     await bounded(client.query(statements.length > 1 ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN READ ONLY'))
     await bounded(client.query(`SET LOCAL statement_timeout = ${timeoutSeconds * 1000}`))
-    for (const statement of statements) results.push(await readStatement(client, statement, bounded))
+    if (timing) timing.executeMs += performance.now() - started
+    for (const statement of statements) results.push(await readStatement(client, statement, bounded, timing))
   } catch (error) {
     // PostgreSQL errors leave the connection usable; network failures and our deadline do not.
     const fromServer = /^[0-9A-Z]{5}$/.test(String((error as { code?: unknown }).code ?? ''))
@@ -124,17 +162,18 @@ export async function runStatements(pool: pg.Pool, statements: Statement[], time
   }
   // Converted after the connection is back in the pool.
   const converted: QueryResult[] = []
-  for (const result of results) converted.push(await objects(result))
+  for (const result of results) converted.push(await objects(result, timing))
   return converted
 }
 
 async function readStatement(client: pg.PoolClient, statement: Statement,
-                             bounded: <T>(work: Promise<T>) => Promise<T>): Promise<RawResult> {
+                             bounded: <T>(work: Promise<T>) => Promise<T>, timing?: QueryTiming): Promise<RawResult> {
   const cursor = client.query(new Cursor(statement.text, statement.values, { rowMode: 'array', types: typeParsers }))
   // Fetched in batches: asking for every row at once lets the server stream the whole result, which is then
   // parsed in long bursts that hold up other requests.
   const rows: Json[][] = []
   let fields: { name: string }[] = []
+  let started = performance.now()
   for (const wanted = statement.maxRows + 1; rows.length < wanted;) {
     const size = Math.min(READ_BATCH, wanted - rows.length)
     const batch = await bounded(new Promise<Json[][]>((resolve, reject) => cursor.read(size, (error, batch, result) => {
@@ -142,10 +181,16 @@ async function readStatement(client: pg.PoolClient, statement: Statement,
       fields = result.fields
       resolve(batch as Json[][])
     })))
+    if (timing) {
+      // The first batch arrives once the statement has run; the rest is reading.
+      timing[rows.length ? 'readMs' : 'executeMs'] += performance.now() - started
+      started = performance.now()
+    }
     for (const row of batch) rows.push(row)
     if (batch.length < size) break
   }
   await bounded(cursor.close())
+  if (timing) timing.readMs += performance.now() - started
   const names = fields.map(field => field.name)
   const duplicate = names.find((name, index) => names.indexOf(name) !== index)
   if (duplicate) throw new HttpError(400, `查询结果包含重复的列名 ${duplicate}`)

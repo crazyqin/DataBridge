@@ -220,3 +220,31 @@ export function display(value: unknown): string {
 export function confirm(message: string, title: string): Promise<boolean> {
   return ElMessageBox.confirm(message, title, { type: 'warning' }).then(() => true, () => false)
 }
+
+/** A size in bytes as B, KB, MB or GB (1024-based). */
+export function formatBytes(value: number | null | undefined): string {
+  if (value === null || value === undefined) return '—'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let size = value, unit = 0
+  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++ }
+  return `${unit ? size.toFixed(size >= 100 ? 0 : 1) : size} ${units[unit]}`
+}
+
+/** A duration in milliseconds as ms, s or min. */
+export function formatMs(value: number | null | undefined): string {
+  if (value === null || value === undefined) return '—'
+  if (value < 1000) return `${Math.round(value)} ms`
+  if (value < 60_000) return `${(value / 1000).toFixed(value < 10_000 ? 2 : 1)} s`
+  return `${Math.floor(value / 60_000)} min ${Math.round((value % 60_000) / 1000)} s`
+}
+
+/** Where a snapshot sync's time went (see SyncStats on the server). */
+export interface SyncStats {
+  stage: 'connect' | 'query' | 'prepare' | 'write' | 'index' | 'switch' | 'done'
+  rows: number; written: number; batches: number
+  connectMs: number; queryMs: number; prepareMs: number; writeMs: number; indexMs: number; waitMs: number; switchMs: number
+  totalMs: number; rowsPerSecond: number | null; walPeakBytes: number; cleanupMs: number | null; failedStage: SyncStats['stage'] | null
+}
+export const SYNC_STAGES: Record<SyncStats['stage'], string> = {
+  connect: '数据库连接', query: 'PostgreSQL 查询', prepare: '数据预处理', write: '快照写入', index: '筛选索引', switch: '快照切换', done: '完成',
+}

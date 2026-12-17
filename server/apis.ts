@@ -12,11 +12,11 @@ import { bad, conflict, forbidden, HttpError, notFound } from './errors.ts'
 import { AUTH_PARAM_PREFIX, type ExternalAuthConfig, type QueryIdentity } from './external-auth.ts'
 import { choice, flag, integer, list, NAME, names, text, type Cursor } from './input.ts'
 import { isObject, parse, stringify, type Json, type JsonObject } from './json.ts'
-import { runQuery, runStatements, SourceError } from './query.ts'
+import { emptyTiming, runQuery, runStatements, SourceError } from './query.ts'
 import type { Sources } from './sources.ts'
 import { parseSql, positional } from './sql.ts'
 import { filterSignature, NULL_KEY, REMARK_FIELD, type RowFilter } from './row-data.ts'
-import { compare, filterKeys, pause, RowStore, sortedOrder, type IndexedApi } from './row-store.ts'
+import { compare, emptyProgress, filterKeys, pause, RowStore, sortedOrder, type IndexedApi, type WriteProgress } from './row-store.ts'
 import type { OpenResult } from './row-worker.ts'
 import { convertOptional, FIELD_TYPES, identity, rowKey, type Field, type FieldType } from './values.ts'
 import { validateXingchen, type XingchenConfig } from './xingchen.ts'
@@ -68,6 +68,30 @@ export interface Api {
   createdAt: string
   updatedAt: string
 }
+
+/**
+ * Where a snapshot sync's time went, in milliseconds. The stages follow one another, so their times add up; total
+ * runs from the start until the new snapshot is current, and what it holds beyond the stages is time the sync left
+ * to other requests between its transactions. Removing the previous snapshot happens afterwards (cleanupMs).
+ */
+export interface SyncStats extends WriteProgress {
+  stage: 'connect' | 'query' | 'prepare' | 'write' | 'index' | 'switch' | 'done'
+  rows: number
+  /** Waiting for a pooled connection or opening one. */
+  connectMs: number
+  /** Running the SQL and reading its rows. */
+  queryMs: number
+  /** Converting rows, row keys, sorting and the check for duplicate keys. */
+  prepareMs: number
+  switchMs: number
+  totalMs: number
+  rowsPerSecond: number | null
+  cleanupMs: number | null
+  failedStage: SyncStats['stage'] | null
+}
+
+const emptySyncStats = (): SyncStats => ({ ...emptyProgress('connect'), stage: 'connect', rows: 0, connectMs: 0, queryMs: 0, prepareMs: 0,
+  switchMs: 0, totalMs: 0, rowsPerSecond: null, cleanupMs: null, failedStage: null })
 
 export type Row = Record<string, Json>
 export interface PageResult { rows: Row[]; total: number; page: number; pageSize: number }
@@ -159,6 +183,8 @@ export class Apis {
   readonly tenants: Tenants
   private readonly jobs = new Map<number, Cron>()
   private readonly syncing = new Set<number>()
+  /** The syncs running now, by API: their sync_log row and how far they got. */
+  private readonly progress = new Map<number, { logId: number; started: number; stats: SyncStats }>()
   private readonly purging = new Set<number>()
   /** Snapshot filter indexes being rebuilt after a filter change; a sync cancels the rebuild and writes its own. */
   private readonly rebuilding = new Map<number, { cancelled: boolean; done: Promise<void> }>()
@@ -217,11 +243,19 @@ export class Apis {
     const api = this.get(tenantId, id)
     if (api.mode !== 'SNAPSHOT') throw bad('只有定时同步模式的 API 有同步记录')
     const items = this.db.prepare(`SELECT id, started_at AS startedAt, finished_at AS finishedAt,
-      trigger, status, row_count AS rowCount, error FROM sync_log WHERE api_id = ? AND id < ?
+      trigger, status, row_count AS rowCount, error, stats FROM sync_log WHERE api_id = ? AND id < ?
       ORDER BY id DESC LIMIT ?`).all(id, before ?? Number.MAX_SAFE_INTEGER, limit + 1) as {
       id: number; startedAt: string; finishedAt: string | null; trigger: string; status: string; rowCount: number | null; error: string | null
+      stats: string | null
     }[]
-    return { items: items.slice(0, limit), nextBefore: items.length > limit ? items[limit - 1].id : null }
+    const running = this.progress.get(id)
+    return {
+      items: items.slice(0, limit).map(item => ({ ...item,
+        // A running sync shows how far it got; totalMs is the time so far.
+        stats: running?.logId === item.id ? { ...running.stats, totalMs: Math.round(performance.now() - running.started) }
+          : item.stats === null ? null : JSON.parse(item.stats) as SyncStats })),
+      nextBefore: items.length > limit ? items[limit - 1].id : null,
+    }
   }
 
   pruneSyncHistory(retentionDays: number) {
@@ -548,6 +582,21 @@ export class Apis {
     this.syncing.add(id)
     let api: Api | undefined
     let currentLogId: number | undefined
+    const started = performance.now()
+    const stats = emptySyncStats()
+    /** Adds the time since the previous mark to a stage's total. */
+    let mark = started
+    const spent = (stage: 'connectMs' | 'queryMs' | 'prepareMs' | 'indexMs' | 'switchMs') => {
+      const now = performance.now()
+      stats[stage] += now - mark
+      mark = now
+    }
+    const finished = () => {
+      stats.totalMs = performance.now() - started
+      stats.rowsPerSecond = stats.totalMs > 0 ? Math.round(stats.rows / (stats.totalMs / 1000)) : null
+      for (const key of ['connectMs', 'queryMs', 'prepareMs', 'writeMs', 'indexMs', 'waitMs', 'switchMs', 'totalMs'] as const) stats[key] = Math.round(stats[key])
+      return stringify(stats as unknown as Json)
+    }
     try {
       api = this.load(id)
       if (api.mode !== 'SNAPSHOT') throw bad('只有定时同步模式的 API 可以同步')
@@ -556,8 +605,20 @@ export class Apis {
         VALUES (?, ?, ?, 'RUNNING')`).run(id, now(), scheduledVersion === undefined ? 'MANUAL' : 'SCHEDULED').lastInsertRowid)
       // Keep the log id in scope for both completion and failure.
       currentLogId = logId
+      this.progress.set(id, { logId, started, stats })
       const { source, pool } = this.sources.pool(api.datasourceId!)
-      const result = await runQuery(pool, positional(parseSql(api.sql!), () => 'text'), [], api)
+      const timing = emptyTiming()
+      stats.stage = 'connect'
+      const query = runQuery(pool, positional(parseSql(api.sql!), () => 'text'), [], api, timing)
+      const result = await query.finally(() => {
+        if (timing.connected) stats.stage = 'query'
+        stats.connectMs = timing.acquireMs
+        stats.queryMs = timing.executeMs + timing.readMs
+        stats.prepareMs = timing.convertMs
+        mark = performance.now()
+      })
+      stats.rows = result.rows.length
+      stats.stage = 'prepare'
       if (result.truncated) throw new HttpError(422, `同步结果超过最大行数 ${api.maxRows}，已保留上一次快照`)
       if (!result.rows.length && !api.allowEmpty) throw bad('同步结果为空，已保留上一次快照')
       const expected = api
@@ -565,16 +626,19 @@ export class Apis {
       const keys: string[] = []
       const values: string[][] = expected.filters.map(() => [])
       for (let start = 0; start < rows.length; start += 1000) {
-        for (const row of rows.slice(start, start + 1000)) {
-          keys.push(rowKey(row, expected.keyFields))
-          filterKeys(expected, row).forEach((value, index) => values[index].push(value))
-        }
+        const slice = rows.slice(start, start + 1000)
+        for (const row of slice) keys.push(rowKey(row, expected.keyFields))
+        spent('prepareMs')
+        for (const row of slice) filterKeys(expected, row).forEach((value, index) => values[index].push(value))
+        spent('indexMs')
         await pause()
+        mark = performance.now()
       }
       const order = await sortedOrder(keys.length, (a, b) => compare(keys[a], keys[b]))
       for (let k = 1; k < order.length; k++) {
         if (keys[order[k]] === keys[order[k - 1]]) throw bad('同步结果中唯一键重复，已保留上一次快照')
       }
+      spent('prepareMs')
       // An index rebuild for changed filters is superseded: this sync writes the index for the current filters.
       await this.stopRebuild(id)
       const previous = this.store.generation(id)
@@ -602,7 +666,9 @@ export class Apis {
           }
           insert.run(id, generation, keys[index], stringify(row), index, time, ...(carryOver ? [previous] : []))
         }
-      })
+      }, stats)
+      stats.stage = 'switch'
+      mark = performance.now()
       try {
         transaction(this.db, () => {
           const current = this.load(id)
@@ -611,14 +677,21 @@ export class Apis {
           }
           if (this.sources.load(source.id).version !== source.version) throw conflict('同步期间数据源配置已变更，快照未更新')
           this.store.switchTo(expected, generation)
-          const finished = now()
+          spent('switchMs')
+          stats.stage = 'done'
+          const finishedAt = now()
           this.db.prepare("UPDATE api SET sync_at = ?, sync_status = 'SUCCESS', sync_count = ?, sync_error = NULL, row_key_fields = ? WHERE id = ?")
-            .run(finished, rows.length, stringify(expected.keyFields), id)
-          this.db.prepare("UPDATE sync_log SET status = 'SUCCESS', finished_at = ?, row_count = ? WHERE id = ?")
-            .run(finished, rows.length, logId)
+            .run(finishedAt, rows.length, stringify(expected.keyFields), id)
+          this.db.prepare("UPDATE sync_log SET status = 'SUCCESS', finished_at = ?, row_count = ?, stats = ? WHERE id = ?")
+            .run(finishedAt, rows.length, finished(), logId)
         })
       } finally {
-        this.store.finish(id)
+        // The previous snapshot is removed in the background; its time is added to the record when that is done.
+        this.store.finish(id, ms => {
+          if (stats.stage !== 'done' || !this.db.isOpen) return
+          stats.cleanupMs = Math.round(ms)
+          this.db.prepare('UPDATE sync_log SET stats = ? WHERE id = ?').run(stringify(stats as unknown as Json), logId)
+        })
       }
       return { count: rows.length }
     } catch (error) {
@@ -626,13 +699,15 @@ export class Apis {
         const message = error instanceof SourceError ? `${error.message}：${error.detail}` : (error as Error).message
         this.db.prepare("UPDATE api SET sync_status = 'FAILED', sync_error = ? WHERE id = ? AND version = ?").run(message, id, api.version)
         if (currentLogId !== undefined) {
-          this.db.prepare("UPDATE sync_log SET status = 'FAILED', finished_at = ?, error = ? WHERE id = ?")
-            .run(now(), message, currentLogId)
+          stats.failedStage = stats.stage === 'done' ? 'switch' : stats.stage
+          this.db.prepare("UPDATE sync_log SET status = 'FAILED', finished_at = ?, error = ?, stats = ? WHERE id = ?")
+            .run(now(), message, finished(), currentLogId)
         }
       }
       throw error
     } finally {
       this.syncing.delete(id)
+      this.progress.delete(id)
       // A filter change during the sync left the index stale.
       this.ensureIndex(id)
     }

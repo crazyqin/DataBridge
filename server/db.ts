@@ -421,6 +421,8 @@ const MIGRATIONS: Migration[] = [
   CREATE INDEX user_tour_user ON user_tour (username);
   INSERT INTO user_tour (tenant_id, username, tour, status, updated_at)
     SELECT tenant_id, username, 'hello', 'SKIPPED', strftime('%Y-%m-%dT%H:%M:%fZ') FROM tenant_member;`,
+  // 2.4.0: where each sync's time went (JSON, see SyncStats); earlier syncs have none.
+  `ALTER TABLE sync_log ADD COLUMN stats TEXT;`,
 ]
 
 /**
