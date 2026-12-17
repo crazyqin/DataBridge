@@ -83,7 +83,7 @@ test('shared profiles replace duplicated API configuration, encrypt addresses an
       assert.throws(() => f.apis.connections.save(DEFAULT_TENANT, platform.id, { ...asJson(platform), config: { baseUrl: 'https://stale.example.invalid' } }), status(409))
       assert.throws(() => f.apis.connections.save(DEFAULT_TENANT, platform.id, { kind: 'EXTERNAL_AUTH', name: platform.name, version: 2, config: authSettings() }), status(400))
     })
-    await t.test('in-use identity fields cannot disappear or change type; unused fields can be removed', () => {
+    await t.test('in-use identity fields cannot disappear or change type; unused fields can be removed', async () => {
       const changed = { ...authSettings(), bindings: [{ name: '_auth_staff', path: 'staff', type: 'integer' }] }
       assert.throws(() => f.apis.connections.save(DEFAULT_TENANT, auth.id, { ...asJson(auth), config: changed }), status(409))
       const next = f.apis.connections.save(DEFAULT_TENANT, auth.id, { ...asJson(auth), config: { ...authSettings(), bindings: [{ name: '_auth_staff', path: 'staff', type: 'string' }] } })
@@ -91,7 +91,7 @@ test('shared profiles replace duplicated API configuration, encrypt addresses an
       assert.throws(() => f.apis.connections.remove(DEFAULT_TENANT, auth.id), status(409))
       f.apis.setEnabled(DEFAULT_TENANT, first.id, false); f.apis.setEnabled(DEFAULT_TENANT, second.id, false)
       assert.throws(() => f.apis.connections.remove(DEFAULT_TENANT, platform.id), status(409), 'disabled APIs still reference profiles')
-      f.apis.remove(DEFAULT_TENANT, first.id); f.apis.remove(DEFAULT_TENANT, second.id)
+      await f.apis.remove(DEFAULT_TENANT, first.id); await f.apis.remove(DEFAULT_TENANT, second.id)
       f.apis.connections.remove(DEFAULT_TENANT, auth.id); f.apis.connections.remove(DEFAULT_TENANT, platform.id)
       assert.equal(f.apis.connections.list(DEFAULT_TENANT).length, 0)
     })

@@ -48,7 +48,7 @@ test('copy creates an independent disabled API and preserves the original and it
     f.apis.createRow(DEFAULT_TENANT, copy.id, { id: 'copy-row' })
     assert.deepEqual((await f.apis.rows(DEFAULT_TENANT, original.id, 1, 50)).items[0].data, { id: 'original-row' })
     assert.deepEqual(f.apis.get(DEFAULT_TENANT, original.id), original)
-    f.apis.remove(DEFAULT_TENANT, copy.id)
+    await f.apis.remove(DEFAULT_TENANT, copy.id)
     assert.equal((await f.apis.rows(DEFAULT_TENANT, original.id, 1, 50)).total, 1)
   } finally { await f.close() }
 })

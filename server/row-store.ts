@@ -5,15 +5,36 @@ import { writePause, type WriteStats } from './checkpoint.ts'
 import { transaction, type Db } from './db.ts'
 import { HttpError } from './errors.ts'
 import { parse, type JsonObject } from './json.ts'
-import { filterKey, filterSignature } from './row-data.ts'
-import type { ListResult, ListTask, OpenResult, OpenTask, RowTask } from './row-worker.ts'
-import type { Field } from './values.ts'
+import { filterKey } from './row-data.ts'
+import type { KeysResult, KeysTask, ListResult, ListTask, OpenResult, OpenTask, RowTask } from './row-worker.ts'
+import type { Field, FieldType } from './values.ts'
 
 // Stored rows are versioned by generation. A sync writes a complete new generation in short transactions
 // and then switches api.row_generation to it, so neither readers nor other writers wait for a large snapshot;
-// superseded generations are deleted in the background. api_row_filter holds each row's filter keys.
+// superseded generations are deleted in the background.
+//
+// api_row_filter holds each row's comparison key for a filter field, per generation, field and type (a changed type
+// gives other keys). api_row_index says which of those indexes calls may use: READY ones are complete. Calls compare
+// rows themselves for a filter without a READY index, so a filter change never gives wrong results while the index
+// is built. The index of a field is built on its own, from the current generation's rows, without copying them.
 
 export interface IndexedApi { id: number; fields: Field[]; filters: string[] }
+
+/** A filter field's index. */
+export interface IndexSpec { name: string; type: FieldType }
+/**
+ * READY: complete. BUILDING: being written. NEEDS_SYNC: no row of the snapshot has the field, so there is nothing to
+ * index; calls are answered without one, and the next sync builds it. FAILED: a build failed (error says why).
+ * RETIRED: the field is no longer a filter; its keys are being removed.
+ */
+export type IndexStatus = 'READY' | 'BUILDING' | 'NEEDS_SYNC' | 'FAILED' | 'RETIRED'
+export interface IndexState extends IndexSpec {
+  status: IndexStatus | 'MISSING'; rows: number; built: number; startedAt: string | null; finishedAt: string | null; error: string | null
+}
+
+export const specsOf = (api: IndexedApi): IndexSpec[] =>
+  api.filters.map(name => ({ name, type: api.fields.find(field => field.name === name)?.type ?? 'string' }))
+const specKey = (spec: IndexSpec) => `${spec.name}\u0000${spec.type}`
 
 const READERS = Math.max(1, Math.min(4, availableParallelism() - 1))
 const READER_IDLE_MS = 60_000
@@ -92,12 +113,14 @@ export function filterKeys(api: IndexedApi, row: JsonObject): string[] {
 export class RowStore {
   private readonly db: Db
   private readonly reader: RowReader
-  /** API id → generation being written by a sync or index rebuild. */
+  /** API id → generation being written by a sync. */
   private readonly building = new Map<number, number>()
   private readonly collecting = new Set<number>()
   private readonly collectAgain = new Set<number>()
   /** Who waits to hear that an API's old generations are gone. */
   private readonly cleaned = new Map<number, (() => void)[]>()
+  /** Index builds running now, by API: the field being written and how far it got. */
+  private readonly indexing = new Map<number, { spec: IndexSpec; built: number; rows: number }>()
   private readonly statements = new Map<string, StatementSync>()
   private stopped = false
 
@@ -112,15 +135,22 @@ export class RowStore {
     return row.generation
   }
 
-  /** Whether a sync or index rebuild is writing the API's next generation. */
+  /** Whether a sync is writing the API's next generation. */
   writing(apiId: number): boolean {
     return this.building.has(apiId)
   }
 
-  /** Whether the filter index of the current generation matches the API's filter configuration. */
-  indexed(api: IndexedApi): boolean {
-    const row = this.db.prepare('SELECT row_filters AS indexed FROM api WHERE id = ?').get(api.id) as { indexed: string | null } | undefined
-    return row?.indexed === filterSignature(api.fields, api.filters)
+  /** The state of each configured filter's index for the current generation, with the progress of a running build. */
+  indexState(api: IndexedApi): IndexState[] {
+    const generation = this.generation(api.id)
+    const rows = new Map((this.db.prepare(`SELECT name, type, status, rows, built, started_at AS startedAt, finished_at AS finishedAt, error
+      FROM api_row_index WHERE api_id = ? AND generation = ?`).all(api.id, generation) as unknown as IndexState[]).map(row => [specKey(row), row]))
+    const running = this.indexing.get(api.id)
+    return specsOf(api).map(spec => {
+      const row = rows.get(specKey(spec))
+      const state: IndexState = row ?? { ...spec, status: 'MISSING', rows: 0, built: 0, startedAt: null, finishedAt: null, error: null }
+      return running && specKey(running.spec) === specKey(spec) ? { ...state, built: running.built, rows: running.rows } : state
+    })
   }
 
   open(task: Omit<OpenTask, 'kind'>): Promise<OpenResult> {
@@ -141,43 +171,144 @@ export class RowStore {
     return statement
   }
 
-  // ---- filter index; these run inside the caller's transaction ----
+  // ---- filter index of manual data, which is edited row by row; these run inside the caller's transaction ----
 
   index(api: IndexedApi, generation: number, key: string, row: JsonObject) {
-    const insert = this.statement('INSERT OR REPLACE INTO api_row_filter (api_id, generation, name, value, row_key) VALUES (?, ?, ?, ?, ?)')
-    filterKeys(api, row).forEach((value, index) => insert.run(api.id, generation, api.filters[index], value, key))
+    const insert = this.statement('INSERT OR REPLACE INTO api_row_filter (api_id, generation, name, type, value, row_key) VALUES (?, ?, ?, ?, ?, ?)')
+    const values = filterKeys(api, row)
+    specsOf(api).forEach((spec, index) => insert.run(api.id, generation, spec.name, spec.type, values[index], key))
   }
 
   unindex(api: IndexedApi, generation: number, key: string) {
-    const remove = this.statement('DELETE FROM api_row_filter WHERE api_id = ? AND generation = ? AND name = ? AND row_key = ?')
-    for (const name of api.filters) remove.run(api.id, generation, name, key)
+    const remove = this.statement('DELETE FROM api_row_filter WHERE api_id = ? AND generation = ? AND name = ? AND type = ? AND row_key = ?')
+    for (const spec of specsOf(api)) remove.run(api.id, generation, spec.name, spec.type, key)
   }
 
-  /** Rebuilds the index of the current generation in place; used for manual data, which is edited row by row. */
+  /** Rebuilds the index of the current generation in place, for manual data. */
   reindexInPlace(api: IndexedApi) {
     const generation = this.generation(api.id)
     this.db.prepare('DELETE FROM api_row_filter WHERE api_id = ? AND generation = ?').run(api.id, generation)
     const rows = this.db.prepare('SELECT row_key, data FROM api_row WHERE api_id = ? AND generation = ?').iterate(api.id, generation)
-    for (const row of rows as Iterable<{ row_key: string; data: string }>) this.index(api, generation, row.row_key, parse(row.data) as JsonObject)
-    this.db.prepare('UPDATE api SET row_filters = ? WHERE id = ?').run(filterSignature(api.fields, api.filters), api.id)
+    let count = 0
+    for (const row of rows as Iterable<{ row_key: string; data: string }>) {
+      this.index(api, generation, row.row_key, parse(row.data) as JsonObject)
+      count++
+    }
+    this.markReady(api, generation, count)
   }
 
-  /** Queries fall back to comparing every row until a rebuilt index is switched in. */
-  markStale(apiId: number) {
-    this.db.prepare('UPDATE api SET row_filters = NULL WHERE id = ?').run(apiId)
+  /** Records the generation's indexes as complete for the configured filters, and only those; inside a transaction. */
+  private markReady(api: IndexedApi, generation: number, rows: number) {
+    this.db.prepare('DELETE FROM api_row_index WHERE api_id = ? AND generation = ?').run(api.id, generation)
+    const insert = this.db.prepare(`INSERT INTO api_row_index (api_id, generation, name, type, status, rows, built, finished_at)
+      VALUES (?, ?, ?, ?, 'READY', ?, ?, ?)`)
+    const time = new Date().toISOString()
+    for (const spec of specsOf(api)) insert.run(api.id, generation, spec.name, spec.type, rows, rows, time)
+  }
+
+  /**
+   * After a filter change: indexes of fields that are no longer filters are retired (their keys are removed in the
+   * background); those still configured stay as they are. Runs inside the caller's transaction.
+   */
+  retire(api: IndexedApi) {
+    const generation = this.generation(api.id)
+    const wanted = new Set(specsOf(api).map(specKey))
+    const update = this.db.prepare("UPDATE api_row_index SET status = 'RETIRED' WHERE api_id = ? AND generation = ? AND name = ? AND type = ?")
+    for (const row of this.db.prepare('SELECT name, type FROM api_row_index WHERE api_id = ? AND generation = ?').all(api.id, generation) as unknown as IndexSpec[]) {
+      if (!wanted.has(specKey(row))) update.run(api.id, generation, row.name, row.type)
+    }
+  }
+
+  /** The configured filters whose index the current generation lacks, or whose build failed when retryFailed. */
+  missing(api: IndexedApi, retryFailed: boolean): IndexSpec[] {
+    return this.indexState(api).filter(state => state.status === 'MISSING' || (retryFailed && state.status === 'FAILED'))
+      .map(({ name, type }) => ({ name, type }))
+  }
+
+  /**
+   * Builds the index of the given filters for the current generation, one field at a time, and makes each usable as
+   * soon as it is complete. The row worker reads the rows and works out their keys; the keys are written here in
+   * index order, in short transactions. Stops (throwing) when cancelled or when the generation or the filter
+   * configuration changes; the keys written so far are removed with the generation or as retired.
+   */
+  async buildIndexes(api: IndexedApi, specs: IndexSpec[], cancelled: () => boolean, progress = emptyProgress('index')) {
+    if (!specs.length) return
+    const generation = this.generation(api.id)
+    const start = this.db.prepare(`INSERT OR REPLACE INTO api_row_index (api_id, generation, name, type, status, rows, built, started_at)
+      VALUES (?, ?, ?, ?, 'BUILDING', 0, 0, ?)`)
+    transaction(this.db, () => {
+      for (const spec of specs) start.run(api.id, generation, spec.name, spec.type, new Date().toISOString())
+    })
+    const field = (spec: IndexSpec) => api.fields.find(item => item.name === spec.name)!
+    const current = () => {
+      const row = this.db.prepare('SELECT row_generation AS generation, filters, fields FROM api WHERE id = ?').get(api.id) as
+        { generation: number; filters: string; fields: string } | undefined
+      return row?.generation === generation ? specsOf({ id: api.id, filters: JSON.parse(row.filters), fields: JSON.parse(row.fields) }).map(specKey) : []
+    }
+    const check = (spec: IndexSpec) => {
+      if (cancelled() || this.stopped || !current().includes(specKey(spec))) throw new HttpError(409, '索引构建已取消')
+    }
+    const finish = this.db.prepare(`UPDATE api_row_index SET status = ?, rows = ?, built = ?, finished_at = ?, error = ?
+      WHERE api_id = ? AND generation = ? AND name = ? AND type = ? AND status = 'BUILDING'`)
+    let keys: KeysResult
+    try {
+      keys = await this.reader.run<KeysResult>({ kind: 'keys', apiId: api.id, generation, filters: specs.map(spec => ({ name: spec.name, field: field(spec) })) })
+    } catch (error) {
+      for (const spec of specs) finish.run('FAILED', 0, 0, new Date().toISOString(), (error as Error).message, api.id, generation, spec.name, spec.type)
+      throw error
+    }
+    const insert = this.statement('INSERT OR IGNORE INTO api_row_filter (api_id, generation, name, type, value, row_key) VALUES (?, ?, ?, ?, ?, ?)')
+    const count = keys.keys.length
+    for (const [index, spec] of specs.entries()) {
+      try {
+        check(spec)
+        // No row has the field: the snapshot predates it. Calls need no index to answer for it (see the row worker).
+        if (!keys.present[index]) {
+          finish.run('NEEDS_SYNC', count, 0, new Date().toISOString(), null, api.id, generation, spec.name, spec.type)
+          continue
+        }
+        const column = keys.values[index]
+        const order = await sortedOrder(count, (a, b) => compare(column[a], column[b]) || compare(keys.keys[a], keys.keys[b]))
+        const running = { spec, built: 0, rows: count }
+        this.indexing.set(api.id, running)
+        const batch = new Batch()
+        for (let from = 0; from < count;) {
+          check(spec)
+          const to = batch.run(this.db, size => {
+            const end = Math.min(from + size, count)
+            for (let k = from; k < end; k++) insert.run(api.id, generation, spec.name, spec.type, column[order[k]], keys.keys[order[k]])
+            return end
+          })
+          progress.indexMs += batch.elapsed
+          progress.batches++
+          running.built = to
+          from = to
+          await writePause(this.db, progress)
+        }
+        check(spec)
+        finish.run('READY', count, count, new Date().toISOString(), null, api.id, generation, spec.name, spec.type)
+      } catch (error) {
+        if (this.db.isOpen) finish.run('FAILED', count, this.indexing.get(api.id)?.built ?? 0, new Date().toISOString(),
+          (error as Error).message, api.id, generation, spec.name, spec.type)
+        throw error
+      } finally {
+        this.indexing.delete(api.id)
+      }
+    }
   }
 
   // ---- generations ----
 
   private nextGeneration(apiId: number): number {
     const used = (table: string) => (this.db.prepare(`SELECT max(generation) AS n FROM ${table} WHERE api_id = ?`).get(apiId) as { n: number | null }).n ?? 0
-    return Math.max(this.generation(apiId), used('api_row'), used('api_row_filter')) + 1
+    return Math.max(this.generation(apiId), used('api_row'), used('api_row_filter'), used('api_row_index')) + 1
   }
 
   /** Switches to an empty generation, e.g. when an API changes mode; runs inside the caller's transaction. */
   clear(api: IndexedApi) {
-    this.db.prepare('UPDATE api SET row_generation = ?, row_filters = ? WHERE id = ?')
-      .run(this.nextGeneration(api.id), filterSignature(api.fields, api.filters), api.id)
+    const generation = this.nextGeneration(api.id)
+    this.db.prepare('UPDATE api SET row_generation = ? WHERE id = ?').run(generation, api.id)
+    this.markReady(api, generation, 0)
   }
 
   /**
@@ -218,14 +349,14 @@ export class RowStore {
       progress.stage = 'write'
       await chunks((start, end) => writeRows(generation, start, end), true)
       progress.stage = 'index'
-      const insert = this.statement('INSERT INTO api_row_filter (api_id, generation, name, value, row_key) VALUES (?, ?, ?, ?, ?)')
-      for (const [index, name] of api.filters.entries()) {
+      const insert = this.statement('INSERT INTO api_row_filter (api_id, generation, name, type, value, row_key) VALUES (?, ?, ?, ?, ?, ?)')
+      for (const [index, spec] of specsOf(api).entries()) {
         const column = values[index]
         const started = performance.now()
         const order = await sortedOrder(count, (a, b) => compare(column[a], column[b]) || byKey(a, b))
         progress.indexMs += performance.now() - started
         await chunks((start, end) => {
-          for (let k = start; k < end; k++) insert.run(api.id, generation, name, column[order[k]], keys[order[k]])
+          for (let k = start; k < end; k++) insert.run(api.id, generation, spec.name, spec.type, column[order[k]], keys[order[k]])
         }, false)
       }
       check()
@@ -236,10 +367,10 @@ export class RowStore {
     }
   }
 
-  /** Makes a written generation current; runs inside the caller's transaction, together with its checks. */
-  switchTo(api: IndexedApi, generation: number) {
-    this.db.prepare('UPDATE api SET row_generation = ?, row_filters = ? WHERE id = ?')
-      .run(generation, filterSignature(api.fields, api.filters), api.id)
+  /** Makes a written generation current with its indexes; runs inside the caller's transaction, together with its checks. */
+  switchTo(api: IndexedApi, generation: number, rows: number) {
+    this.db.prepare('UPDATE api SET row_generation = ? WHERE id = ?').run(generation, api.id)
+    this.markReady(api, generation, rows)
   }
 
   /**
@@ -251,7 +382,10 @@ export class RowStore {
     this.collect(apiId, cleaned)
   }
 
-  /** Deletes generations other than the current one and the one being written, a chunk at a time. */
+  /**
+   * Deletes, a chunk at a time, generations other than the current one and the one being written, and the keys of
+   * retired indexes.
+   */
   collect(apiId: number, cleaned?: (ms: number) => void) {
     if (this.stopped) return
     if (cleaned) {
@@ -266,11 +400,16 @@ export class RowStore {
     // One generation at a time in key order, the order it was written in: that keeps the deletes
     // sequential in the table and the key index.
     const find = (table: string) => this.db.prepare(`SELECT generation FROM ${table} WHERE api_id = ? AND generation >= ? AND generation < ? LIMIT 1`)
-    const garbage = [find('api_row'), find('api_row_filter')]
+    const garbage = [find('api_row'), find('api_row_filter'), find('api_row_index')]
     const rows = this.db.prepare(`DELETE FROM api_row WHERE rowid IN (SELECT rowid FROM api_row
       WHERE api_id = ? AND generation = ? ORDER BY row_key LIMIT ?)`)
-    const keys = this.db.prepare(`DELETE FROM api_row_filter WHERE (api_id, generation, name, value, row_key) IN (
-      SELECT api_id, generation, name, value, row_key FROM api_row_filter WHERE api_id = ? AND generation = ? LIMIT ?)`)
+    const keys = this.db.prepare(`DELETE FROM api_row_filter WHERE (api_id, generation, name, type, value, row_key) IN (
+      SELECT api_id, generation, name, type, value, row_key FROM api_row_filter WHERE api_id = ? AND generation = ? LIMIT ?)`)
+    const states = this.db.prepare('DELETE FROM api_row_index WHERE api_id = ?1 AND generation = ?2 AND NOT EXISTS (SELECT 1 FROM api_row WHERE api_id = ?1 AND generation = ?2)')
+    const retired = this.db.prepare("SELECT generation, name, type FROM api_row_index WHERE api_id = ? AND status = 'RETIRED' LIMIT 1")
+    const retiredKeys = this.db.prepare(`DELETE FROM api_row_filter WHERE (api_id, generation, name, type, value, row_key) IN (
+      SELECT api_id, generation, name, type, value, row_key FROM api_row_filter WHERE api_id = ? AND generation = ? AND name = ? AND type = ? LIMIT ?)`)
+    const retiredState = this.db.prepare("DELETE FROM api_row_index WHERE api_id = ? AND generation = ? AND name = ? AND type = ? AND status = 'RETIRED'")
     const batch = new Batch()
     // The first chunk runs at once, so small leftovers are gone before the caller continues.
     const step = (): boolean => {
@@ -280,10 +419,19 @@ export class RowStore {
       const ranges = [[0, current.generation], [current.generation + 1, this.building.get(apiId) ?? Number.MAX_SAFE_INTEGER]]
       const generation = ranges.flatMap(([low, high]) => garbage.map(query => query.get(apiId, low, high) as { generation: number } | undefined))
         .find(row => row !== undefined)?.generation
-      if (generation === undefined) return false
+      if (generation !== undefined) {
+        batch.run(this.db, size => {
+          rows.run(apiId, generation, size)
+          if (keys.run(apiId, generation, size * 2).changes === 0) states.run(apiId, generation)
+        })
+        return true
+      }
+      const index = retired.get(apiId) as (IndexSpec & { generation: number }) | undefined
+      if (!index) return false
       batch.run(this.db, size => {
-        rows.run(apiId, generation, size)
-        keys.run(apiId, generation, size * 2)
+        if (retiredKeys.run(apiId, index.generation, index.name, index.type, size * 2).changes === 0) {
+          retiredState.run(apiId, index.generation, index.name, index.type)
+        }
       })
       return true
     }
@@ -308,7 +456,7 @@ export class RowStore {
     void run()
   }
 
-  /** Whether close has been called; background index rebuilds stop at their next chunk. */
+  /** Whether close has been called; background index builds stop at their next chunk. */
   get closed() {
     return this.stopped
   }

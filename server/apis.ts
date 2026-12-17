@@ -16,7 +16,7 @@ import { emptyTiming, runQuery, runStatements, SourceError } from './query.ts'
 import type { Sources } from './sources.ts'
 import { parseSql, positional } from './sql.ts'
 import { filterSignature, NULL_KEY, REMARK_FIELD, type RowFilter } from './row-data.ts'
-import { compare, emptyProgress, filterKeys, pause, RowStore, sortedOrder, type IndexedApi, type WriteProgress } from './row-store.ts'
+import { compare, emptyProgress, filterKeys, pause, RowStore, sortedOrder, type IndexedApi, type IndexState, type WriteProgress } from './row-store.ts'
 import type { OpenResult } from './row-worker.ts'
 import { convertOptional, FIELD_TYPES, identity, rowKey, type Field, type FieldType } from './values.ts'
 import { validateXingchen, type XingchenConfig } from './xingchen.ts'
@@ -186,6 +186,7 @@ export class Apis {
   /** The syncs running now, by API: their sync_log row and how far they got. */
   private readonly progress = new Map<number, { logId: number; started: number; stats: SyncStats }>()
   private readonly purging = new Set<number>()
+  private readonly removing = new Set<number>()
   /** Snapshot filter indexes being rebuilt after a filter change; a sync cancels the rebuild and writes its own. */
   private readonly rebuilding = new Map<number, { cancelled: boolean; done: Promise<void> }>()
   private readonly store: RowStore
@@ -354,6 +355,7 @@ export class Apis {
 
   save(tenantId: number, id: number | undefined, input: JsonObject): Api {
     const existing = id === undefined ? undefined : this.get(tenantId, id)
+    if (id !== undefined) this.assertPresent(id)
     const v = this.validate(tenantId, { ...input, accessPolicy: input.accessPolicy ?? (existing
       ? existing.accessPolicy as unknown as Json : { enabled: input.auth === 'EXTERNAL' }) })
     this.tenants.checkPath(tenantId, v.path)
@@ -379,8 +381,9 @@ export class Apis {
         this.db.prepare(`INSERT INTO api (id, name, code, path, method, auth, user_agents, mode, datasource_id, sql_text,
           params, fields, filters, key_fields, cron, cron_timezone, allow_empty, timeout_seconds, max_rows, enabled, xingchen, auth_connection_id, xingchen_connection_id, created_at, updated_at, tenant_id)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(apiId, ...columns, time, time, tenantId)
-        this.db.prepare('UPDATE api SET access_policy = ?, row_filters = ?, search_path = ? WHERE id = ?')
-          .run(JSON.stringify(v.accessPolicy), filterSignature(v.fields, v.filters), v.searchPath, apiId)
+        this.db.prepare('UPDATE api SET access_policy = ?, search_path = ? WHERE id = ?').run(JSON.stringify(v.accessPolicy), v.searchPath, apiId)
+        // Manual data starts empty and fully indexed; a snapshot's index comes with its first sync.
+        if (v.mode === 'MANUAL') this.store.reindexInPlace({ id: apiId, fields: v.fields, filters: v.filters })
         if (input.projectIds !== undefined) this.projects.assign(tenantId, apiId, input.projectIds)
         return apiId
       }
@@ -401,16 +404,17 @@ export class Apis {
       } else if (v.mode === 'MANUAL') {
         const fieldsChanged = stringify(current.fields) !== stringify(v.fields)
         if (fieldsChanged) this.migrateManualRows(id, v.fields)
-        if (fieldsChanged || filtersChanged || !this.store.indexed(stored)) this.store.reindexInPlace(stored)
+        if (fieldsChanged || filtersChanged || this.store.missing(stored, true).length) this.store.reindexInPlace(stored)
       } else if (v.mode === 'SNAPSHOT' && filtersChanged) {
-        this.store.markStale(id)
+        // Indexes of fields that stay filters are kept; the missing ones are built in the background.
+        this.store.retire(stored)
         rows = 'stale'
       }
       this.db.prepare('UPDATE api SET access_policy = ?, search_path = ? WHERE id = ?').run(JSON.stringify(v.accessPolicy), v.searchPath, id)
       return id
     })
     this.schedule(saved)
-    if (rows === 'cleared') this.store.collect(saved)
+    if (rows === 'cleared' || rows === 'stale') this.store.collect(saved)
     if (rows === 'stale') this.ensureIndex(saved)
     return this.load(saved)
   }
@@ -434,6 +438,7 @@ export class Apis {
 
   setEnabled(tenantId: number, id: number, enabled: boolean): Api {
     const current = this.get(tenantId, id)
+    this.assertPresent(id)
     if (enabled) this.validate(tenantId, { ...current, enabled } as unknown as JsonObject)
     this.db.prepare('UPDATE api SET enabled = ?, version = version + 1, updated_at = ? WHERE id = ?').run(enabled ? 1 : 0, now(), id)
     this.schedule(id)
@@ -456,10 +461,48 @@ export class Apis {
     }
   }
 
-  remove(tenantId: number, id: number) {
+  /**
+   * Deletes an API. Its stored rows go first, in short transactions: deleting the API row would remove them all in
+   * one statement, which for a large snapshot holds every request up. Meanwhile the API is disabled and cannot be
+   * changed; a restart finishes the removal (api_removal).
+   */
+  async remove(tenantId: number, id: number) {
     this.get(tenantId, id)
-    this.db.prepare('DELETE FROM api WHERE id = ?').run(id)
+    if (this.removing.has(id)) throw conflict('接口正在删除')
+    transaction(this.db, () => {
+      this.db.prepare('UPDATE api SET enabled = 0, version = version + 1, updated_at = ? WHERE id = ?').run(now(), id)
+      this.db.prepare('INSERT OR IGNORE INTO api_removal (api_id, started_at) VALUES (?, ?)').run(id, now())
+    })
     this.schedule(id)
+    await this.finishRemoval(id)
+  }
+
+  private async finishRemoval(id: number) {
+    if (this.removing.has(id)) return
+    this.removing.add(id)
+    try {
+      await this.stopRebuild(id)
+      // A sync that started before finishes or fails first (the version changed, so it fails at its next transaction).
+      while (this.syncing.has(id) || this.store.writing(id)) await new Promise(resolve => setTimeout(resolve, 200))
+      await this.purgeRows(id)
+      if (this.store.closed) return
+      this.db.prepare('DELETE FROM api WHERE id = ?').run(id)
+    } finally {
+      this.removing.delete(id)
+    }
+  }
+
+  /** Deletes an API's stored rows and filter keys, a chunk at a time. */
+  private async purgeRows(id: number) {
+    const rows = this.db.prepare('DELETE FROM api_row WHERE rowid IN (SELECT rowid FROM api_row WHERE api_id = ? LIMIT 2000)')
+    const keys = this.db.prepare(`DELETE FROM api_row_filter WHERE (api_id, generation, name, type, value, row_key) IN (
+      SELECT api_id, generation, name, type, value, row_key FROM api_row_filter WHERE api_id = ? LIMIT 4000)`)
+    while (!this.store.closed && Number(rows.run(id).changes) + Number(keys.run(id).changes) > 0) await writePause(this.db)
+  }
+
+  /** Changes to an API being deleted are refused. */
+  private assertPresent(id: number) {
+    if (this.removing.has(id) || this.db.prepare('SELECT 1 FROM api_removal WHERE api_id = ?').get(id)) throw conflict('接口正在删除')
   }
 
   // ---- scheduling ----
@@ -474,6 +517,9 @@ export class Apis {
     this.prepareRows()
     // A restart interrupted these deletions.
     for (const { id } of this.db.prepare("SELECT id FROM tenant WHERE status = 'DELETING'").all() as { id: number }[]) void this.purgeTenant(id)
+    for (const { id } of this.db.prepare('SELECT api_id AS id FROM api_removal').all() as { id: number }[]) {
+      void this.finishRemoval(id).catch(error => { if (this.db.isOpen) console.error(`Deleting API ${id} failed:`, error) })
+    }
   }
 
   stopSchedules() {
@@ -505,14 +551,11 @@ export class Apis {
     if (this.purging.has(tenantId)) return
     this.purging.add(tenantId)
     try {
-      const rows = this.db.prepare('DELETE FROM api_row WHERE rowid IN (SELECT rowid FROM api_row WHERE api_id = ? LIMIT 2000)')
-      const keys = this.db.prepare(`DELETE FROM api_row_filter WHERE (api_id, generation, name, value, row_key) IN (
-        SELECT api_id, generation, name, value, row_key FROM api_row_filter WHERE api_id = ? LIMIT 4000)`)
       for (const { id } of this.db.prepare('SELECT id FROM api WHERE tenant_id = ?').all(tenantId) as { id: number }[]) {
         await this.stopRebuild(id)
         // A sync started before the tenant was disabled finishes or fails first.
         while (this.syncing.has(id) || this.store.writing(id)) await new Promise(resolve => setTimeout(resolve, 200))
-        while (!this.store.closed && Number(rows.run(id).changes) + Number(keys.run(id).changes) > 0) await writePause(this.db)
+        await this.purgeRows(id)
         if (this.store.closed) return
         this.db.prepare('DELETE FROM api WHERE id = ?').run(id)
       }
@@ -543,9 +586,13 @@ export class Apis {
     for (const { id, mode } of this.db.prepare('SELECT id, mode FROM api').all() as { id: number; mode: Mode }[]) {
       if (mode === 'MANUAL') {
         const api = this.load(id)
-        if (!this.store.indexed(api)) transaction(this.db, () => this.store.reindexInPlace(api))
+        if (this.store.missing(api, true).length) transaction(this.db, () => this.store.reindexInPlace(api))
       }
-      if (mode === 'SNAPSHOT') this.ensureIndex(id)
+      // Builds a restart interrupted were left BUILDING; they are taken up again with those that failed.
+      if (mode === 'SNAPSHOT') {
+        this.db.prepare("UPDATE api_row_index SET status = 'FAILED', error = '服务重启，构建中断' WHERE api_id = ? AND status = 'BUILDING'").run(id)
+        this.ensureIndex(id, true)
+      }
       this.store.collect(id)
     }
   }
@@ -574,6 +621,7 @@ export class Apis {
    */
   async sync(tenantId: number, id: number, scheduledVersion?: number): Promise<{ count: number }> {
     this.get(tenantId, id)
+    this.assertPresent(id)
     return this.runSync(id, scheduledVersion)
   }
 
@@ -676,7 +724,7 @@ export class Apis {
             throw conflict('同步期间 API 配置已变更，快照未更新')
           }
           if (this.sources.load(source.id).version !== source.version) throw conflict('同步期间数据源配置已变更，快照未更新')
-          this.store.switchTo(expected, generation)
+          this.store.switchTo(expected, generation, rows.length)
           spent('switchMs')
           stats.stage = 'done'
           const finishedAt = now()
@@ -713,63 +761,47 @@ export class Apis {
     }
   }
 
-  /** Starts a background rebuild when a snapshot's filter index does not match its filter configuration. */
-  private ensureIndex(id: number) {
-    if (this.syncing.has(id) || this.rebuilding.has(id) || this.store.closed || !this.db.isOpen) return
+  /**
+   * Starts building, in the background, the filter indexes a snapshot's current generation lacks (and those whose
+   * build failed, when retryFailed). Calls compare rows for those filters until their index is complete.
+   */
+  private ensureIndex(id: number, retryFailed = false) {
+    if (this.syncing.has(id) || this.rebuilding.has(id) || this.removing.has(id) || this.store.closed || !this.db.isOpen) return
     const api = this.db.prepare('SELECT * FROM api WHERE id = ?').get(id) as ApiRow | undefined
     if (!api || api.mode !== 'SNAPSHOT') return
     const target: IndexedApi = { id, fields: JSON.parse(api.fields), filters: JSON.parse(api.filters) }
-    if (this.store.indexed(target)) return
+    const specs = this.store.missing(target, retryFailed)
+    if (!specs.length) return
     const job = { cancelled: false, done: Promise.resolve() }
     this.rebuilding.set(id, job)
-    job.done = this.rebuildIndex(target, job).then(() => {
+    job.done = this.store.buildIndexes(target, specs, () => job.cancelled).then(() => {
       this.rebuilding.delete(id)
       this.ensureIndex(id) // the filters may have changed again meanwhile
     }, error => {
-      // Not retried here; the next save, sync or restart tries again. Calls compare every row until then.
+      // A failed build is recorded on the index and tried again on request or at the next start.
       this.rebuilding.delete(id)
-      if (!(error instanceof HttpError) && this.db.isOpen) console.error(`Rebuilding the filter index of API ${id} failed:`, error)
+      if (!(error instanceof HttpError) && this.db.isOpen) console.error(`Building the filter index of API ${id} failed:`, error)
     })
   }
 
-  /** Copies the current snapshot into a new generation with keys for the configured filters, then switches to it. */
-  private async rebuildIndex(target: IndexedApi, job: { cancelled: boolean }) {
-    const id = target.id
-    const signature = filterSignature(target.fields, target.filters)
-    const previous = this.store.generation(id)
-    const cancelled = () => {
-      if (job.cancelled || this.store.closed) throw conflict('索引重建已取消')
+  /** The state of a snapshot's or manual API's filter indexes. */
+  indexState(tenantId: number, id: number): IndexState[] {
+    const api = this.get(tenantId, id)
+    if (api.mode !== 'SNAPSHOT' && api.mode !== 'MANUAL') throw bad('当前模式没有本地数据')
+    return this.store.indexState(api)
+  }
+
+  /** Builds again the indexes that are missing or whose build failed. */
+  rebuildIndexes(tenantId: number, id: number): IndexState[] {
+    const api = this.get(tenantId, id)
+    if (api.mode === 'MANUAL') {
+      transaction(this.db, () => this.store.reindexInPlace(api))
+    } else {
+      if (api.mode !== 'SNAPSHOT') throw bad('当前模式没有本地数据')
+      if (this.syncing.has(id)) throw conflict('该 API 正在同步，同步完成后索引随之更新')
+      this.ensureIndex(id, true)
     }
-    // Row keys in key order with their filter keys, read a chunk at a time.
-    const keys: string[] = []
-    const values: string[][] = target.filters.map(() => [])
-    const read = this.db.prepare(`SELECT row_key, data FROM api_row WHERE api_id = ? AND generation = ? AND row_key > ?
-      ORDER BY row_key LIMIT 1000`)
-    for (;;) {
-      cancelled()
-      const rows = read.all(id, previous, keys.at(-1) ?? '') as { row_key: string; data: string }[]
-      for (const row of rows) {
-        keys.push(row.row_key)
-        filterKeys(target, parse(row.data) as JsonObject).forEach((value, index) => values[index].push(value))
-      }
-      if (rows.length < 1000) break
-      await pause()
-    }
-    const copy = this.db.prepare(`INSERT INTO api_row (api_id, generation, row_key, data, position, sort, remark, version, updated_at)
-      SELECT api_id, ?, row_key, data, position, sort, remark, version, updated_at FROM api_row
-      WHERE api_id = ? AND generation = ? AND row_key > ? ORDER BY row_key LIMIT ?`)
-    // keys is in the database's key order, so each chunk continues after the last key of the one before.
-    const generation = await this.store.write(target, keys, values, cancelled,
-      (generation, start, end) => copy.run(generation, id, previous, start ? keys[start - 1] : '', end - start))
-    try {
-      transaction(this.db, () => {
-        const current = this.db.prepare('SELECT mode, fields, filters FROM api WHERE id = ?').get(id) as Pick<ApiRow, 'mode' | 'fields' | 'filters'> | undefined
-        if (current?.mode === 'SNAPSHOT' && this.store.generation(id) === previous
-          && filterSignature(JSON.parse(current.fields), JSON.parse(current.filters)) === signature) this.store.switchTo(target, generation)
-      })
-    } finally {
-      this.store.finish(id)
-    }
+    return this.store.indexState(api)
   }
 
   private async stopRebuild(id: number) {
@@ -779,9 +811,10 @@ export class Apis {
     await job.done
   }
 
-  /** Remarks and manual order are copied into the generation being written, so they cannot change meanwhile. */
+  /** Remarks and manual order are copied into the generation a sync writes, so they cannot change meanwhile. */
   private assertIdle(id: number) {
-    if (this.store.writing(id) || this.rebuilding.has(id)) throw conflict('数据正在同步或整理，请稍后再试')
+    this.assertPresent(id)
+    if (this.store.writing(id)) throw conflict('数据正在同步，请稍后再试')
   }
 
   // ---- stored rows ----
@@ -809,6 +842,7 @@ export class Apis {
 
   private manualApi(tenantId: number, id: number): Api {
     const api = this.get(tenantId, id)
+    this.assertPresent(id)
     if (api.mode !== 'MANUAL') throw bad('只有手工维护模式的 API 可以编辑数据')
     return api
   }
@@ -987,6 +1021,6 @@ export class Apis {
       const value = convertOptional(own(input, name), field)
       return { name, field, key: value === null ? NULL_KEY : identity(value) }
     })
-    return this.store.open({ apiId: api.id, signature: filterSignature(api.fields, api.filters), filters, maxRows: api.maxRows, page, pageSize })
+    return this.store.open({ apiId: api.id, filters, maxRows: api.maxRows, page, pageSize })
   }
 }

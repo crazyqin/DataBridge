@@ -73,6 +73,8 @@ const metrics = `COUNT(*) AS calls, SUM(ok) AS successes, SUM(1 - ok) AS failure
 const BY_PARENT: Record<string, string> = {
   api_row: 'api_id IN (SELECT id FROM api)',
   api_row_filter: 'api_id IN (SELECT id FROM api)',
+  api_row_index: 'api_id IN (SELECT id FROM api)',
+  api_removal: 'api_id IN (SELECT id FROM api)',
   sync_log: 'api_id IN (SELECT id FROM api)',
   api_project: 'api_id IN (SELECT id FROM api) AND project_id IN (SELECT id FROM project)',
   api_key_access: 'key_id IN (SELECT id FROM api_key) AND api_id IN (SELECT id FROM api)',

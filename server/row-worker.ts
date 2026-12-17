@@ -3,15 +3,19 @@ import { parentPort, workerData } from 'node:worker_threads'
 import { AUTH_PREVIEW_BYTES } from './auth-diagnostics.ts'
 import { HttpError } from './errors.ts'
 import { parse, type JsonObject } from './json.ts'
-import { rowMatches, rowText, type RowFilter } from './row-data.ts'
+import { filterKey, NULL_KEY, rowMatches, rowText, type RowFilter } from './row-data.ts'
+import type { Field } from './values.ts'
 
 // Reads stored rows on a separate thread with its own read-only connection, so scanning and serialising
 // large tables never blocks request handling. Each task runs in one read transaction and therefore sees
 // a single committed generation, even while a sync writes the next one.
 
 export interface OpenTask {
-  kind: 'open'; apiId: number; signature: string; filters: RowFilter[]; maxRows: number; page?: number; pageSize?: number
+  kind: 'open'; apiId: number; filters: RowFilter[]; maxRows: number; page?: number; pageSize?: number
 }
+/** The row keys of a generation in key order, and for each filter the rows' keys and whether any row has the field. */
+export interface KeysTask { kind: 'keys'; apiId: number; generation: number; filters: { name: string; field: Field }[] }
+export interface KeysResult { keys: string[]; values: string[][]; present: boolean[] }
 /** chunks hold the JSON rows of the data array, comma separated; preview holds the first rows for the call log. */
 export interface OpenResult { chunks: Uint8Array[]; count: number; total?: number; preview: string[] }
 export interface ListTask { kind: 'list'; apiId: number; page: number; pageSize: number; search: string }
@@ -19,7 +23,7 @@ export interface ListResult {
   items: { key: string; version: number; sorted: boolean; position: number; remark: string; data: string }[]
   total: number; allTotal: number
 }
-export type RowTask = OpenTask | ListTask
+export type RowTask = OpenTask | ListTask | KeysTask
 
 const ORDER = 'ORDER BY r.sort IS NULL, r.sort, r.position'
 const CHUNK_CHARS = 1 << 20
@@ -37,10 +41,16 @@ function read<T>(fn: () => T): T {
 }
 
 function state(apiId: number) {
-  const row = db.prepare('SELECT row_generation AS generation, row_filters AS indexed FROM api WHERE id = ?').get(apiId) as
-    { generation: number; indexed: string | null } | undefined
+  const row = db.prepare('SELECT row_generation AS generation FROM api WHERE id = ?').get(apiId) as { generation: number } | undefined
   if (!row) throw new HttpError(404, 'API 不存在')
   return row
+}
+
+/** The status of each index of a generation, by field name and type. */
+function indexes(apiId: number, generation: number): Map<string, string> {
+  const rows = db.prepare('SELECT name, type, status FROM api_row_index WHERE api_id = ? AND generation = ?').all(apiId, generation) as
+    { name: string; type: string; status: string }[]
+  return new Map(rows.map(row => [`${row.name}\u0000${row.type}`, row.status]))
 }
 
 /** The rows of a generation that match every filter, found through the filter index from its most selective filter. */
@@ -50,17 +60,17 @@ function matching(apiId: number, generation: number, filters: RowFilter[]) {
     return { rows: from, count: from, args: [apiId, generation] }
   }
   const size = (filter: RowFilter) => Number(db.prepare(`SELECT count(*) AS n FROM api_row_filter
-    WHERE api_id = ? AND generation = ? AND name = ? AND value = ?`).get(apiId, generation, filter.name, filter.key)!.n)
+    WHERE api_id = ? AND generation = ? AND name = ? AND type = ? AND value = ?`).get(apiId, generation, filter.name, filter.field.type, filter.key)!.n)
   const sizes = new Map(filters.length > 1 ? filters.map(filter => [filter, size(filter)]) : [])
   const [first, ...rest] = [...filters].sort((a, b) => (sizes.get(a) ?? 0) - (sizes.get(b) ?? 0))
-  const where = ['f0.api_id = ? AND f0.generation = ? AND f0.name = ? AND f0.value = ?', ...rest.map(() =>
+  const where = ['f0.api_id = ? AND f0.generation = ? AND f0.name = ? AND f0.type = ? AND f0.value = ?', ...rest.map(() =>
     `EXISTS (SELECT 1 FROM api_row_filter f WHERE f.api_id = f0.api_id AND f.generation = f0.generation
-      AND f.name = ? AND f.value = ? AND f.row_key = f0.row_key)`)].join(' AND ')
+      AND f.name = ? AND f.type = ? AND f.value = ? AND f.row_key = f0.row_key)`)].join(' AND ')
   return {
     rows: `FROM api_row_filter f0 CROSS JOIN api_row r ON r.api_id = f0.api_id AND r.generation = f0.generation
       AND r.row_key = f0.row_key WHERE ${where}`,
     count: `FROM api_row_filter f0 WHERE ${where}`,
-    args: [apiId, generation, first.name, first.key, ...rest.flatMap(filter => [filter.name, filter.key])],
+    args: [apiId, generation, first.name, first.field.type, first.key, ...rest.flatMap(filter => [filter.name, filter.field.type, filter.key])],
   }
 }
 
@@ -93,14 +103,25 @@ class Output {
 
 function open(task: OpenTask): OpenResult {
   return read(() => {
-    const { generation, indexed } = state(task.apiId)
+    const { generation } = state(task.apiId)
     const paged = task.page !== undefined && task.pageSize !== undefined
     const offset = paged ? (task.page! - 1) * task.pageSize! : 0
     const tooMany = () => new HttpError(422, `查询结果超过最大行数 ${task.maxRows}`)
     const output = new Output()
     let total: number | undefined
-    if (!task.filters.length || indexed === task.signature) {
-      const query = matching(task.apiId, generation, task.filters)
+    // Filters with a complete index are answered from it; the others by comparing the rows found.
+    const status = indexes(task.apiId, generation)
+    const indexed: RowFilter[] = [], compared: RowFilter[] = []
+    for (const filter of task.filters) {
+      const index = status.get(`${filter.name}\u0000${filter.field.type}`)
+      if (index === 'READY') indexed.push(filter)
+      // No row of the snapshot has the field, so every row has the empty key: an empty filter keeps them all, any other none.
+      else if (index === 'NEEDS_SYNC') {
+        if (filter.key !== NULL_KEY) return { chunks: [], count: 0, total: paged ? 0 : undefined, preview: [] }
+      } else compared.push(filter)
+    }
+    const query = matching(task.apiId, generation, indexed)
+    if (!compared.length) {
       if (paged) total = Number(db.prepare(`SELECT count(*) AS n ${query.count}`).get(...query.args)!.n)
       const rows = db.prepare(`SELECT r.data, r.remark ${query.rows} ${ORDER} LIMIT ? OFFSET ?`)
         .iterate(...query.args, paged ? task.pageSize! : task.maxRows + 1, offset) as Iterable<{ data: string; remark: string }>
@@ -109,12 +130,11 @@ function open(task: OpenTask): OpenResult {
         output.add(row.data, row.remark)
       }
     } else {
-      // The filter index is still being rebuilt after a filter change: compare every row instead.
+      // An index is still being built after a filter change: compare the rows the complete indexes leave.
       let matched = 0
-      const rows = db.prepare(`SELECT r.data, r.remark FROM api_row r WHERE r.api_id = ? AND r.generation = ? ${ORDER}`)
-        .iterate(task.apiId, generation) as Iterable<{ data: string; remark: string }>
+      const rows = db.prepare(`SELECT r.data, r.remark ${query.rows} ${ORDER}`).iterate(...query.args) as Iterable<{ data: string; remark: string }>
       for (const row of rows) {
-        if (!rowMatches(parse(row.data) as JsonObject, task.filters)) continue
+        if (!rowMatches(parse(row.data) as JsonObject, compared)) continue
         if (!paged && matched === task.maxRows) throw tooMany()
         if (matched >= offset && (!paged || output.count < task.pageSize!)) output.add(row.data, row.remark)
         matched++
@@ -123,6 +143,25 @@ function open(task: OpenTask): OpenResult {
     }
     output.flush()
     return { chunks: output.chunks, count: output.count, total, preview: output.preview }
+  })
+}
+
+/** Reads a generation's rows in key order and works out their filter keys, for an index build on the main thread. */
+function keys(task: KeysTask): KeysResult {
+  return read(() => {
+    const result: KeysResult = { keys: [], values: task.filters.map(() => []), present: task.filters.map(() => false) }
+    const rows = db.prepare('SELECT row_key, data FROM api_row WHERE api_id = ? AND generation = ? ORDER BY row_key')
+      .iterate(task.apiId, task.generation) as Iterable<{ row_key: string; data: string }>
+    for (const row of rows) {
+      const data = parse(row.data) as JsonObject
+      result.keys.push(row.row_key)
+      task.filters.forEach((filter, index) => {
+        const has = Object.hasOwn(data, filter.name)
+        if (has) result.present[index] = true
+        result.values[index].push(filterKey(has ? data[filter.name] : undefined, filter.field))
+      })
+    }
+    return result
   })
 }
 
@@ -157,6 +196,8 @@ parentPort!.on('message', (task: RowTask) => {
     if (task.kind === 'open') {
       const result = open(task)
       parentPort!.postMessage({ result }, result.chunks.map(chunk => chunk.buffer as ArrayBuffer))
+    } else if (task.kind === 'keys') {
+      parentPort!.postMessage({ result: keys(task) })
     } else {
       parentPort!.postMessage({ result: list(task) })
     }

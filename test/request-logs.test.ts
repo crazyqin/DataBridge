@@ -45,7 +45,7 @@ test('24-hour stats count every recorded outcome across pagination and preserve 
     write(end, false)
     write(start + 1, false, null, true) // SSE may fail after sending HTTP 200.
     write(start + 1, true, api.id)
-    f.apis.remove(DEFAULT_TENANT, api.id)
+    await f.apis.remove(DEFAULT_TENANT, api.id)
     for (let i = 0; i < 600; i++) write(end - 1, true)
     assert.ok(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, { limit: '8' }).items.every(item => item.ok))
     // Out-of-range paging is refused rather than quietly changed.
@@ -272,7 +272,7 @@ test('call details require admin access, remain readable after API deletion and 
     await f.auth.bootstrap()
     const token = await f.auth.login('admin', 'synthetic-log-password', 'test')
     const headers = { Cookie: `databridge_session=${token}` }
-    f.apis.remove(DEFAULT_TENANT, api.id)
+    await f.apis.remove(DEFAULT_TENANT, api.id)
     const response = await f.app.request(path, { headers })
     assert.equal(response.status, 200)
     const detail = (await response.json()).request

@@ -543,9 +543,9 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     sqlApiAdmin(c, input.mode, apis.get(tenantOf(c), id(c.req.param('id'))).mode)
     return admin(c, apiView(c, apis.save(tenantOf(c), id(c.req.param('id')), input)))
   })
-  app.delete('/admin/apis/:id', audited('删除接口', 'api'), c => {
+  app.delete('/admin/apis/:id', audited('删除接口', 'api'), async c => {
     sqlApiAdmin(c, apis.get(tenantOf(c), id(c.req.param('id'))).mode)
-    apis.remove(tenantOf(c), id(c.req.param('id')))
+    await apis.remove(tenantOf(c), id(c.req.param('id')))
     return c.body(null, 204)
   })
   /** The API of the route, after checking that the user may change it. */
@@ -559,6 +559,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.post('/admin/apis/:id/copy', audited('复制接口', 'api'), c => admin(c, apiView(c, apis.copy(tenantOf(c), changeable(c))), 201))
   app.post('/admin/apis/:id/sync', audited('立即同步', 'api'), async c => admin(c, await apis.sync(tenantOf(c), id(c.req.param('id'))).catch(withDetail)))
   app.get('/admin/apis/:id/sync-history', c => admin(c, apis.syncHistory(tenantOf(c), id(c.req.param('id')), cursor(c.req.query(), 200, 50))))
+  app.get('/admin/apis/:id/index', c => admin(c, apis.indexState(tenantOf(c), id(c.req.param('id')))))
+  app.post('/admin/apis/:id/index/rebuild', audited('重建筛选索引', 'api'), c => admin(c, apis.rebuildIndexes(tenantOf(c), changeable(c))))
 
   // ---- stored rows ----
 

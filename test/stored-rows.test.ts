@@ -12,6 +12,7 @@ import type { JsonObject } from '../server/json.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
+import { undoV24 } from './legacy.ts'
 
 // Stored rows are read by the row worker from the filter index; these tests compare it with comparing every row.
 const PG_URL = process.env.TEST_PG_URL
@@ -70,11 +71,17 @@ test('filtered and paged stored-row calls give the same results from the index a
     assert.equal(indexed[0].status, 422) // six rows exceed maxRows 4
     assert.equal((await f.open('/open/manual?id=1')).status, 400) // not a filter
 
-    f.db.prepare('UPDATE api SET row_filters = NULL WHERE id = ?').run(api.id)
+    // Without complete indexes calls compare every row; with some, they compare the rows those indexes leave.
+    const complete = f.db.prepare('SELECT * FROM api_row_index WHERE api_id = ?').all(api.id)
+    f.db.prepare('DELETE FROM api_row_index WHERE api_id = ?').run(api.id)
     assert.deepEqual(await results(), indexed)
+    f.db.prepare("INSERT INTO api_row_index (api_id, generation, name, type, status) SELECT api_id, generation, name, type, 'READY' FROM api_row_filter WHERE api_id = ? AND name = 'amount' LIMIT 1").run(api.id)
+    assert.deepEqual(await results(), indexed)
+    f.db.prepare('DELETE FROM api_row_index WHERE api_id = ?').run(api.id)
+    const restore = f.db.prepare('INSERT INTO api_row_index (api_id, generation, name, type, status, rows, built) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    for (const row of complete) restore.run(row.api_id, row.generation, row.name, row.type, row.status, row.rows, row.built)
 
     // Row edits keep the index current; adding a filter re-indexes the stored rows in place.
-    f.db.prepare('UPDATE api SET row_filters = ? WHERE id = ?').run(JSON.stringify([['amount', 'decimal'], ['name', 'string'], ['flag', 'boolean']]), api.id)
     f.apis.updateRow(DEFAULT_TENANT, api.id, keys[1], 1, { id: 2, amount: 3, name: 'b', flag: false })
     f.apis.deleteRow(DEFAULT_TENANT, api.id, keys[4], 1)
     assert.deepEqual((await f.open('/open/manual?amount=1.5')).json.data.map((row: { id: number }) => row.id), [1])
@@ -87,7 +94,7 @@ test('filtered and paged stored-row calls give the same results from the index a
   } finally { await f.close() }
 })
 
-test('a snapshot filter change is rebuilt in the background; calls stay correct and row edits wait for it', async () => {
+test('a snapshot filter change builds only the missing indexes, without copying rows; calls stay correct meanwhile', async () => {
   const f = fixture()
   try {
     const source = f.sources.save(DEFAULT_TENANT, undefined, { name: 'unused', host: 'localhost', database: 'unused', username: 'unused', password: 'unused' })
@@ -97,24 +104,54 @@ test('a snapshot filter change is rebuilt in the background; calls stay correct 
     })
     f.db.prepare(`WITH RECURSIVE items(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM items WHERE id < 2500)
       INSERT INTO api_row (api_id, row_key, data, position, updated_at)
-      SELECT ?, printf('key-%05d', id), json_object('id', id, 'team', 't' || (id % 3), 'size', id % 7), id, '2026-01-01' FROM items`).run(api.id)
+      SELECT ?, printf('key-%05d', id), json_object('id', id, 'team', 't' || (id % 3), 'size', id % 7, 'note', CASE WHEN id % 5 = 0 THEN NULL ELSE '' END),
+        id, '2026-01-01' FROM items`).run(api.id)
     f.db.prepare("UPDATE api_row SET remark = 'kept', version = 4 WHERE api_id = ? AND row_key = 'key-00009'").run(api.id)
     f.apis.moveRow(DEFAULT_TENANT, api.id, 'key-00009', 1)
-    const current = f.apis.get(DEFAULT_TENANT, api.id)
-    f.apis.save(DEFAULT_TENANT, api.id, { ...current, fields: [{ name: 'team', type: 'string' }, { name: 'size', type: 'integer' }], filters: ['team', 'size'],
-      version: current.version, projectVersion: current.projectVersion } as never)
-    // The rebuild has started: calls compare every row, and remarks and order cannot change until it ends.
-    assert.throws(() => f.apis.updateRemark(DEFAULT_TENANT, api.id, 'key-00001', 1, 'x'), /正在同步或整理/)
+    const states = () => Object.fromEntries(f.apis.indexState(DEFAULT_TENANT, api.id).map(state => [`${state.name}:${state.type}`, state.status]))
+    const keys = (name: string, type: string) => Number(f.db.prepare('SELECT count(*) AS n FROM api_row_filter WHERE api_id = ? AND name = ? AND type = ?')
+      .get(api.id, name, type)!.n)
+    const change = (fields: unknown[], filters: string[]) => {
+      const current = f.apis.get(DEFAULT_TENANT, api.id)
+      f.apis.save(DEFAULT_TENANT, api.id, { ...current, fields, filters, version: current.version, projectVersion: current.projectVersion } as never)
+    }
+    // Rows written before any index exists (as by 2.3.1 before its first sync) get one built.
+    change([{ name: 'team', type: 'string' }, { name: 'size', type: 'integer' }], ['team', 'size'])
+    // Remarks and manual order stay editable: building an index does not copy the rows.
+    f.apis.updateRemark(DEFAULT_TENANT, api.id, 'key-00001', 1, 'during')
     const during = (await f.open('/open/snapshot?team=t0&size=3&page=1&pageSize=5')).json
-    await f.settle(() => f.generations(api.id).length === 1 && f.generations(api.id)[0] !== 0)
+    await f.settle(() => Object.values(states()).every(status => status === 'READY'))
+    assert.deepEqual(states(), { 'team:string': 'READY', 'size:integer': 'READY' })
+    assert.deepEqual(f.generations(api.id), [0])
     const after = (await f.open('/open/snapshot?team=t0&size=3&page=1&pageSize=5')).json
     assert.deepEqual(after.data, during.data)
     assert.equal(after.meta.total, 119)
-    assert.deepEqual(after.data[0], { id: 3, team: 't0', size: 3 })
+    assert.deepEqual(after.data[0], { id: 3, team: 't0', size: 3, note: '' })
     const first = (await f.open('/open/snapshot?team=t0&size=2&page=1&pageSize=1')).json.data[0]
-    assert.deepEqual(first, { id: 9, team: 't0', size: 2, __databridge_remark: 'kept' })
-    assert.equal(f.db.prepare('SELECT count(*) AS n FROM api_row WHERE api_id = ?').get(api.id)!.n, 2500)
+    assert.deepEqual(first, { id: 9, team: 't0', size: 2, note: '', __databridge_remark: 'kept' })
     assert.equal((await f.apis.rows(DEFAULT_TENANT, api.id, 1, 1)).items[0].version, 4)
+    assert.deepEqual([keys('team', 'string'), keys('size', 'integer')], [2500, 2500])
+
+    // Renaming the API rebuilds nothing; changing size to a string builds only that index, and the old keys go.
+    const built = f.db.prepare("SELECT finished_at AS at FROM api_row_index WHERE api_id = ? AND name = 'team'").get(api.id)!.at
+    const renamed = f.apis.get(DEFAULT_TENANT, api.id)
+    f.apis.save(DEFAULT_TENANT, api.id, { ...renamed, name: 'renamed', version: renamed.version, projectVersion: renamed.projectVersion } as never)
+    change([{ name: 'team', type: 'string' }, { name: 'size', type: 'string' }, { name: 'note', type: 'string' }], ['team', 'size', 'note'])
+    await f.settle(() => Object.values(states()).every(status => status === 'READY') && keys('size', 'integer') === 0)
+    assert.equal(f.db.prepare("SELECT finished_at AS at FROM api_row_index WHERE api_id = ? AND name = 'team'").get(api.id)!.at, built)
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM api_row_index WHERE api_id = ? AND status = 'RETIRED'").get(api.id)!.n, 0)
+    // The empty string and null keep their meanings: an empty filter on a string field matches the empty strings only.
+    assert.equal((await f.open('/open/snapshot?note=&page=1&pageSize=1')).json.meta.total, 2000)
+
+    // A filter on a field no row has needs no index: it waits for the next sync, and calls are answered without one.
+    // A missing field has the key of null, which an empty filter on a non-string field matches.
+    change([{ name: 'team', type: 'string' }, { name: 'region', type: 'integer' }], ['team', 'region'])
+    await f.settle(() => states()['region:integer'] === 'NEEDS_SYNC')
+    assert.equal(keys('region', 'integer'), 0)
+    assert.equal((await f.open('/open/snapshot?team=t1&region=&page=1&pageSize=1')).json.meta.total, 834)
+    assert.equal((await f.open('/open/snapshot?team=t1&region=7&page=1&pageSize=1')).json.meta.total, 0)
+    assert.equal((await f.open('/open/snapshot?region=7')).json.meta.count, 0)
+
     // Changing mode switches to an empty generation; the old rows are removed in the background.
     const latest = f.apis.get(DEFAULT_TENANT, api.id)
     f.apis.save(DEFAULT_TENANT, api.id, { ...latest, mode: 'MANUAL', version: latest.version, projectVersion: latest.projectVersion } as never)
@@ -203,5 +240,116 @@ test('a sync records where its time went, stage by stage, and how far a running 
     await assert.rejects(f.apis.sync(DEFAULT_TENANT, created.id))
     const failed = f.apis.syncHistory(DEFAULT_TENANT, created.id).items[0]
     assert.deepEqual([failed.status, failed.stats!.failedStage], ['FAILED', 'query'])
+  } finally { await f.close() }
+})
+
+test('deleting an API removes its rows in short transactions, refuses changes meanwhile, and a restart finishes it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'databridge-remove-'))
+  const config = loadConfig({ DATA_DIR: dir, WEB_DIR: join(dir, 'none') })
+  const start = () => {
+    const db = openDb(config.dbFile)
+    const sources = new Sources(db, config)
+    return { db, sources, apis: new Apis(db, sources, config) }
+  }
+  let current = start()
+  try {
+    const { db, apis } = current
+    const create = (path: string) => apis.save(DEFAULT_TENANT, undefined, {
+      name: path, code: path.slice(6), path, mode: 'MANUAL', auth: 'PUBLIC', enabled: true, maxRows: 10,
+      fields: [{ name: 'id', type: 'integer' }, { name: 'team', type: 'string' }], filters: ['team'],
+    })
+    const fill = (id: number) => {
+      db.prepare(`WITH RECURSIVE items(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM items WHERE n < 6000)
+        INSERT INTO api_row (api_id, row_key, data, position, updated_at) SELECT ?, printf('k%05d', n), json_object('id', n, 'team', 't' || (n % 4)), n, 'now' FROM items`).run(id)
+      db.prepare(`INSERT INTO api_row_filter (api_id, generation, name, type, value, row_key)
+        SELECT api_id, generation, 'team', 'string', json_quote(json_extract(data, '$.team')), row_key FROM api_row WHERE api_id = ?`).run(id)
+    }
+    const first = create('/open/first'), second = create('/open/second')
+    fill(first.id)
+    fill(second.id)
+    await apis.remove(DEFAULT_TENANT, first.id)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM api WHERE id = ?').get(first.id)!.n, 0)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM api_row WHERE api_id = ?').get(first.id)!.n, 0)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM api_removal').get()!.n, 0)
+
+    // A deletion interrupted by a restart: the API is disabled, recorded, and cannot be changed.
+    db.prepare('UPDATE api SET enabled = 0 WHERE id = ?').run(second.id)
+    db.prepare("INSERT INTO api_removal (api_id, started_at) VALUES (?, 'now')").run(second.id)
+    const latest = apis.get(DEFAULT_TENANT, second.id)
+    assert.throws(() => apis.save(DEFAULT_TENANT, second.id, { ...latest, version: latest.version, projectVersion: latest.projectVersion } as never), /正在删除/)
+    await assert.rejects(apis.sync(DEFAULT_TENANT, second.id), /正在删除/)
+    assert.throws(() => apis.createRow(DEFAULT_TENANT, second.id, { id: 1 }), /正在删除/)
+    await apis.close()
+    db.close()
+    current = start()
+    current.apis.startSchedules()
+    for (let i = 0; i < 400 && current.db.prepare('SELECT count(*) AS n FROM api WHERE id = ?').get(second.id)!.n; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(current.db.prepare('SELECT count(*) AS n FROM api_row').get()!.n, 0)
+    assert.equal(current.db.prepare('SELECT count(*) AS n FROM api_row_filter').get()!.n, 0)
+    assert.equal(current.db.prepare('SELECT count(*) AS n FROM api_removal').get()!.n, 0)
+  } finally {
+    current.apis.stopSchedules()
+    await current.apis.close()
+    await current.sources.closeAll()
+    if (current.db.isOpen) current.db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('upgrading keeps the filter index of each current generation and drops keys of other generations', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'databridge-index-upgrade-'))
+  const config = loadConfig({ DATA_DIR: dir, WEB_DIR: join(dir, 'none') })
+  try {
+    let db = openDb(config.dbFile)
+    let sources = new Sources(db, config)
+    let apis = new Apis(db, sources, config)
+    const api = apis.save(DEFAULT_TENANT, undefined, {
+      name: 'manual', code: 'manual', path: '/open/manual', mode: 'MANUAL', auth: 'PUBLIC', enabled: true, maxRows: 100,
+      fields: [{ name: 'id', type: 'integer' }, { name: 'amount', type: 'decimal' }, { name: 'team', type: 'string' }], filters: ['amount', 'team'],
+    })
+    for (let id = 1; id <= 30; id++) apis.createRow(DEFAULT_TENANT, api.id, { id, amount: `${id % 3}.50`, team: `t${id % 2}` })
+    await apis.close()
+    // Back to 2.3.1: keys without a type, api.row_filters naming the indexed filters, and keys of an abandoned generation.
+    undoV24(db)
+    db.exec('PRAGMA user_version = 21')
+    db.prepare("INSERT INTO api_row_filter (api_id, generation, name, value, row_key) VALUES (?, 99, 'team', '\"t0\"', 'gone')").run(api.id)
+    assert.equal(db.prepare('SELECT row_filters AS f FROM api WHERE id = ?').get(api.id)!.f, JSON.stringify([['amount', 'decimal'], ['team', 'string']]))
+    db.close()
+
+    db = openDb(config.dbFile)
+    sources = new Sources(db, config)
+    apis = new Apis(db, sources, config)
+    const states = apis.indexState(DEFAULT_TENANT, api.id).map(state => [state.name, state.type, state.status, state.rows])
+    assert.deepEqual(states, [['amount', 'decimal', 'READY', 30], ['team', 'string', 'READY', 30]])
+    assert.equal(db.prepare('SELECT count(*) AS n FROM api_row_filter WHERE api_id = ?').get(api.id)!.n, 60)
+    assert.equal(db.prepare("SELECT count(*) AS n FROM api_row_filter WHERE type = 'decimal' AND name = 'amount'").get()!.n, 30)
+    const app = createApp({ config, db, auth: new Auth(db, config), sources, apis, logs: new Logs(db) })
+    const body = await (await app.request('/open/manual?amount=1.5&team=t1')).json()
+    assert.deepEqual(body.data.map((row: { id: number }) => row.id), [1, 7, 13, 19, 25])
+    await apis.close()
+    db.close()
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a failed index build is shown with its reason and can be built again', async () => {
+  const f = fixture()
+  try {
+    const source = f.sources.save(DEFAULT_TENANT, undefined, { name: 'unused', host: 'localhost', database: 'unused', username: 'unused', password: 'unused' })
+    const api = f.apis.save(DEFAULT_TENANT, undefined, {
+      name: 'snapshot', code: 'snapshot', path: '/open/snapshot', mode: 'SNAPSHOT', auth: 'PUBLIC', enabled: true, datasourceId: source.id,
+      sql: 'SELECT 1 AS id', keyFields: ['id'], cron: '0 0 3 * * *', maxRows: 10_000, fields: [{ name: 'team', type: 'string' }], filters: [],
+    })
+    f.db.prepare(`WITH RECURSIVE items(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM items WHERE id < 100)
+      INSERT INTO api_row (api_id, row_key, data, position, updated_at) SELECT ?, printf('key-%05d', id), json_object('id', id, 'team', 't' || (id % 3)), id, 'now' FROM items`).run(api.id)
+    // A row the worker cannot read makes the build fail.
+    f.db.prepare("UPDATE api_row SET data = '{broken' WHERE api_id = ? AND row_key = 'key-00050'").run(api.id)
+    const current = f.apis.get(DEFAULT_TENANT, api.id)
+    f.apis.save(DEFAULT_TENANT, api.id, { ...current, filters: ['team'], version: current.version, projectVersion: current.projectVersion } as never)
+    await f.settle(() => f.apis.indexState(DEFAULT_TENANT, api.id)[0].status === 'FAILED')
+    assert.ok(f.apis.indexState(DEFAULT_TENANT, api.id)[0].error)
+    f.db.prepare(`UPDATE api_row SET data = json_object('id', 50, 'team', 't2') WHERE api_id = ? AND row_key = 'key-00050'`).run(api.id)
+    f.apis.rebuildIndexes(DEFAULT_TENANT, api.id)
+    await f.settle(() => f.apis.indexState(DEFAULT_TENANT, api.id)[0].status === 'READY')
+    assert.equal((await f.open('/open/snapshot?team=t2&page=1&pageSize=1')).json.meta.total, 33)
   } finally { await f.close() }
 })

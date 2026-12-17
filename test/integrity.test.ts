@@ -56,7 +56,7 @@ test('the ID of a deleted API is never given to a new one, also for IDs only the
     const second = f.apis.save(DEFAULT_TENANT, undefined, manual('/open/second'))
     f.logs.write({ tenantId: DEFAULT_TENANT, requestId: 'old', at: new Date(Date.now() - 60_000).toISOString(), apiId: second.id, mode: 'MANUAL',
       elapsedMs: 1, rowCount: 0, ok: true, error: null, requestTrace: { method: 'GET', path: '/open/second', api: { name: '第二个接口' } } as never })
-    f.apis.remove(DEFAULT_TENANT, second.id)
+    await f.apis.remove(DEFAULT_TENANT, second.id)
     const third = f.apis.save(DEFAULT_TENANT, undefined, manual('/open/third'))
     assert.ok(third.id > second.id, `${third.id} > ${second.id}`)
     assert.equal(f.apis.copy(DEFAULT_TENANT, first.id).id, third.id + 1)

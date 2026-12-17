@@ -3,6 +3,17 @@ import type { DatabaseSync } from 'node:sqlite'
 /** Undoes the migrations of 2.4.0 (22 onwards), leaving the 2.3.1 schema (version 21); user_version is left to the caller. */
 export function undoV24(db: DatabaseSync) {
   db.exec(`
+    DROP TABLE api_removal;
+    CREATE TABLE api_row_filter_v23 (
+      api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE, generation INTEGER NOT NULL, name TEXT NOT NULL,
+      value TEXT NOT NULL, row_key TEXT NOT NULL, PRIMARY KEY (api_id, generation, name, value, row_key)
+    ) WITHOUT ROWID;
+    INSERT OR IGNORE INTO api_row_filter_v23 SELECT api_id, generation, name, value, row_key FROM api_row_filter;
+    DROP TABLE api_row_filter; ALTER TABLE api_row_filter_v23 RENAME TO api_row_filter;
+    UPDATE api SET row_filters = (SELECT json_group_array(json_array(i.name, i.type)) FROM api_row_index i
+      WHERE i.api_id = api.id AND i.generation = api.row_generation AND i.status = 'READY')
+      WHERE EXISTS (SELECT 1 FROM api_row_index i WHERE i.api_id = api.id AND i.generation = api.row_generation);
+    DROP TABLE api_row_index;
     ALTER TABLE sync_log DROP COLUMN stats;
   `)
 }

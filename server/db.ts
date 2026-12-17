@@ -423,6 +423,57 @@ const MIGRATIONS: Migration[] = [
     SELECT tenant_id, username, 'hello', 'SKIPPED', strftime('%Y-%m-%dT%H:%M:%fZ') FROM tenant_member;`,
   // 2.4.0: where each sync's time went (JSON, see SyncStats); earlier syncs have none.
   `ALTER TABLE sync_log ADD COLUMN stats TEXT;`,
+  // 2.4.0: filter indexes are kept per field and type, apart from the data's generation, so a filter change builds only
+  // the missing fields' indexes without copying the rows. api_row_index says which indexes are complete. The keys of
+  // each API's current generation carry over with the type api.row_filters recorded for them; other keys (generations
+  // being written or removed) are dropped, and api.row_filters is no longer used. APIs being deleted are recorded in
+  // api_removal, so that a restart finishes removing their rows.
+  {
+    check: ['api_row_filter', 'api_row_index', 'api_removal'],
+    sql: `CREATE TABLE api_row_filter_v24 (
+      api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
+      generation INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      type TEXT NOT NULL,
+      value TEXT NOT NULL,
+      row_key TEXT NOT NULL,
+      PRIMARY KEY (api_id, generation, name, type, value, row_key)
+    ) WITHOUT ROWID;
+    INSERT INTO api_row_filter_v24 (api_id, generation, name, type, value, row_key)
+      SELECT f.api_id, f.generation, f.name, json_extract(j.value, '$[1]'), f.value, f.row_key
+      FROM api a JOIN json_each(CASE WHEN json_valid(a.row_filters) THEN a.row_filters ELSE '[]' END) j
+      JOIN api_row_filter f ON f.api_id = a.id AND f.generation = a.row_generation AND f.name = json_extract(j.value, '$[0]')
+      WHERE json_extract(j.value, '$[1]') IS NOT NULL;
+    DROP TABLE api_row_filter;
+    ALTER TABLE api_row_filter_v24 RENAME TO api_row_filter;
+    CREATE TABLE api_row_index (
+      api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
+      generation INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      type TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('READY', 'BUILDING', 'NEEDS_SYNC', 'FAILED', 'RETIRED')),
+      rows INTEGER NOT NULL DEFAULT 0,
+      built INTEGER NOT NULL DEFAULT 0,
+      started_at TEXT,
+      finished_at TEXT,
+      error TEXT,
+      PRIMARY KEY (api_id, generation, name, type)
+    );
+    INSERT INTO api_row_index (api_id, generation, name, type, status, rows, built, finished_at)
+      SELECT a.id, a.row_generation, json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), 'READY', counts.n, counts.n,
+        strftime('%Y-%m-%dT%H:%M:%fZ')
+      FROM api a JOIN json_each(CASE WHEN json_valid(a.row_filters) THEN a.row_filters ELSE '[]' END) j
+      JOIN (SELECT api_id, generation, count(*) AS n FROM api_row GROUP BY api_id, generation) counts
+        ON counts.api_id = a.id AND counts.generation = a.row_generation
+      WHERE json_extract(j.value, '$[1]') IS NOT NULL;
+    -- Generations without rows (a new or emptied API) have nothing to index.
+    INSERT OR IGNORE INTO api_row_index (api_id, generation, name, type, status, finished_at)
+      SELECT a.id, a.row_generation, json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), 'READY', strftime('%Y-%m-%dT%H:%M:%fZ')
+      FROM api a JOIN json_each(CASE WHEN json_valid(a.row_filters) THEN a.row_filters ELSE '[]' END) j
+      WHERE json_extract(j.value, '$[1]') IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM api_row r WHERE r.api_id = a.id AND r.generation = a.row_generation);
+    CREATE TABLE api_removal (api_id INTEGER PRIMARY KEY REFERENCES api(id) ON DELETE CASCADE, started_at TEXT NOT NULL);`,
+  },
 ]
 
 /**

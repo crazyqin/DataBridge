@@ -58,7 +58,7 @@ test('projects share APIs, preserve business data, copy membership and only remo
     assert.deepEqual((await f.apis.rows(DEFAULT_TENANT, api.id, 1, 10)).items[0].data, { id: 'kept-row' })
     assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items.length, 1)
     assert.equal((await f.app.request('/open/shared')).status, 200)
-    f.apis.remove(DEFAULT_TENANT, copy.id)
+    await f.apis.remove(DEFAULT_TENANT, copy.id)
     assert.equal(f.apis.projects.get(DEFAULT_TENANT, a.id).apiCount, 0)
     const next = f.apis.projects.save(DEFAULT_TENANT, undefined, { name: 'New project' })
     assert.notEqual(next.id, b.id, 'deleted project IDs must not be reused by stale editors')

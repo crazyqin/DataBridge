@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
-import { confirm, display, formatTime, MODE_LABELS, request, type Api, type Field, type StoredRow } from '../api'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { confirm, display, formatMs, formatTime, MODE_LABELS, request, type Api, type Field, type StoredRow } from '../api'
 
 const PAGE_SIZE = 50
 
@@ -26,8 +26,57 @@ const columns = computed(() => api.value?.mode === 'MANUAL'
 async function loadApis() {
   apis.value = (await request<Api[]>('/admin/apis')).filter(item => ['SNAPSHOT', 'MANUAL'].includes(item.mode))
   if (!api.value) apiId.value = apis.value[0]?.id
-  await loadRows()
+  await Promise.all([loadRows(), loadIndexes()])
 }
+
+// ---- filter indexes: calls on a filter without a complete index compare every row, so their state is shown ----
+type IndexStatus = 'READY' | 'BUILDING' | 'NEEDS_SYNC' | 'FAILED' | 'RETIRED' | 'MISSING'
+interface IndexState { name: string; type: string; status: IndexStatus; rows: number; built: number; startedAt: string | null; finishedAt: string | null; error: string | null }
+const INDEX_LABELS: Record<IndexStatus, string> = { READY: '索引正常', BUILDING: '索引构建中', NEEDS_SYNC: '等待重新同步', FAILED: '索引构建失败', MISSING: '等待构建', RETIRED: '清理中' }
+const INDEX_TAGS: Record<IndexStatus, 'success' | 'warning' | 'info' | 'danger'> = { READY: 'success', BUILDING: 'warning', NEEDS_SYNC: 'info', FAILED: 'danger', MISSING: 'warning', RETIRED: 'info' }
+const indexes = ref<IndexState[]>([])
+const rebuilding = ref(false)
+let indexTimer = 0
+const indexPending = computed(() => indexes.value.some(index => index.status !== 'READY'))
+const indexRetry = computed(() => indexes.value.some(index => index.status === 'FAILED' || index.status === 'MISSING'))
+
+async function loadIndexes() {
+  clearTimeout(indexTimer)
+  const id = apiId.value
+  if (!id || !api.value?.filters.length) {
+    indexes.value = []
+    return
+  }
+  const states = await request<IndexState[]>(`/admin/apis/${id}/index`, { silent: true }).catch(() => [])
+  if (id !== apiId.value) return
+  indexes.value = states
+  // A build in progress is followed until it ends.
+  if (states.some(index => index.status === 'BUILDING' || index.status === 'MISSING')) indexTimer = window.setTimeout(() => void loadIndexes(), 2000)
+}
+
+function indexTip(index: IndexState): string {
+  const took = index.startedAt && index.finishedAt ? `，耗时 ${formatMs(Date.parse(index.finishedAt) - Date.parse(index.startedAt))}` : ''
+  switch (index.status) {
+    case 'READY': return `${index.type} 类型，${index.rows} 行${index.finishedAt ? `，${formatTime(index.finishedAt)} 完成` : ''}${took}`
+    case 'BUILDING': return `正在构建：${index.built} / ${index.rows} 行。完成前按该字段筛选会逐行比较，结果正确但较慢`
+    case 'NEEDS_SYNC': return '当前快照中没有这个字段，重新同步后建立索引；在此之前按该字段筛选不会逐行比较'
+    case 'FAILED': return `构建失败：${index.error ?? '未知原因'}。按该字段筛选会逐行比较，可点击「重新构建」`
+    case 'MISSING': return '即将开始构建；完成前按该字段筛选会逐行比较'
+    default: return '该字段已不再用于筛选，旧索引正在清理'
+  }
+}
+
+async function rebuildIndexes() {
+  rebuilding.value = true
+  try {
+    indexes.value = await request<IndexState[]>(`/admin/apis/${apiId.value}/index/rebuild`, { method: 'POST' })
+    ElMessage.success('已开始重新构建索引')
+    await loadIndexes()
+  } finally {
+    rebuilding.value = false
+  }
+}
+onBeforeUnmount(() => clearTimeout(indexTimer))
 
 async function loadRows() {
   const current = ++loadId
@@ -46,6 +95,7 @@ async function loadRows() {
 }
 
 async function selectApi() {
+  void loadIndexes()
   page.value = 1
   rows.value = []
   searchDraft.value = ''
@@ -190,6 +240,16 @@ onMounted(loadApis)
       {{ search ? `匹配 ${total} / ${allTotal} 条` : `共 ${total} 条` }}<template v-if="api.mode === 'SNAPSHOT'"> · 上次同步 {{ api.syncAt ? formatTime(api.syncAt) : '尚未同步' }}</template>
     </span>
     <el-button v-if="api?.mode === 'SNAPSHOT'" link @click="resetSort">恢复默认排序</el-button>
+  </div>
+  <div v-if="indexes.length" class="toolbar index-bar">
+    <span class="muted">筛选索引：</span>
+    <el-tooltip v-for="index in indexes" :key="`${index.name}:${index.type}`" :content="indexTip(index)" placement="bottom">
+      <el-tag :type="INDEX_TAGS[index.status]" effect="plain">
+        {{ index.name }} · {{ INDEX_LABELS[index.status] }}<template v-if="index.status === 'BUILDING' && index.rows"> {{ Math.floor(index.built / index.rows * 100) }}%</template>
+      </el-tag>
+    </el-tooltip>
+    <span v-if="indexPending" class="muted">未就绪的筛选字段按逐行比较返回结果，结果正确但较慢</span>
+    <el-button v-if="indexRetry" link type="primary" :loading="rebuilding" @click="rebuildIndexes">重新构建</el-button>
   </div>
   <div v-if="api?.mode === 'SNAPSHOT' && total > PAGE_SIZE" class="toolbar">
     <span class="muted">拖动排序图标到：</span>

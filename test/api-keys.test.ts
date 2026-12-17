@@ -106,7 +106,7 @@ test('deletion and auth changes remove grants and invalidate stale permission ed
   try {
     const a = f.api('a'), b = f.api('b')
     const key = f.auth.createKey(DEFAULT_TENANT, { name: 'caller', apiIds: [a.id, b.id] })
-    f.apis.remove(DEFAULT_TENANT, b.id)
+    await f.apis.remove(DEFAULT_TENANT, b.id)
     assert.deepEqual(f.auth.listKeys(DEFAULT_TENANT)[0].apiIds, [a.id])
     const replacement = f.api('replacement')
     assert.equal((await f.call(replacement.path, key.key)).status, 403)
