@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises'
 import { createGzip } from 'node:zlib'
 
 /** USTAR archive with fixed, application-owned paths and bounded-memory file streaming. */
-export async function archiveFiles(directory: string, names: string[], destination: string) {
+export async function archiveFiles(directory: string, names: string[], destination: string, level = 6) {
   function number(header: Buffer, offset: number, length: number, value: number) {
     const octal = value.toString(8)
     if (octal.length < length) header.write(octal.padStart(length - 1, '0') + '\0', offset, length, 'ascii')
@@ -34,5 +34,5 @@ export async function archiveFiles(directory: string, names: string[], destinati
     }
     yield Buffer.alloc(1024)
   }
-  await pipeline(Readable.from(entries()), createGzip({ level: 6 }), createWriteStream(destination, { flags: 'wx', mode: 0o600 }))
+  await pipeline(Readable.from(entries()), createGzip({ level }), createWriteStream(destination, { flags: 'wx', mode: 0o600 }))
 }

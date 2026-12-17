@@ -42,7 +42,7 @@ test('the monitor shows storage, the process, background work and response times
     assert.ok(body.storage.dbBytes > 0 && body.storage.wal.logBytes !== null && body.storage.disk.freeBytes > 0)
     assert.ok(body.process.rssBytes > 0 && body.process.heapUsedBytes > 0)
     assert.equal(body.checkpoint.state, 'running')
-    assert.deepEqual(Object.keys(body.tasks).sort(), ['apiRemovals', 'cleanups', 'exports', 'indexBuilds', 'logCleanup', 'logCompression', 'syncs', 'tenantDeletions'])
+    assert.deepEqual(Object.keys(body.tasks).sort(), ['apiRemovals', 'backups', 'cleanups', 'exports', 'indexBuilds', 'logCleanup', 'logCompression', 'syncs', 'tenantDeletions'])
     const latency = body.latency.apis.find((row: { apiId: number }) => row.apiId === api.id)
     assert.deepEqual([latency.calls, latency.failed, latency.p50, latency.p95, latency.p99, latency.max], [100, 10, 50, 95, 99, 100])
 

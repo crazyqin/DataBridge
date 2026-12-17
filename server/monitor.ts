@@ -6,6 +6,7 @@ import { Worker } from 'node:worker_threads'
 import type { Apis } from './apis.ts'
 import type { Checkpointer } from './checkpoint.ts'
 import type { Db } from './db.ts'
+import type { Backups } from './backups.ts'
 import type { Exports } from './exports.ts'
 import type { LogMaintenance } from './retention.ts'
 import type { Sources } from './sources.ts'
@@ -27,7 +28,7 @@ const LATENCY_CACHE_MS = 60_000
 export class Monitor {
   private readonly db: Db
   private readonly dbFile: string
-  private readonly services: { apis: Apis; sources: Sources; maintenance: LogMaintenance; exports: Exports; checkpointer?: Checkpointer }
+  private readonly services: { apis: Apis; sources: Sources; maintenance: LogMaintenance; exports: Exports; checkpointer?: Checkpointer; backups?: Backups }
   private readonly delay = monitorEventLoopDelay({ resolution: 20 })
   private readonly started = Date.now()
   /** Event loop delay of the last full minute, and the longest since the start, in milliseconds. */
@@ -54,7 +55,7 @@ export class Monitor {
 
   /** The current state, quick to work out. */
   state() {
-    const { apis, sources, maintenance, exports, checkpointer } = this.services
+    const { apis, sources, maintenance, exports, checkpointer, backups } = this.services
     const pragma = (name: string) => Number(Object.values(this.db.prepare(`PRAGMA ${name}`).get()!)[0])
     const pageSize = pragma('page_size')
     const size = (file: string) => { try { return statSync(file).size } catch { return 0 } }
@@ -85,7 +86,7 @@ export class Monitor {
       },
       checkpoint: checkpointer ? { ...checkpointer.status } : null,
       tasks: { ...apis.backgroundWork(), logCleanup: maintenance.cleanupStatus(), logCompression: maintenance.compressionStatus(),
-        exports: exports.running() },
+        exports: exports.running(), backups: backups?.running().map(backup => ({ id: backup.id, stage: backup.stage })) ?? [] },
       pools: sources.poolStats(),
     }
   }

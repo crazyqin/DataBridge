@@ -18,6 +18,7 @@ interface State {
     cleanups: number[]; apiRemovals: number[]; tenantDeletions: number[]
     logCleanup: { running: boolean; stage: string | null }; logCompression: { status: string; processed: number; total: number }
     exports: { id: string; tenantId: number | null; detail: string }[]
+    backups: { id: number; stage: string | null }[]
   }
   pools: { id: number; name: string | null; tenant: string | null; total: number; idle: number; waiting: number; max: number; busy: number; connectFailures: number; queryTimeouts: number }[]
   latency: { since: string; computedAt: string; apis: { apiId: number | null; name: string | null; tenant: string | null; mode: string | null; calls: number; failed: number
@@ -132,7 +133,8 @@ onBeforeUnmount(() => clearTimeout(timer))
     <el-card shadow="never" class="section">
       <template #header><strong>后台任务</strong></template>
       <el-empty v-if="!state.tasks.syncs.length && !state.tasks.indexBuilds.length && !state.tasks.cleanups.length && !state.tasks.apiRemovals.length
-        && !state.tasks.tenantDeletions.length && !state.tasks.logCleanup.running && state.tasks.logCompression.status !== 'RUNNING' && !state.tasks.exports.length"
+        && !state.tasks.tenantDeletions.length && !state.tasks.logCleanup.running && state.tasks.logCompression.status !== 'RUNNING' && !state.tasks.exports.length
+        && !state.tasks.backups.length"
         description="当前没有运行中的后台任务" :image-size="60" />
       <ul class="tasks">
         <li v-for="sync in state.tasks.syncs" :key="`s${sync.apiId}`">快照同步 · {{ apiName(sync.apiId) }} · {{ SYNC_STAGES[sync.stage] }}
@@ -143,6 +145,7 @@ onBeforeUnmount(() => clearTimeout(timer))
         <li v-for="id in state.tasks.tenantDeletions" :key="`t${id}`">删除租户数据 · #{{ id }}</li>
         <li v-if="state.tasks.logCleanup.running">日志清理 · {{ state.tasks.logCleanup.stage }}</li>
         <li v-if="state.tasks.logCompression.status === 'RUNNING'">历史日志压缩 · {{ state.tasks.logCompression.processed }} / {{ state.tasks.logCompression.total }}</li>
+        <li v-for="backup in state.tasks.backups" :key="`b${backup.id}`">在线备份 · {{ backup.stage ?? '准备中' }}</li>
         <li v-for="job in state.tasks.exports" :key="job.id">{{ job.tenantId === null ? '完整导出' : `租户导出 #${job.tenantId}` }} · {{ job.detail }}</li>
       </ul>
     </el-card>

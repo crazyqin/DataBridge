@@ -507,6 +507,27 @@ const MIGRATIONS: Migration[] = [
   );`,
   // 2.4.0: realtime APIs may let identical calls in flight share one query (see Flights); off unless switched on.
   `ALTER TABLE api ADD COLUMN coalesce_requests INTEGER NOT NULL DEFAULT 0;`,
+  // 2.4.0: online backups (see Backups).
+  `CREATE TABLE db_backup (
+    id INTEGER PRIMARY KEY,
+    filename TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('RUNNING', 'READY', 'FAILED')),
+    stage TEXT,
+    check_mode TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    finished_at TEXT,
+    snapshot_at TEXT,
+    schema_version INTEGER,
+    app_version TEXT,
+    check_result TEXT,
+    check_ok INTEGER,
+    db_bytes INTEGER,
+    db_sha256 TEXT,
+    archive_bytes INTEGER,
+    archive_sha256 TEXT,
+    error TEXT
+  );`,
 ]
 
 /**

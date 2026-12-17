@@ -102,6 +102,7 @@ const BY_PARENT: Record<string, string> = {
   // Platform retention settings and background jobs over all tenants' logs.
   log_setting: '0',
   background_job: '0',
+  db_backup: '0',
 }
 
 /**

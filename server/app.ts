@@ -35,6 +35,7 @@ import { Tours } from './tours.ts'
 import { LogMaintenance, LogSettings } from './retention.ts'
 import type { Checkpointer } from './checkpoint.ts'
 import { Monitor } from './monitor.ts'
+import { Backups } from './backups.ts'
 
 type Env = { Variables: { requestId: string; user: string; scope: Scope | undefined; externalAuthTrace: ExternalAuthTrace | undefined;
   authorization: AccessDecision | undefined; audit: { action: string; target: string | null } | null | undefined;
@@ -43,7 +44,7 @@ type Ctx = Context<Env>
 
 export interface Services {
   config: Config; db: Db; auth: Auth; sources: Sources; apis: Apis; logs: Logs; audit?: Audit; exports?: Exports
-  logSettings?: LogSettings; maintenance?: LogMaintenance; checkpointer?: Checkpointer; monitor?: Monitor
+  logSettings?: LogSettings; maintenance?: LogMaintenance; checkpointer?: Checkpointer; monitor?: Monitor; backups?: Backups
 }
 
 const COOKIE = 'databridge_session'
@@ -122,7 +123,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   logSettings.ensure(config)
   const maintenance = services.maintenance ?? new LogMaintenance(db, logSettings)
   const checkpointer = services.checkpointer
-  const monitor = services.monitor ?? new Monitor(db, config.dbFile, { apis, sources, maintenance, exports, checkpointer })
+  const backups = services.backups ?? new Backups(db, config)
+  const monitor = services.monitor ?? new Monitor(db, config.dbFile, { apis, sources, maintenance, exports, checkpointer, backups })
   const app = new Hono<Env>()
   const tenants = apis.tenants
   // Each tenant has its own share of realtime queries, identity verifications and Xingchen forwards: its own limit,
@@ -392,6 +394,22 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.get('/admin/monitor', platformAdmin, c => admin(c, { ...monitor.state(), latency: monitor.latencies() }))
   app.get('/admin/monitor/storage', platformAdmin, c => admin(c, monitor.storageReport()))
   app.post('/admin/monitor/storage', platformAdmin, c => admin(c, monitor.refreshStorage(), 202))
+
+  // Online backups: a checked copy of the database with the key that decrypts it. Restoring is a manual step.
+  app.get('/admin/backups', platformAdmin, c => admin(c, backups.list()))
+  app.post('/admin/backups', audited('生成在线备份'), platformAdmin, async c => {
+    const input = await readJson(c)
+    return admin(c, await backups.start(input.check === 'full' ? 'full' : 'quick', c.get('user')), 202)
+  })
+  app.get('/admin/backups/:id/download', audited('下载在线备份'), platformAdmin, async c => {
+    const { backup, stream } = await backups.download(id(c.req.param('id')))
+    return c.body(stream, 200, { 'Content-Type': 'application/gzip', 'Content-Length': String(backup.archiveBytes),
+      'Content-Disposition': `attachment; filename="${backup.filename}"`, 'Cache-Control': 'private, no-store' })
+  })
+  app.delete('/admin/backups/:id', audited('删除在线备份'), platformAdmin, async c => {
+    await backups.remove(id(c.req.param('id')))
+    return c.body(null, 204)
+  })
 
   // Complete exports hold every tenant's data and the encryption key; tenant exports hold one tenant's own data.
   const exportRoutes = (path: string, guard: MiddlewareHandler<Env>, owner: (c: Ctx) => ExportOwner) => {
