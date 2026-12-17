@@ -143,6 +143,14 @@ test('a snapshot filter change builds only the missing indexes, without copying 
     // The empty string and null keep their meanings: an empty filter on a string field matches the empty strings only.
     assert.equal((await f.open('/open/snapshot?note=&page=1&pageSize=1')).json.meta.total, 2000)
 
+    // A filter removed and configured again before its keys are all removed is built again.
+    change([{ name: 'team', type: 'string' }, { name: 'size', type: 'string' }, { name: 'note', type: 'string' }], ['team', 'note'])
+    change([{ name: 'team', type: 'string' }, { name: 'size', type: 'string' }, { name: 'note', type: 'string' }], ['team', 'size', 'note'])
+    await f.settle(() => Object.values(states()).every(status => status === 'READY'))
+    await f.settle(() => !f.db.prepare("SELECT 1 FROM api_row_index WHERE api_id = ? AND status != 'READY'").get(api.id))
+    assert.equal(keys('size', 'string'), 2500)
+    assert.equal((await f.open('/open/snapshot?size=3&page=1&pageSize=1')).json.meta.total, 357)
+
     // A filter on a field no row has needs no index: it waits for the next sync, and calls are answered without one.
     // A missing field has the key of null, which an empty filter on a non-string field matches.
     change([{ name: 'team', type: 'string' }, { name: 'region', type: 'integer' }], ['team', 'region'])

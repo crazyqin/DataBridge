@@ -219,9 +219,12 @@ export class RowStore {
     }
   }
 
-  /** The configured filters whose index the current generation lacks, or whose build failed when retryFailed. */
+  /**
+   * The configured filters whose index the current generation lacks, or whose build failed when retryFailed. A filter
+   * removed and configured again before its keys were all removed (RETIRED) is built again; the build fills in the gaps.
+   */
   missing(api: IndexedApi, retryFailed: boolean): IndexSpec[] {
-    return this.indexState(api).filter(state => state.status === 'MISSING' || (retryFailed && state.status === 'FAILED'))
+    return this.indexState(api).filter(state => state.status === 'MISSING' || state.status === 'RETIRED' || (retryFailed && state.status === 'FAILED'))
       .map(({ name, type }) => ({ name, type }))
   }
 
