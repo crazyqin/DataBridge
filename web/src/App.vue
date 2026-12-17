@@ -33,18 +33,18 @@ const allowed = computed<Page[]>(() => session.tenant
 const username = computed(() => session.account?.username)
 const checking = ref(true)
 const page = ref<Page>('overview')
-const createApi = ref(false)
+const createApi = ref<{ tutorial?: boolean }>()
 const failedWindow = ref<LogWindow>()
 const showDatabases = ref(false)
 function navigate(next: Page | 'sources') {
   if (!allowed.value.includes(next === 'sources' ? 'connections' : next)) return
-  createApi.value = false
+  createApi.value = undefined
   failedWindow.value = undefined
   showDatabases.value = next === 'sources'
   page.value = next === 'sources' ? 'connections' : next
 }
 function showFailures(window: LogWindow) { failedWindow.value = window; page.value = 'logs' }
-function startApi() { createApi.value = true; page.value = 'apis' }
+function startApi(options: { tutorial?: boolean } = {}) { createApi.value = options; page.value = 'apis' }
 function userCommand(command: string) {
   if (command === 'password') password.open = true
   else if (command === 'exports' || command === 'tenant-exports') navigate(command)
@@ -68,7 +68,7 @@ function selectTenant(tenant: TenantRef | undefined) {
   if (tenant && (tenant.id !== DEFAULT_TENANT || session.account!.tenants.length > 1)) url.searchParams.set('tenant', tenant.code)
   else url.searchParams.delete('tenant')
   window.history.replaceState(null, '', url)
-  createApi.value = false
+  createApi.value = undefined
   failedWindow.value = undefined
   if (!allowed.value.includes(page.value)) page.value = allowed.value[0] ?? 'overview'
 }

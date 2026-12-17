@@ -2,30 +2,18 @@
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref } from 'vue'
 import { request, session } from '../api'
+import { credential, curlExample, entriesOf, inputs, rowFields, typeOf, type Document, type Entry } from '../api-doc.ts'
 import { copyText } from '../clipboard.ts'
 import UiIcon from '../components/UiIcon.vue'
+import AgentGuide from './AgentGuide.vue'
 
 /** Renders the OpenAPI document the server generates from the tenant's enabled APIs. */
-interface SchemaObject { type?: string; format?: string; description?: string; example?: unknown; properties?: Record<string, SchemaObject>; required?: string[]; items?: SchemaObject }
-interface Operation {
-  operationId: string; summary: string; description: string; security: Record<string, string[]>[]
-  parameters?: { name: string; required: boolean; schema: SchemaObject; description?: string }[]
-  requestBody?: { content: { 'application/json': { schema: SchemaObject } } }
-  responses: Record<string, { description: string; content?: Record<string, { schema: SchemaObject }> }>
-}
-interface Document {
-  info: { title: string; version: string; description: string }; servers: { url: string }[]
-  paths: Record<string, Record<string, Operation>>
-  components: { securitySchemes: Record<string, { name: string; description: string }> }
-}
-interface Entry { path: string; method: string; operation: Operation }
-
 const doc = ref<Document>()
 const loading = ref(false)
 const search = ref('')
+const guide = ref<Entry>()
 const origin = computed(() => doc.value?.servers[0]?.url ?? window.location.origin)
-const entries = computed<Entry[]>(() => Object.entries(doc.value?.paths ?? {}).flatMap(([path, methods]) =>
-  Object.entries(methods).map(([method, operation]) => ({ path, method: method.toUpperCase(), operation }))))
+const entries = computed<Entry[]>(() => doc.value ? entriesOf(doc.value) : [])
 const visible = computed(() => {
   const query = search.value.trim().toLowerCase()
   return entries.value.filter(entry => !query || entry.path.toLowerCase().includes(query) || entry.operation.summary.toLowerCase().includes(query))
@@ -42,36 +30,6 @@ function downloadJson() {
   link.download = `${session.tenant?.code ?? 'databridge'}-openapi.json`
   link.click()
   URL.revokeObjectURL(link.href)
-}
-
-const typeOf = (schema: SchemaObject) => [schema.type, schema.format].filter(Boolean).join(' · ')
-function inputs(operation: Operation) {
-  if (operation.parameters) return operation.parameters.map(item => ({ ...item, place: '查询参数' }))
-  const schema = operation.requestBody?.content['application/json'].schema
-  return Object.entries(schema?.properties ?? {}).map(([name, item]) => ({ name, schema: item, required: schema?.required?.includes(name) ?? false,
-    description: item.description, place: 'JSON 请求体' }))
-}
-function credential(operation: Operation) {
-  const name = Object.keys(operation.security[0] ?? {})[0]
-  if (!name) return { label: '公开访问', header: '' }
-  const scheme = doc.value!.components.securitySchemes[name]
-  return { label: name === 'apiKey' ? 'API Key' : '外部身份验证', header: scheme.name, description: scheme.description }
-}
-function rowFields(operation: Operation) {
-  const schema = operation.responses[200].content?.['application/json']?.schema
-  return Object.entries(schema?.properties?.data?.items?.properties ?? {})
-}
-function example(entry: Entry) {
-  const auth = credential(entry.operation)
-  const header = auth.header ? ` -H '${auth.header}: ${auth.label === 'API Key' ? 'dbk_…' : '<身份凭证>'}'` : ''
-  const sample = (schema: SchemaObject) => schema.example ?? (schema.type === 'integer' || schema.type === 'number' ? 1 : schema.type === 'boolean' ? true : '…')
-  const required = inputs(entry.operation).filter(item => item.required)
-  if (entry.method === 'GET') {
-    const query = new URLSearchParams(required.map(item => [item.name, String(sample(item.schema))])).toString()
-    return `curl${header} '${origin.value}${entry.path}${query ? '?' + query : ''}'`
-  }
-  const body = JSON.stringify(Object.fromEntries(required.map(item => [item.name, sample(item.schema)])))
-  return `curl -X POST${header} -H 'Content-Type: application/json' '${origin.value}${entry.path}' --data '${body}'`
 }
 async function copy(text: string) {
   if (await copyText(text)) ElMessage.success('已复制')
@@ -97,14 +55,15 @@ onMounted(load)
     <el-empty v-if="doc && !visible.length" description="暂无已启用的接口" />
     <el-collapse>
       <el-collapse-item v-for="entry in visible" :key="entry.method + entry.path" :name="entry.method + entry.path">
-        <template #title><span class="method-badge">{{ entry.method }}</span><code class="doc-path">{{ entry.path }}</code><span class="doc-summary">{{ entry.operation.summary }}</span><el-tag size="small" type="info">{{ credential(entry.operation).label }}</el-tag></template>
+        <template #title><span class="method-badge">{{ entry.method }}</span><code class="doc-path">{{ entry.path }}</code><span class="doc-summary">{{ entry.operation.summary }}</span><el-tag size="small" type="info">{{ credential(doc!, entry.operation).label }}</el-tag></template>
         <p v-for="line in entry.operation.description.split('\n\n')" :key="line" class="doc-text">{{ line }}</p>
         <h4>调用方式</h4>
         <p class="doc-text">
-          <template v-if="credential(entry.operation).header">在请求头 <code>{{ credential(entry.operation).header }}</code> 中携带凭证：{{ credential(entry.operation).description }}</template>
+          <template v-if="credential(doc!, entry.operation).header">在请求头 <code>{{ credential(doc!, entry.operation).header }}</code> 中携带凭证：{{ credential(doc!, entry.operation).description }}</template>
           <template v-else>无需凭证。</template>
+          <el-button link type="primary" class="agent-link" @click="guide = entry">在 Agent 中调用</el-button>
         </p>
-        <div class="doc-example"><code>{{ example(entry) }}</code><el-button link type="primary" @click="copy(example(entry))">复制</el-button></div>
+        <div class="doc-example"><code>{{ curlExample(doc!, entry) }}</code><el-button link type="primary" @click="copy(curlExample(doc!, entry))">复制</el-button></div>
         <h4>请求参数</h4>
         <el-table :data="inputs(entry.operation)" empty-text="无参数" size="small">
           <el-table-column prop="name" label="参数" min-width="140" />
@@ -126,6 +85,7 @@ onMounted(load)
       </el-collapse-item>
     </el-collapse>
   </el-card>
+  <AgentGuide v-if="guide" :path="guide.path" :method="guide.method" :doc="doc" @close="guide = undefined" />
 </template>
 
 <style scoped>
@@ -134,5 +94,6 @@ onMounted(load)
 .doc-text { margin: 6px 0; color: var(--secondary); line-height: 1.7; }
 .doc-example { display: flex; align-items: flex-start; gap: 8px; background: var(--soft); border-radius: 8px; padding: 10px 12px; overflow-wrap: anywhere; }
 .doc-example code { flex: 1; }
+.agent-link { margin-left: 8px; vertical-align: baseline; }
 h4 { margin: 16px 0 8px; font-size: 13px; }
 </style>

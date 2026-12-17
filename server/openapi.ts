@@ -89,8 +89,9 @@ export function openApi(apis: Api[], info: { tenant: string; origin: string }) {
         description: '按此字段等值过滤，按字段类型比较（如 1.50 与 1.5 相等）' }))
     if (api.mode !== 'XINGCHEN' && api.mode !== 'SQL') {
       const keys = pageKeys(api)
-      inputs.push({ name: keys.page, required: false, schema: { type: 'integer', minimum: 1 }, description: '页码，传入页码或每页条数时开启分页' },
-        { name: keys.pageSize, required: false, schema: { type: 'integer', minimum: 1, maximum: Math.min(100_000, api.maxRows) },
+      // Marked so that the prompt handed to agents can leave paging out.
+      inputs.push({ name: keys.page, required: false, schema: { type: 'integer', minimum: 1, 'x-databridge-paging': true }, description: '页码，传入页码或每页条数时开启分页' },
+        { name: keys.pageSize, required: false, schema: { type: 'integer', minimum: 1, maximum: Math.min(100_000, api.maxRows), 'x-databridge-paging': true },
           description: `每页条数，默认 ${Math.min(100, api.maxRows)}` })
     }
     let security: Record<string, string[]>[] = []
@@ -98,7 +99,8 @@ export function openApi(apis: Api[], info: { tenant: string; origin: string }) {
     if (api.auth === 'EXTERNAL' && api.externalAuth) {
       const scheme = `identity_${api.authConnectionId}`
       securitySchemes[scheme] = { type: 'apiKey', in: 'header', name: api.externalAuth.inputHeader,
-        description: `${api.authConnectionName ?? '身份服务'}的身份凭证${api.externalAuth.inputPrefix ? `，带前缀「${api.externalAuth.inputPrefix}」` : ''}` }
+        description: `${api.authConnectionName ?? '身份服务'}的身份凭证${api.externalAuth.inputPrefix ? `，带前缀「${api.externalAuth.inputPrefix}」` : ''}`,
+        'x-databridge-prefix': api.externalAuth.inputPrefix }
       security = [{ [scheme]: [] }]
     }
     const row = api.mode === 'MANUAL' || api.mode === 'SNAPSHOT'
@@ -115,7 +117,7 @@ export function openApi(apis: Api[], info: { tenant: string; origin: string }) {
           page: { type: 'integer' }, page_size: { type: 'integer' }, total: { type: 'integer' }, total_pages: { type: 'integer' },
           has_more: { type: 'boolean', description: '分页时才有 page 至 has_more' } } } } } } } }
     const operation: Record<string, unknown> = {
-      operationId: api.code, summary: api.name,
+      operationId: api.code, summary: api.name, 'x-databridge-mode': api.mode,
       description: [MODES[api.mode], api.userAgents.length ? `只接受以下 User-Agent：${api.userAgents.join('、')}` : ''].filter(Boolean).join('\n\n'),
       security,
       responses: { 200: success, ...Object.fromEntries(Object.entries(api.mode === 'SQL' ? sqlErrors : errors).map(([status, description]) => [status,

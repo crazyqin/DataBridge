@@ -16,12 +16,14 @@ import SyncHistoryDialog from './SyncHistoryDialog.vue'
 import ResultView from './ResultView.vue'
 import ProjectEditor from './ProjectEditor.vue'
 import AccessPolicyForm from './AccessPolicyForm.vue'
+import ApiTutorial from './ApiTutorial.vue'
 import type { Project, AccessDecision } from '../api'
 import { accessProblem as accessProblemOf, type Blocker } from '../access-check.ts'
 const authorization = ref<AccessDecision>()
 
-const props = defineProps<{ api: Api | null; initialProjectId?: number }>()
-const emit = defineEmits<{ close: [] }>()
+// tutorial: the first-API tutorial from the overview, which ends by showing how to call the API from an agent.
+const props = defineProps<{ api: Api | null; initialProjectId?: number; tutorial?: boolean }>()
+const emit = defineEmits<{ close: []; published: [api: Api] }>()
 
 // A tenant's paths start with its code; the default tenant's with /open/ only.
 const prefix = pathPrefix()
@@ -246,7 +248,8 @@ async function save() {
     form.value = editable(api)
     lists.value = listsOf(api)
     ElMessage.success(api.enabled ? '已保存并启用' : '已保存为草稿')
-    if (api.enabled) emit('close')
+    if (api.enabled && props.tutorial) emit('published', api)
+    else if (api.enabled) emit('close')
   } finally {
     saving.value = false
   }
@@ -306,6 +309,7 @@ async function runTest() {
     })
     authTrace.value = result.value?.externalAuthTrace
     authorization.value = result.value?.authorization
+    tested.value = true
   } catch (error) {
     if (error instanceof RequestError) {
       authorization.value = error.authorization; authTrace.value = error.externalAuthTrace; testError.value = error.message; sqlFailure.value = error.sqlFailure
@@ -352,9 +356,12 @@ function testBlocker(): Blocker | null {
 /** Says what is missing, opens its section and brings it into view, highlighted and focused. */
 async function reveal(blocker: Blocker) {
   ElMessage.warning(blocker.message)
-  if (blocker.access) accessOpen.value = true
+  await bringIntoView(blocker.target, blocker.access)
+}
+async function bringIntoView(name: string, access?: boolean) {
+  if (access) accessOpen.value = true
   await nextTick()
-  const target = document.querySelector<HTMLElement>(`[data-check="${blocker.target}"]`)
+  const target = document.querySelector<HTMLElement>(`[data-check="${name}"]`)
   if (!target) return
   target.scrollIntoView({ behavior: 'smooth', block: 'center' })
   target.classList.remove('check-highlight')
@@ -364,7 +371,17 @@ async function reveal(blocker: Blocker) {
   target.querySelector<HTMLElement>('.cm-content, textarea, input:not([type="hidden"])')?.focus({ preventScroll: true })
 }
 
+// ---- the first-API tutorial ----
+
+const tutorialOpen = ref(!!props.tutorial)
+const tested = ref(false)
+function publish() {
+  form.value.enabled = true
+  void save()
+}
+
 onMounted(async () => {
+  if (props.tutorial) window.scrollTo({ top: 0 })
   await Promise.all([loadConnections(), request<Datasource[]>('/admin/datasources').then(items => { sources.value = items }),
     request<Project[]>('/admin/projects').then(items => { projects.value = items })])
   if (!props.api && authConnections.value.length === 1) form.value.auth = 'EXTERNAL'
@@ -379,7 +396,9 @@ onMounted(async () => {
   </div>
   <el-alert v-if="readOnly" title="自助 SQL 接口由租户管理员配置，这里只能查看。" type="info" :closable="false" style="margin-bottom: 16px" />
   <el-form class="api-editor" label-position="top" :disabled="readOnly" @submit.prevent="save">
-    <section class="editor-section" style="order: 1">
+    <ApiTutorial v-if="tutorialOpen" v-model:form="form" v-model:test-params="testParams" :prefix="prefix" :auth-connections="authConnections" :sources="sources"
+      :access-problem="accessProblem()" :tested="tested" :saving="saving" @focus="bringIntoView" @publish="publish" @close="tutorialOpen = false" />
+    <section class="editor-section" style="order: 1" data-check="basic">
       <div class="section-heading"><h3>基本信息</h3></div>
       <div v-for="group in visibleGroups" :key="group.label" class="mode-group">
         <div class="mode-group-head"><strong>{{ group.label }}</strong><span>{{ group.description }}</span></div>
@@ -395,7 +414,7 @@ onMounted(async () => {
       </div>
     </section>
 
-    <section class="editor-section" style="order: 2">
+    <section class="editor-section" style="order: 2" data-check="access">
       <button type="button" class="section-toggle" :aria-expanded="accessOpen" @click="accessOpen = !accessOpen">
         <h3>谁可以调用</h3>
         <span v-if="!accessOpen" class="access-summary" :class="`tone-${accessSummary.tone}`">{{ accessSummary.text }}</span>
@@ -465,7 +484,7 @@ onMounted(async () => {
       </template>
     </section>
 
-    <section v-if="!readOnly && (sourced || forwarding || form.auth === 'EXTERNAL')" class="editor-section" style="order: 4">
+    <section v-if="!readOnly && (sourced || forwarding || form.auth === 'EXTERNAL')" class="editor-section" style="order: 4" data-check="test">
       <div class="section-heading"><h3>测试</h3><span>无需先保存{{ forwarding ? ' · 星辰测试使用 blocking 模式' : '' }}</span></div>
       <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份凭证" data-check="credential"><el-input v-model="testCredential" type="password" clearable autocomplete="off" placeholder="输入身份凭证（不含前缀）" /></el-form-item>
       <template v-if="statements">
@@ -512,7 +531,7 @@ onMounted(async () => {
       <el-form-item label="允许的 User-Agent"><el-input v-model="lists.userAgents" type="textarea" :rows="2" placeholder="留空不限制；每行一条，末尾 * 表示前缀匹配" /></el-form-item>
     </el-collapse-item></el-collapse>
 
-    <div v-if="!readOnly" class="editor-footer" style="order: 8"><div><el-switch v-model="form.enabled" active-text="启用接口" /><span class="muted">{{ form.enabled ? '保存后立即可调用' : '保存为草稿，暂不对外提供服务' }}</span></div><el-button type="primary" native-type="submit" :loading="saving">{{ form.enabled ? '保存并启用' : '保存草稿' }}</el-button></div>
+    <div v-if="!readOnly" class="editor-footer" style="order: 8" data-check="save"><div><el-switch v-model="form.enabled" active-text="启用接口" /><span class="muted">{{ form.enabled ? '保存后立即可调用' : '保存为草稿，暂不对外提供服务' }}</span></div><el-button type="primary" native-type="submit" :loading="saving">{{ form.enabled ? '保存并启用' : '保存草稿' }}</el-button></div>
   </el-form>
   <ConnectionEditor v-if="connectionEditor" :key="`${connectionEditor.kind}-${connectionEditor.id}`" :id="connectionEditor.id" :kind="connectionEditor.kind" @close="connectionEditor = undefined" @saved="connectionSaved" />
   <SyncHistoryDialog v-if="showHistory && saved?.id" :api="saved" @close="showHistory = false" />

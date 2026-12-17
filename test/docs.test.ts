@@ -11,6 +11,7 @@ import { openDb } from '../server/db.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
+import { agentPrompt, curlExample, findEntry } from '../web/src/api-doc.ts'
 
 test("API documentation describes a tenant's enabled APIs to signed-in members only, without settings", async () => {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-docs-'))
@@ -58,6 +59,21 @@ test("API documentation describes a tenant's enabled APIs to signed-in members o
     const body = customers.requestBody.content['application/json'].schema
     assert.deepEqual(Object.keys(body.properties), ['name', 'page', 'pageSize'])
     assert.deepEqual(customers.responses[200].content['application/json'].schema.properties.data.items.properties.since.format, 'date')
+
+    // The prompt handed to an agent: the request with placeholders, what each value looks like, where the credential
+    // comes from and its prefix; paging is left out, and none of the settings appear.
+    assert.equal(doc.components.securitySchemes[scheme]['x-databridge-prefix'], 'Bearer ')
+    assert.equal(customers['x-databridge-mode'], 'MANUAL')
+    const forAgent = agentPrompt(doc, findEntry(doc, '/open/sales/customers', 'post')!, 'X_TELE_TOKEN')
+    assert.equal(forAgent, [
+      '使用 POST 请求访问以下接口，请求体为 JSON（Content-Type: application/json）：', 'http://databridge.example/open/sales/customers',
+      '- name 为文本（可选，不需要时省略）。', '- 请求头中设置 X-Token，其值为「Bearer 」加上环境变量 X_TELE_TOKEN 的值。', '执行请求后，整理并展示返回的数据。',
+    ].join('\n'))
+    assert.match(curlExample(doc, findEntry(doc, '/open/sales/customers', 'POST')!), /-H 'X-Token: Bearer <身份凭证>'/)
+    const keyed = agentPrompt(doc, findEntry(doc, '/open/sales/orders', 'GET')!, 'ORDERS_KEY')
+    assert.equal(keyed, ['使用 GET 请求访问以下接口：', 'http://databridge.example/open/sales/orders?id={id}', '- id 为整数（必填）。',
+      '- 请求头中设置 X-API-Key，其值从环境变量 ORDERS_KEY 读取。', '执行请求后，整理并展示返回的数据。'].join('\n'))
+    assert.match(curlExample(doc, findEntry(doc, '/open/sales/orders', 'GET')!), /curl -H 'X-API-Key: dbk_…' 'http:\/\/databridge\.example\/open\/sales\/orders\?id=1'/)
   } finally {
     apis.stopSchedules(); await apis.close(); await sources.closeAll(); db.close(); rmSync(dir, { recursive: true, force: true })
   }

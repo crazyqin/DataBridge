@@ -2,6 +2,7 @@
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
 import { confirm, MODE_LABELS, request, session, type Api, type Project } from '../api'
+import AgentGuide from './AgentGuide.vue'
 import ApiForm from './ApiForm.vue'
 import ProjectEditor from './ProjectEditor.vue'
 import SyncHistoryDialog from './SyncHistoryDialog.vue'
@@ -10,7 +11,8 @@ import UiIcon from '../components/UiIcon.vue'
 // Tenant administrators configure SQL APIs; members see them read-only (the server refuses their changes anyway).
 const readOnly = (api: Api) => api.mode === 'SQL' && session.tenant?.role !== 'ADMIN'
 
-const props = defineProps<{ initialCreate?: boolean }>()
+// From the overview: a new API, perhaps with the first-API tutorial.
+const props = defineProps<{ initialCreate?: { tutorial?: boolean } }>()
 const apis = ref<Api[]>([])
 const projects = ref<Project[]>([])
 const projectId = ref<number | 'all'>('all')
@@ -34,6 +36,8 @@ const visible = computed(() => apis.value.filter(api =>
   (!mode.value || api.mode === mode.value) && (!state.value || (state.value === 'enabled') === api.enabled) &&
   `${api.name} ${api.path} ${api.code}`.toLowerCase().includes(search.value.trim().toLowerCase())))
 const editing = ref<Api | null | undefined>(props.initialCreate ? null : undefined)
+const tutorial = ref(!!props.initialCreate?.tutorial)
+const agentApi = ref<{ api: Api; published: boolean }>()
 const historyApi = ref<Api | null>(null)
 
 let loadId = 0
@@ -129,12 +133,18 @@ async function remove(api: Api) {
 
 async function closeForm() {
   editing.value = undefined
+  tutorial.value = false
   await load()
+}
+/** The tutorial ends where the API is called from: how to hand it to an agent. */
+async function published(api: Api) {
+  await closeForm()
+  agentApi.value = { api, published: true }
 }
 </script>
 
 <template>
-  <ApiForm v-if="editing !== undefined" :api="editing" :initial-project-id="currentProject?.id" @close="closeForm" />
+  <ApiForm v-if="editing !== undefined" :api="editing" :initial-project-id="currentProject?.id" :tutorial="tutorial" @close="closeForm" @published="published" />
   <template v-else>
     <div class="page-head">
       <h2>接口管理</h2>
@@ -186,6 +196,7 @@ async function closeForm() {
               <el-dropdown v-if="!readOnly(row)" trigger="click" :disabled="copying !== undefined"><el-button link type="primary" :loading="copying === row.id" :disabled="copying !== undefined">更多</el-button><template #dropdown><el-dropdown-menu>
                 <el-dropdown-item v-if="row.mode === 'SNAPSHOT'" @click="sync(row)">立即同步</el-dropdown-item>
                 <el-dropdown-item v-if="row.mode === 'SNAPSHOT'" @click="historyApi = row">同步详情</el-dropdown-item>
+                <el-dropdown-item v-if="row.enabled" @click="agentApi = { api: row, published: false }">在 Agent 中调用</el-dropdown-item>
                 <el-dropdown-item @click="copy(row)">复制接口</el-dropdown-item>
                 <el-dropdown-item @click="remove(row)">删除接口</el-dropdown-item>
               </el-dropdown-menu></template></el-dropdown>
@@ -202,6 +213,7 @@ async function closeForm() {
     <template #footer><el-button :disabled="grouping" @click="batchOpen = false">取消</el-button><el-button type="primary" :disabled="!targetProjectId" :loading="grouping" @click="addToProject">确认加入</el-button></template>
   </el-dialog>
   <SyncHistoryDialog v-if="historyApi" :api="historyApi" @close="historyApi = null" />
+  <AgentGuide v-if="agentApi" :path="agentApi.api.path" :method="agentApi.api.method" :published="agentApi.published" @close="agentApi = undefined" />
 </template>
 
 <style scoped>
