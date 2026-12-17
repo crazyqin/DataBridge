@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { clearTestCredentials, DEFAULT_TENANT, request, session, type Account, type LogWindow, type TenantRef } from './api'
 import Apis from './views/Apis.vue'
 import ApiDocs from './views/ApiDocs.vue'
@@ -17,6 +17,9 @@ import Members from './views/Members.vue'
 import Tenants from './views/Tenants.vue'
 import Users from './views/Users.vue'
 import SqlSettings from './views/SqlSettings.vue'
+import TourCenter from './views/TourCenter.vue'
+import { loadTour, onTourStep, setStep, stepTitle, tour, tourStarted } from './tour'
+import { AGENT_STEP, HELLO_STEPS } from './tour-logic.ts'
 
 const pages = { overview: '工作台', apis: '接口管理', docs: '接口文档', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', members: '成员', tenants: '租户', users: '账号', 'sql-settings': '自助 SQL 设置', exports: '完整导出', 'tenant-exports': '导出本租户数据' } as const
 type Page = keyof typeof pages
@@ -33,20 +36,67 @@ const allowed = computed<Page[]>(() => session.tenant
 const username = computed(() => session.account?.username)
 const checking = ref(true)
 const page = ref<Page>('overview')
-const createApi = ref<{ tutorial?: boolean }>()
+const createApi = ref<{ tutorial?: boolean; apiId?: number | null }>()
+// Pages the tour opens again with new settings are rebuilt.
+const pageKey = ref(0)
+const docsFocus = ref<{ path: string; method: string }>()
 const failedWindow = ref<LogWindow>()
 const showDatabases = ref(false)
 function navigate(next: Page | 'sources') {
   if (!allowed.value.includes(next === 'sources' ? 'connections' : next)) return
   createApi.value = undefined
   failedWindow.value = undefined
+  docsFocus.value = undefined
   showDatabases.value = next === 'sources'
   page.value = next === 'sources' ? 'connections' : next
 }
 function showFailures(window: LogWindow) { failedWindow.value = window; page.value = 'logs' }
-function startApi(options: { tutorial?: boolean } = {}) { createApi.value = options; page.value = 'apis' }
+function startApi(options: { tutorial?: boolean } = {}) {
+  // 创建接口 at the tour's first step opens the tour's form.
+  if (tour.running && tour.step === 1) {
+    options = { tutorial: true }
+    void setStep(2)
+  }
+  createApi.value = options
+  page.value = 'apis'
+}
+
+// ---- the Hello tour: the page each step lives on ----
+onTourStep(async step => {
+  if (step <= 1) return navigate('overview')
+  if (step < AGENT_STEP) {
+    if (tour.formOpen) return
+    createApi.value = { tutorial: true, apiId: tour.apiId }
+    failedWindow.value = undefined
+    pageKey.value++
+    page.value = 'apis'
+    return
+  }
+  const api = tour.published ?? (tour.apiId ? await request<{ path: string; method: string }>(`/admin/apis/${tour.apiId}`, { silent: true }).catch(() => undefined) : undefined)
+  createApi.value = undefined
+  docsFocus.value = api ? { path: api.path, method: api.method } : undefined
+  pageKey.value++
+  page.value = 'docs'
+})
+const tourLabel = computed(() => tourStarted() ? '继续指引' : '新手指引')
+const tourProgress = computed(() => !tourStarted() ? '' : tour.step >= AGENT_STEP ? 'Agent' : `${Math.max(tour.step, 1)}/${HELLO_STEPS.length}`)
+const tourTip = computed(() => tourStarted() ? `继续指引 · ${stepTitle(tour.step)}` : '新手指引')
+function openTourMenu() { tour.center = 'menu' }
+// The note beside the entry (after pausing or completing) fades on its own.
+// It is placed beside the entry, outside the sidebar, which would clip it; on a phone there is no entry to point at.
+const tourEntry = ref<HTMLElement>()
+const noteAt = ref<{ left: string; top: string }>()
+let noteTimer = 0
+watch(() => tour.note, note => {
+  clearTimeout(noteTimer)
+  const rect = tourEntry.value?.getBoundingClientRect()
+  const edge = tourEntry.value?.closest('.sidebar')?.getBoundingClientRect().right ?? 0
+  noteAt.value = rect?.width ? { left: `${edge + 12}px`, top: `${rect.top}px` } : undefined
+  if (note) noteTimer = window.setTimeout(() => { tour.note = '' }, 5000)
+})
 function userCommand(command: string) {
   if (command === 'password') password.open = true
+  else if (command === 'tour') openTourMenu()
   else if (command === 'exports' || command === 'tenant-exports') navigate(command)
   else signOut()
 }
@@ -71,6 +121,7 @@ function selectTenant(tenant: TenantRef | undefined) {
   createApi.value = undefined
   failedWindow.value = undefined
   if (!allowed.value.includes(page.value)) page.value = allowed.value[0] ?? 'overview'
+  void loadTour()
 }
 /** From the tenant list: straight to that tenant's members. */
 function openMembers(code: string) {
@@ -103,6 +154,7 @@ function signedOut() {
   clearTestCredentials()
   session.account = undefined
   session.tenant = undefined
+  Object.assign(tour, { tenant: '', running: false, center: null, published: null, note: '' })
 }
 
 async function signOut() {
@@ -166,6 +218,12 @@ onMounted(async () => {
         <div v-if="platform.length" class="menu-divider"></div>
         <el-menu-item v-for="key in platform" :key="key" :index="key"><UiIcon :name="icons[key]" />{{ pages[key] }}</el-menu-item>
       </el-menu>
+      <div v-if="session.tenant" class="tour-entry-wrap">
+        <el-tooltip :content="tourTip" placement="right" :disabled="!tourStarted()">
+          <button ref="tourEntry" type="button" class="tour-entry" :class="{ started: tourStarted() }" @click="openTourMenu"><UiIcon name="folder" />{{ tourLabel }}<em v-if="tourProgress">{{ tourProgress }}</em></button>
+        </el-tooltip>
+        <Teleport to="body"><span v-if="tour.note && noteAt" class="tour-note-bubble" role="status" :style="noteAt">{{ tour.note }}</span></Teleport>
+      </div>
       <div class="sidebar-footer">
         <UserMenu :username="username" :exports="session.account!.platformAdmin" :tenant-exports="session.tenant?.role === 'ADMIN'" placement="top-start" @command="userCommand" />
         <span>v2.3.0</span>
@@ -175,7 +233,7 @@ onMounted(async () => {
       <el-header class="topbar">
         <el-select v-if="session.account!.tenants.length > 1" class="mobile-nav" :model-value="session.tenant?.code" aria-label="租户" @update:model-value="selectTenant(session.account!.tenants.find(t => t.code === $event))"><el-option v-for="tenant in session.account!.tenants" :key="tenant.code" :value="tenant.code" :label="tenant.name" /></el-select>
         <el-select class="mobile-nav" :model-value="page" aria-label="导航" @update:model-value="navigate($event as Page)"><el-option v-for="key in allowed.filter(key => key !== 'exports' && key !== 'tenant-exports')" :key="key" :value="key" :label="pages[key]" /></el-select>
-        <UserMenu :username="username" :exports="session.account!.platformAdmin" :tenant-exports="session.tenant?.role === 'ADMIN'" placement="bottom-end" @command="userCommand" />
+        <UserMenu :username="username" :exports="session.account!.platformAdmin" :tenant-exports="session.tenant?.role === 'ADMIN'" :tour="!!session.tenant" placement="bottom-end" @command="userCommand" />
       </el-header>
       <el-main :key="session.tenant?.code">
         <el-alert v-if="session.tenant?.status === 'DISABLED'" class="tenant-alert" type="warning" show-icon :closable="false" title="该租户已停用：开放接口暂停服务，配置只能查看。" />
@@ -186,8 +244,8 @@ onMounted(async () => {
         <Overview v-else-if="page === 'overview'" @navigate="navigate" @create="startApi" @failures="showFailures" />
         <Connections v-else-if="page === 'connections'" :databases="showDatabases" />
         <Directory v-else-if="page === 'directory'" />
-        <Apis v-else-if="page === 'apis'" :initial-create="createApi" />
-        <ApiDocs v-else-if="page === 'docs'" />
+        <Apis v-else-if="page === 'apis'" :key="`apis-${pageKey}`" :initial-create="createApi" />
+        <ApiDocs v-else-if="page === 'docs'" :key="`docs-${pageKey}`" :focus="docsFocus" />
         <Rows v-else-if="page === 'rows'" />
         <Logs v-else-if="page === 'logs'" :failed-window="failedWindow" />
         <Exports v-else-if="page === 'exports'" />
@@ -197,6 +255,8 @@ onMounted(async () => {
       </el-main>
     </el-container>
   </el-container>
+
+  <TourCenter v-if="username && session.tenant" @navigate="navigate" />
 
   <el-dialog v-model="password.open" title="修改密码" width="440px" :close-on-click-modal="!password.busy">
     <el-form label-width="96px" @submit.prevent="changePassword">

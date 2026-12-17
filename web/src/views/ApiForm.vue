@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
 import { computed, defineAsyncComponent, h, nextTick, onMounted, ref, watch } from 'vue'
-import { confirm, defaultAccessPolicy, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure, testCredentialKey } from '../api'
+import { confirm, defaultAccessPolicy, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, display, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure, testCredentialKey } from '../api'
 import XingchenForm from './XingchenForm.vue'
 import FieldTable from './FieldTable.vue'
 import ConnectionEditor from './ConnectionEditor.vue'
@@ -16,14 +16,16 @@ import SyncHistoryDialog from './SyncHistoryDialog.vue'
 import ResultView from './ResultView.vue'
 import ProjectEditor from './ProjectEditor.vue'
 import AccessPolicyForm from './AccessPolicyForm.vue'
-import ApiTutorial from './ApiTutorial.vue'
+import HelloTour from './HelloTour.vue'
+import { tour } from '../tour'
+import { testedConfiguration } from '../tour-logic.ts'
 import type { Project, AccessDecision } from '../api'
 import { accessProblem as accessProblemOf, type Blocker } from '../access-check.ts'
 const authorization = ref<AccessDecision>()
 
-// tutorial: the first-API tutorial from the overview, which ends by showing how to call the API from an agent.
+// tutorial: the form of the Hello product tour, which ends by showing how to call the API from an agent.
 const props = defineProps<{ api: Api | null; initialProjectId?: number; tutorial?: boolean }>()
-const emit = defineEmits<{ close: []; published: [api: Api] }>()
+const emit = defineEmits<{ close: []; published: [api: Api, sample: string | null] }>()
 
 // A tenant's paths start with its code; the default tenant's with /open/ only.
 const prefix = pathPrefix()
@@ -46,6 +48,9 @@ const editable = (api: Api): Api => clone({ ...api, cronTimezone: api.cronTimezo
 
 const saved = ref<Api | null>(props.api)
 const form = ref<Api>(editable({ ...blank, ...props.api }))
+// The form as last loaded or saved, to tell whether there is anything to lose.
+const pristine = ref(JSON.stringify(form.value))
+const dirty = computed(() => JSON.stringify(form.value) !== pristine.value)
 const pathRest = computed({
   get: () => form.value.path.startsWith(prefix) ? form.value.path.slice(prefix.length) : form.value.path.replace(/^\/open\/?/, ''),
   set: (value: string) => { form.value.path = prefix + value.replace(/^\/+/, '') },
@@ -246,9 +251,10 @@ async function save() {
     const api = await request<Api>(id ? `/admin/apis/${id}` : '/admin/apis', { method: id ? 'PUT' : 'POST', body })
     saved.value = api
     form.value = editable(api)
+    pristine.value = JSON.stringify(form.value)
     lists.value = listsOf(api)
     ElMessage.success(api.enabled ? '已保存并启用' : '已保存为草稿')
-    if (api.enabled && props.tutorial) emit('published', api)
+    if (api.enabled && props.tutorial) emit('published', api, sample.value)
     else if (api.enabled) emit('close')
   } finally {
     saving.value = false
@@ -260,6 +266,7 @@ async function reload() {
   const api = await request<Api>(`/admin/apis/${saved.value!.id}`)
   saved.value = api
   form.value = editable(api)
+  pristine.value = JSON.stringify(form.value)
   lists.value = listsOf(api)
   accessOpen.value = !accessComplete.value
 }
@@ -309,7 +316,7 @@ async function runTest() {
     })
     authTrace.value = result.value?.externalAuthTrace
     authorization.value = result.value?.authorization
-    tested.value = true
+    testedConfig.value = testedConfiguration(form.value)
   } catch (error) {
     if (error instanceof RequestError) {
       authorization.value = error.authorization; authTrace.value = error.externalAuthTrace; testError.value = error.message; sqlFailure.value = error.sqlFailure
@@ -356,12 +363,9 @@ function testBlocker(): Blocker | null {
 /** Says what is missing, opens its section and brings it into view, highlighted and focused. */
 async function reveal(blocker: Blocker) {
   ElMessage.warning(blocker.message)
-  await bringIntoView(blocker.target, blocker.access)
-}
-async function bringIntoView(name: string, access?: boolean) {
-  if (access) accessOpen.value = true
+  if (blocker.access) accessOpen.value = true
   await nextTick()
-  const target = document.querySelector<HTMLElement>(`[data-check="${name}"]`)
+  const target = document.querySelector<HTMLElement>(`[data-check="${blocker.target}"]`)
   if (!target) return
   target.scrollIntoView({ behavior: 'smooth', block: 'center' })
   target.classList.remove('check-highlight')
@@ -371,10 +375,30 @@ async function bringIntoView(name: string, access?: boolean) {
   target.querySelector<HTMLElement>('.cm-content, textarea, input:not([type="hidden"])')?.focus({ preventScroll: true })
 }
 
-// ---- the first-API tutorial ----
+// ---- the Hello tour ----
 
-const tutorialOpen = ref(!!props.tutorial)
-const tested = ref(false)
+// A test counts for the tour only while the configuration it ran with is unchanged.
+const testedConfig = ref('')
+const tested = computed(() => !!testedConfig.value && testedConfig.value === testedConfiguration(form.value))
+/** The first row of the last test, as the completion dialog shows it: hello 0001 · 2026-12-16. */
+const sample = computed(() => {
+  let rows: unknown
+  try { rows = result.value?.rowsJson !== undefined ? JSON.parse(result.value.rowsJson) : result.value?.rows } catch { return null }
+  const row = Array.isArray(rows) ? rows[0] : undefined
+  return row && typeof row === 'object' ? Object.values(row).map(value => display(value)).join(' · ') : null
+})
+const helloTour = ref<{ later: () => Promise<void> }>()
+// The tour judges its steps by the form, so it waits for the connections and data sources.
+const loaded = ref(false)
+// What the server needs before it keeps a draft.
+const draftable = computed(() => !!form.value.name.trim() && form.value.path !== prefix && (form.value.auth !== 'EXTERNAL' || !!form.value.authConnectionId)
+  && (!sourced.value || (!!form.value.datasourceId && !!form.value.sql?.trim())))
+/** A draft keeps the tour's form for another browser; the tour asks before saving one. */
+async function saveDraft(): Promise<Api | null> {
+  form.value.enabled = false
+  await save()
+  return saved.value?.id && !dirty.value ? saved.value : null
+}
 function publish() {
   form.value.enabled = true
   void save()
@@ -386,19 +410,18 @@ onMounted(async () => {
     request<Project[]>('/admin/projects').then(items => { projects.value = items })])
   if (!props.api && authConnections.value.length === 1) form.value.auth = 'EXTERNAL'
   if (props.api?.id) accessOpen.value = !accessComplete.value
+  loaded.value = true
 })
 </script>
 
 <template>
   <div class="page-head">
     <h2>{{ saved?.id ? form.name || '编辑接口' : '创建接口' }}</h2>
-    <div class="page-actions"><el-button v-if="saved?.id" text @click="reload">重新载入</el-button><el-button @click="emit('close')">返回列表</el-button></div>
+    <div class="page-actions"><el-button v-if="tutorial && tour.running" @click="helloTour?.later()">退出指引</el-button><el-button v-if="saved?.id" text @click="reload">重新载入</el-button><el-button @click="emit('close')">返回列表</el-button></div>
   </div>
   <el-alert v-if="readOnly" title="自助 SQL 接口由租户管理员配置，这里只能查看。" type="info" :closable="false" style="margin-bottom: 16px" />
   <el-form class="api-editor" label-position="top" :disabled="readOnly" @submit.prevent="save">
-    <ApiTutorial v-if="tutorialOpen" v-model:form="form" v-model:test-params="testParams" :prefix="prefix" :auth-connections="authConnections" :sources="sources"
-      :access-problem="accessProblem()" :tested="tested" :saving="saving" @focus="bringIntoView" @publish="publish" @close="tutorialOpen = false" />
-    <section class="editor-section" style="order: 1" data-check="basic">
+    <section class="editor-section" style="order: 1">
       <div class="section-heading"><h3>基本信息</h3></div>
       <div v-for="group in visibleGroups" :key="group.label" class="mode-group">
         <div class="mode-group-head"><strong>{{ group.label }}</strong><span>{{ group.description }}</span></div>
@@ -408,19 +431,20 @@ onMounted(async () => {
           </button>
         </div>
       </div>
-      <div class="form-grid" style="margin-top: 24px">
+      <div class="form-grid" style="margin-top: 24px" data-tour="basic">
         <el-form-item label="接口名称" required><el-input v-model="form.name" placeholder="如：通讯录查询" /></el-form-item>
         <el-form-item label="接口路径" required><el-input v-model="pathRest" placeholder="contacts" @blur="fillCode"><template #prepend>{{ prefix }}</template></el-input><div class="field-help">{{ form.method }} 调用{{ statements || forwarding ? '' : '，可在「更多设置」中修改' }}</div></el-form-item>
       </div>
     </section>
 
-    <section class="editor-section" style="order: 2" data-check="access">
+    <section class="editor-section" style="order: 2">
       <button type="button" class="section-toggle" :aria-expanded="accessOpen" @click="accessOpen = !accessOpen">
         <h3>谁可以调用</h3>
         <span v-if="!accessOpen" class="access-summary" :class="`tone-${accessSummary.tone}`">{{ accessSummary.text }}</span>
         <span class="section-toggle-action">{{ accessOpen ? '收起' : '展开' }}</span>
       </button>
       <div v-show="accessOpen" class="section-body">
+      <div data-tour="auth">
       <el-form-item>
         <el-radio-group v-model="form.auth"><el-radio value="EXTERNAL">外部身份验证</el-radio><el-radio value="API_KEY" :disabled="forwarding || statements">API Key</el-radio><el-radio value="PUBLIC" :disabled="forwarding || statements">公开访问</el-radio></el-radio-group>
       </el-form-item>
@@ -432,7 +456,8 @@ onMounted(async () => {
         </div>
         <div v-if="selectedAuth" class="field-help">调用者通过 {{ selectedAuth.inputHeader }} 提供凭证 · 可使用 {{ selectedAuth.bindings.length }} 个身份字段</div>
       </el-form-item>
-      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :fixed-binding="forwarding ? form.xingchen?.staffCodeBinding : undefined" :required="statements" :readonly="readOnly" />
+      </div>
+      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" data-tour="access" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :fixed-binding="forwarding ? form.xingchen?.staffCodeBinding : undefined" :required="statements" :readonly="readOnly" />
       <el-alert v-if="form.auth === 'API_KEY'" title="保存后在「调用密钥」中为 Key 授权此接口，调用方在 X-API-Key 请求头中携带 Key。" type="info" :closable="false" />
       <el-alert v-if="form.auth === 'PUBLIC'" title="启用后，任何能访问此地址的调用方都可以获取数据。" type="warning" :closable="false" />
       </div>
@@ -448,8 +473,8 @@ onMounted(async () => {
         </div>
       </el-form-item>
       <template v-if="sourced">
-        <el-form-item label="数据源" required data-check="datasource"><el-select v-model="form.datasourceId" placeholder="选择 PostgreSQL 数据源" style="width: 100%"><el-option v-for="source in sources" :key="source.id" :label="source.name" :value="source.id" /></el-select><div v-if="!sources.length" class="field-help">还没有数据源，请先在「连接 → 数据库」中添加。</div></el-form-item>
-        <el-form-item label="SELECT SQL" required data-check="sql">
+        <el-form-item label="数据源" required data-check="datasource" data-tour="datasource"><el-select v-model="form.datasourceId" placeholder="选择 PostgreSQL 数据源" style="width: 100%"><el-option v-for="source in sources" :key="source.id" :label="source.enabled ? source.name : `${source.name}（已停用）`" :value="source.id" /></el-select><div v-if="!sources.length" class="field-help">还没有数据源，请先在「连接 → 数据库」中添加。</div></el-form-item>
+        <el-form-item label="SELECT SQL" required data-check="sql" data-tour="sql">
           <SqlEditor ref="sqlEditor" v-model="form.sql" :readonly="readOnly" run-label="执行测试" :placeholder="form.mode === 'REALTIME' ? 'SELECT id, name FROM customer WHERE id = :id' : 'SELECT id, name FROM product ORDER BY id'" @blur="syncParams" @run="test" />
           <div v-if="form.mode === 'REALTIME' && !readOnly && (form.params.some(param => param.name) || identityParams.length)" class="param-chips">
             <span class="muted">插入参数</span>
@@ -466,7 +491,7 @@ onMounted(async () => {
         <el-form-item label="默认 search_path（可选）"><el-input v-model="form.searchPath" class="mono" placeholder="如 dw, public；留空使用账号默认值" /></el-form-item>
         <div class="identity-hint"><strong>调用方式</strong><p class="muted">POST JSON 请求体 <code>{"sql": "SELECT …", "maxRows": 200}</code>。只接受一条 SELECT、WITH、VALUES、TABLE、SHOW 或 EXPLAIN 语句，在只读事务中执行；每次调用使用独立的数据库连接。<code>maxRows</code> 默认 200，不能超过「最大行数」，超出时截断。SQL 出错时返回数据库的原始错误。</p></div>
       </template>
-      <el-form-item v-if="parameterized" label="请求参数"><FieldTable v-model="form.params" add-label="添加参数" :unused="unusedParams" /><div v-if="!forwarding" class="field-help">写完 SQL 后自动按 :参数名 添加（文本、必填），按需修改类型；也可以先在这里添加，再点上方按钮插入 SQL。</div></el-form-item>
+      <el-form-item v-if="parameterized" label="请求参数" data-tour="params"><FieldTable v-model="form.params" add-label="添加参数" :unused="unusedParams" /><div v-if="!forwarding" class="field-help">写完 SQL 后自动按 :参数名 添加（文本、必填），按需修改类型；也可以先在这里添加，再点上方按钮插入 SQL。</div></el-form-item>
       <XingchenForm v-if="forwarding && form.xingchen" v-model="form.xingchen" :params="form.params" :bindings="selectedAuth?.bindings ?? []" />
       <template v-if="!parameterized && !statements">
         <el-form-item :label="form.mode === 'MANUAL' ? '数据字段' : '需要类型转换的字段（可选）'"><FieldTable v-model="form.fields" /></el-form-item>
@@ -484,18 +509,18 @@ onMounted(async () => {
       </template>
     </section>
 
-    <section v-if="!readOnly && (sourced || forwarding || form.auth === 'EXTERNAL')" class="editor-section" style="order: 4" data-check="test">
+    <section v-if="!readOnly && (sourced || forwarding || form.auth === 'EXTERNAL')" class="editor-section" style="order: 4">
       <div class="section-heading"><h3>测试</h3><span>无需先保存{{ forwarding ? ' · 星辰测试使用 blocking 模式' : '' }}</span></div>
-      <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份凭证" data-check="credential"><el-input v-model="testCredential" type="password" clearable autocomplete="off" placeholder="输入身份凭证（不含前缀）" /></el-form-item>
+      <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份凭证" data-check="credential" data-tour="credential"><el-input v-model="testCredential" type="password" clearable autocomplete="off" placeholder="输入身份凭证（不含前缀）" /></el-form-item>
       <template v-if="statements">
         <el-form-item label="测试 SQL" data-check="test-sql"><SqlEditor v-model="testSql" :height="140" run-label="执行" @run="test" /></el-form-item>
         <el-form-item label="maxRows（可选）"><el-input-number v-model="testMaxRows" :min="1" :max="form.maxRows" :placeholder="String(Math.min(200, form.maxRows))" /></el-form-item>
       </template>
-      <el-form-item v-if="parameterized" label="测试参数（JSON）" data-check="test-params">
+      <el-form-item v-if="parameterized" label="测试参数（JSON）" data-check="test-params" data-tour="test-params">
         <el-input v-model="testParams" type="textarea" :autosize="{ minRows: 3, maxRows: 14 }" class="mono" placeholder="{}" />
         <div class="field-help"><span v-if="testParamsInvalid" class="warning-text">不是有效的 JSON 对象，请求参数变化时未能同步。</span><template v-else>随请求参数自动增删，已填写的值保留。</template><el-button link type="primary" @click="syncTestParamsNow(true)">同步测试参数</el-button></div>
       </el-form-item>
-      <div class="toolbar">
+      <div class="toolbar" data-tour="test-run">
         <el-button type="primary" plain :loading="testing" @click="test">{{ forwarding ? '测试星辰转发' : sourced ? '执行 SQL 测试' : statements ? '执行 SQL' : '测试身份与权限' }}</el-button>
         <span v-if="result" class="result-status">{{ result.count === undefined ? '转发完成' : `返回 ${result.count} 行` }}{{ result.truncated ? result.truncatedBy === 'bytes' ? '（超过结果大小上限，已截断）' : '（达到 maxRows，已截断）' : '' }} · {{ result.elapsedMs }} ms{{ result.queuedMs ? ` · 排队 ${result.queuedMs} ms` : '' }}</span>
       </div>
@@ -503,7 +528,7 @@ onMounted(async () => {
       <el-alert v-if="testError" :title="testError" type="error" :closable="false" show-icon>
         <template v-if="sqlFailure"><div class="mono">{{ sqlFailure.sqlstate }}：{{ sqlFailure.message }}</div><div v-if="sqlFailure.detail">DETAIL：{{ sqlFailure.detail }}</div><div v-if="sqlFailure.hint">HINT：{{ sqlFailure.hint }}</div><div v-if="sqlFailure.position">位置：第 {{ sqlFailure.position }} 个字符</div></template>
       </el-alert>
-      <ResultView v-if="result && (result.rowsJson !== undefined || result.rows)" :rows-json="result.rowsJson ?? JSON.stringify(result.rows)" :columns="result.columns" />
+      <ResultView v-if="result && (result.rowsJson !== undefined || result.rows)" data-tour="test-result" :rows-json="result.rowsJson ?? JSON.stringify(result.rows)" :columns="result.columns" />
       <pre v-else-if="result?.response !== undefined" class="result">{{ JSON.stringify(result.response, null, 2) }}</pre>
       <el-collapse v-if="authTrace || requestTrace" v-model="diagnostics">
         <el-collapse-item v-if="authTrace" title="身份服务诊断 · 请求、响应与成功条件" name="auth"><ExternalAuthTrace :trace="authTrace" /></el-collapse-item>
@@ -531,9 +556,12 @@ onMounted(async () => {
       <el-form-item label="允许的 User-Agent"><el-input v-model="lists.userAgents" type="textarea" :rows="2" placeholder="留空不限制；每行一条，末尾 * 表示前缀匹配" /></el-form-item>
     </el-collapse-item></el-collapse>
 
-    <div v-if="!readOnly" class="editor-footer" style="order: 8" data-check="save"><div><el-switch v-model="form.enabled" active-text="启用接口" /><span class="muted">{{ form.enabled ? '保存后立即可调用' : '保存为草稿，暂不对外提供服务' }}</span></div><el-button type="primary" native-type="submit" :loading="saving">{{ form.enabled ? '保存并启用' : '保存草稿' }}</el-button></div>
+    <div v-if="!readOnly" class="editor-footer" style="order: 8" data-tour="save"><div><el-switch v-model="form.enabled" active-text="启用接口" /><span class="muted">{{ form.enabled ? '保存后立即可调用' : '保存为草稿，暂不对外提供服务' }}</span></div><el-button type="primary" native-type="submit" :loading="saving">{{ form.enabled ? '保存并启用' : '保存草稿' }}</el-button></div>
   </el-form>
   <ConnectionEditor v-if="connectionEditor" :key="`${connectionEditor.kind}-${connectionEditor.id}`" :id="connectionEditor.id" :kind="connectionEditor.kind" @close="connectionEditor = undefined" @saved="connectionSaved" />
   <SyncHistoryDialog v-if="showHistory && saved?.id" :api="saved" @close="showHistory = false" />
   <ProjectEditor v-if="creatingProject" @close="creatingProject = false" @saved="projectSaved" />
+  <HelloTour v-if="tutorial && loaded" ref="helloTour" v-model:form="form" v-model:test-params="testParams" :prefix="prefix" :auth-connections="authConnections"
+    :sources="sources" :access-ready="accessComplete" :tested="tested" :testing="testing" :test-error="testError" :sample="sample" :saving="saving"
+    :dirty="dirty" :draftable="draftable" :save-draft="saveDraft" @test="test" @publish="publish" @open-access="accessOpen = true" />
 </template>

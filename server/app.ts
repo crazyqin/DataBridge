@@ -31,9 +31,10 @@ import { validatePolicy, type AccessDecision } from './access.ts'
 import { DEFAULT_TENANT, type Scope } from './tenants.ts'
 import { TenantSlots } from './slots.ts'
 import { openApi } from './openapi.ts'
+import { Tours } from './tours.ts'
 
 type Env = { Variables: { requestId: string; user: string; scope: Scope | undefined; externalAuthTrace: ExternalAuthTrace | undefined;
-  authorization: AccessDecision | undefined; audit: { action: string; target: string | null } | undefined;
+  authorization: AccessDecision | undefined; audit: { action: string; target: string | null } | null | undefined;
   callDiagnostic: ReturnType<typeof callDiagnostics> | undefined; completeCall: ((response: Response) => void) | undefined } }
 type Ctx = Context<Env>
 
@@ -121,6 +122,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   const xingchen = new Xingchen(tenantLimit)
   const queries = new TenantSlots(tenantLimit)
   const sql = new SqlRunner(db, sources)
+  const tours = new Tours(db)
 
   const isHttps = (c: Ctx) => config.secureCookies === 'auto'
     ? config.trustProxy > 0 && c.req.header('X-Forwarded-Proto') === 'https'
@@ -258,7 +260,9 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     c.header('Cache-Control', 'no-store')
     await next()
     // Every change is recorded; reads only when the route asks for it (downloads).
-    const note = c.get('audit') ?? (c.req.method === 'GET' ? undefined : { action: `${c.req.method} ${c.req.path}`, target: null })
+    // null: a change the route keeps out of the record, such as how far someone got in a tour.
+    const audit = c.get('audit')
+    const note = audit === null ? undefined : audit ?? (c.req.method === 'GET' ? undefined : { action: `${c.req.method} ${c.req.path}`, target: null })
     if (note) record(c, user, note.action, note.target, c.res.status, c.error ? failure(c.error) : c.res.ok ? null : `HTTP ${c.res.status}`)
   })
 
@@ -459,6 +463,12 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   })
   app.patch('/admin/projects/:id/apis', audited('调整项目接口', 'project'), async c => admin(c, apis.projects.changeMembers(tenantOf(c), id(c.req.param('id')), await readJson(c))))
 
+  // Each user's own progress in the product tours of this tenant, members included; it is not an audited change.
+  app.get('/admin/tours/:tour', c => admin(c, tours.get(tenantOf(c), c.get('user'), c.req.param('tour'))))
+  app.put('/admin/tours/:tour', async c => {
+    c.set('audit', null)
+    return admin(c, tours.save(tenantOf(c), c.get('user'), c.req.param('tour'), await readJson(c)))
+  })
   // The tenant's enabled open APIs for callers, as OpenAPI 3.0; only signed-in members can read it.
   app.get('/admin/api-docs', c => admin(c, openApi(apis.list(tenantOf(c)),
     { tenant: tenants.get(tenantOf(c)).name, origin: new URL(c.req.url).origin })))

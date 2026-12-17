@@ -406,6 +406,21 @@ const MIGRATIONS: Migration[] = [
     coalesce((SELECT max(api_id) FROM request_log), 0), coalesce((SELECT max(api_id) FROM sync_log), 0));
   ALTER TABLE api ADD COLUMN row_key_fields TEXT;
   UPDATE api SET row_key_fields = key_fields WHERE mode = 'SNAPSHOT';`,
+  // Product tours, per user and tenant. Accounts that already exist have found their way around, so their welcome
+  // does not open by itself; it stays available from the menu.
+  `CREATE TABLE user_tour (
+    tenant_id INTEGER NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
+    username TEXT NOT NULL REFERENCES admin(username) ON DELETE CASCADE,
+    tour TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('NOT_STARTED', 'IN_PROGRESS', 'PAUSED', 'SKIPPED', 'COMPLETED')),
+    step INTEGER NOT NULL DEFAULT 0,
+    api_id INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, username, tour)
+  );
+  CREATE INDEX user_tour_user ON user_tour (username);
+  INSERT INTO user_tour (tenant_id, username, tour, status, updated_at)
+    SELECT tenant_id, username, 'hello', 'SKIPPED', strftime('%Y-%m-%dT%H:%M:%fZ') FROM tenant_member;`,
 ]
 
 /**

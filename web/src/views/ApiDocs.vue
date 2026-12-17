@@ -1,17 +1,26 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { request, session } from '../api'
 import { credential, curlExample, entriesOf, inputs, rowFields, typeOf, type Document, type Entry } from '../api-doc.ts'
 import { copyText } from '../clipboard.ts'
 import UiIcon from '../components/UiIcon.vue'
-import AgentGuide from './AgentGuide.vue'
+import AgentPrompt from './AgentPrompt.vue'
+import TourSpotlight from '../components/TourSpotlight.vue'
+import { completeTour, pauseTour, tour } from '../tour'
+import { AGENT_STEP } from '../tour-logic.ts'
 
 /** Renders the OpenAPI document the server generates from the tenant's enabled APIs. */
+// focus: the API to open, as the Hello tour's last step does.
+const props = defineProps<{ focus?: { path: string; method: string } }>()
 const doc = ref<Document>()
 const loading = ref(false)
 const search = ref('')
-const guide = ref<Entry>()
+const open = ref<string[]>([])
+const keyOf = (entry: { method: string; path: string }) => entry.method.toUpperCase() + entry.path
+const focused = (entry: Entry) => !!props.focus && keyOf(entry) === keyOf(props.focus)
+const touring = computed(() => tour.running && tour.step === AGENT_STEP)
+const focusFound = computed(() => entries.value.some(focused))
 const origin = computed(() => doc.value?.servers[0]?.url ?? window.location.origin)
 const entries = computed<Entry[]>(() => doc.value ? entriesOf(doc.value) : [])
 const visible = computed(() => {
@@ -22,6 +31,10 @@ const visible = computed(() => {
 async function load() {
   loading.value = true
   try { doc.value = await request<Document>('/admin/api-docs') } finally { loading.value = false }
+  if (props.focus && focusFound.value) {
+    open.value = [...new Set([...open.value, keyOf(props.focus)])]
+    await nextTick()
+  }
 }
 function downloadJson() {
   const blob = new Blob([JSON.stringify(doc.value, null, 2)], { type: 'application/json' })
@@ -43,6 +56,7 @@ onMounted(load)
     <div><h2>接口文档</h2><p>根据「{{ session.tenant?.name }}」已启用的接口自动生成，只有登录后可以查看；可下载 OpenAPI 文件发给调用方</p></div>
     <div class="page-actions">
       <el-button :loading="loading" @click="load"><UiIcon v-if="!loading" name="refresh" />刷新</el-button>
+      <el-button v-if="touring" type="primary" @click="completeTour">完成指引</el-button>
       <el-button type="primary" :disabled="!doc" @click="downloadJson"><UiIcon name="exports" />下载 OpenAPI（JSON）</el-button>
     </div>
   </div>
@@ -53,17 +67,20 @@ onMounted(load)
     </div>
     <p class="muted">GET 接口的参数放在查询字符串，POST 接口放在 JSON 请求体；未声明的参数会被拒绝。出错时返回 <code>{"code","message","request_id"}</code>，<code>request_id</code> 与响应头 X-Request-ID 相同。</p>
     <el-empty v-if="doc && !visible.length" description="暂无已启用的接口" />
-    <el-collapse>
-      <el-collapse-item v-for="entry in visible" :key="entry.method + entry.path" :name="entry.method + entry.path">
+    <el-collapse v-model="open">
+      <el-collapse-item v-for="entry in visible" :key="keyOf(entry)" :name="keyOf(entry)">
         <template #title><span class="method-badge">{{ entry.method }}</span><code class="doc-path">{{ entry.path }}</code><span class="doc-summary">{{ entry.operation.summary }}</span><el-tag size="small" type="info">{{ credential(doc!, entry.operation).label }}</el-tag></template>
         <p v-for="line in entry.operation.description.split('\n\n')" :key="line" class="doc-text">{{ line }}</p>
         <h4>调用方式</h4>
         <p class="doc-text">
           <template v-if="credential(doc!, entry.operation).header">在请求头 <code>{{ credential(doc!, entry.operation).header }}</code> 中携带凭证：{{ credential(doc!, entry.operation).description }}</template>
           <template v-else>无需凭证。</template>
-          <el-button link type="primary" class="agent-link" @click="guide = entry">在 Agent 中调用</el-button>
         </p>
         <div class="doc-example"><code>{{ curlExample(doc!, entry) }}</code><el-button link type="primary" @click="copy(curlExample(doc!, entry))">复制</el-button></div>
+        <div class="agent-section" :data-tour="focused(entry) ? 'agent-prompt' : undefined">
+          <h4>在 Agent 中调用</h4>
+          <AgentPrompt :doc="doc!" :entry="entry" />
+        </div>
         <h4>请求参数</h4>
         <el-table :data="inputs(entry.operation)" empty-text="无参数" size="small">
           <el-table-column prop="name" label="参数" min-width="140" />
@@ -85,7 +102,11 @@ onMounted(load)
       </el-collapse-item>
     </el-collapse>
   </el-card>
-  <AgentGuide v-if="guide" :path="guide.path" :method="guide.method" :doc="doc" @close="guide = undefined" />
+  <TourSpotlight v-if="touring && doc" :targets="focusFound ? ['agent-prompt'] : []" label="接口文档" gutter :later="false" back
+    :title="focusFound ? '交给 Agent 试一试' : '没有找到这个接口'"
+    :text="focusFound ? '复制提示词，交给你的 Agent。提示词只引用环境变量名，不包含真实凭证；请在 Agent 的运行环境中设置这个环境变量，值为使用者本人的身份凭证。'
+      : '接口文档只列出已启用的接口，Hello 接口可能已被停用或删除。'"
+    primary="完成指引" @primary="completeTour" @back="tour.running = false; tour.center = 'done'" @close="pauseTour" />
 </template>
 
 <style scoped>
@@ -94,6 +115,6 @@ onMounted(load)
 .doc-text { margin: 6px 0; color: var(--secondary); line-height: 1.7; }
 .doc-example { display: flex; align-items: flex-start; gap: 8px; background: var(--soft); border-radius: 8px; padding: 10px 12px; overflow-wrap: anywhere; }
 .doc-example code { flex: 1; }
-.agent-link { margin-left: 8px; vertical-align: baseline; }
+.agent-section { margin-top: 14px; padding: 2px 16px 14px; border: 1px solid var(--line); border-radius: 10px; }
 h4 { margin: 16px 0 8px; font-size: 13px; }
 </style>
