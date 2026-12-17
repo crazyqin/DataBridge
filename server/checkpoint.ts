@@ -73,6 +73,8 @@ export class Checkpointer {
   private worker?: Worker
   /** When the outstanding wake was sent; 0 when none is. Wakes are not sent twice before a pass answers. */
   private wakeSentAt = 0
+  /** When the last pass found pages it could not copy and copied nothing new (a reader holds them); 0 otherwise. */
+  private heldSince = 0
   private readonly listeners = new Set<() => void>()
   private readonly watchdog: NodeJS.Timeout
   private restartTimer?: NodeJS.Timeout
@@ -113,6 +115,8 @@ export class Checkpointer {
     worker.on('message', (pass: { log: number; checkpointed: number; ms: number }) => {
       if (worker !== this.worker) return
       this.wakeSentAt = 0
+      const held = pass.checkpointed < pass.log && pass.checkpointed === this.status.lastPassPages
+      this.heldSince = held ? this.heldSince || Date.now() : 0
       Object.assign(this.status, { passes: this.status.passes + 1, lastPassAt: new Date().toISOString(), lastPassMs: Math.round(pass.ms),
         lastPassPages: pass.checkpointed })
       this.notify()
@@ -165,9 +169,13 @@ export class Checkpointer {
     void worker.terminate()
   }
 
-  /** Asks for a pass now, unless one was asked for and has not answered yet. */
+  /**
+   * Asks for a pass now, unless one was asked for and has not answered yet. While a reader holds pages back, passes
+   * copy nothing: then at most one is asked for every 100 ms instead of one after the other.
+   */
   wake() {
     if (!this.worker || this.wakeSentAt) return
+    if (this.heldSince && Date.now() - Date.parse(this.status.lastPassAt!) < 100) return
     this.wakeSentAt = Date.now()
     this.worker.postMessage('wake')
   }

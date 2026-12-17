@@ -89,6 +89,8 @@ test('a reader that holds the log back slows a large write down without stopping
     assert.ok(checkpointer.wal().logBytes > 7 * MiB)
     assert.ok(stats.waitMs > 20 * 15, `waited ${stats.waitMs} ms`)
     assert.ok(checkpointer.status.warnings > 0)
+    // Passes that cannot copy anything are not asked for one after the other while the writes wait.
+    assert.ok(checkpointer.status.passes < stats.waitMs / 100 + 60, `${checkpointer.status.passes} passes in ${stats.waitMs} ms of waiting`)
     reader.exec('COMMIT')
     reader.close()
     await largeWrite(db, 3)
