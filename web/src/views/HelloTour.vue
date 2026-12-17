@@ -127,13 +127,18 @@ function primary() {
   void step.value.run?.()
 }
 
-// Coming back (another browser, a draft, a reload) starts at the first step the form does not satisfy yet.
-onMounted(() => {
-  tour.formOpen = true
+// Coming back (another browser, a draft, a reload, or continuing on this page after a pause) starts at the first step
+// the form does not satisfy yet, so nothing changed meanwhile is taken as done.
+function settle() {
   const first = steps.value.findIndex(item => !item.done) + 2
   if (tour.step < 2 || tour.step > first) move(first)
+}
+onMounted(() => {
+  tour.formOpen = true
+  settle()
   if (person.value) me.value = person.value
 })
+watch(() => tour.running, running => { if (running) settle() })
 onBeforeUnmount(() => { tour.formOpen = false })
 
 watch(index, value => {

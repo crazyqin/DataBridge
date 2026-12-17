@@ -10,7 +10,7 @@ import { loadConfig } from '../server/config.ts'
 import { openDb } from '../server/db.ts'
 import { Logs } from '../server/logs.ts'
 import { Sources } from '../server/sources.ts'
-import { assessEnvironment, freeHello, onlyPerson, placeCard, testedConfiguration } from '../web/src/tour-logic.ts'
+import { assessEnvironment, freeHello, onlyPerson, placeCard, testedConfiguration, testSignature } from '../web/src/tour-logic.ts'
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'databridge-tours-'))
@@ -108,6 +108,14 @@ test('the Hello tour picks a free name and path, and recognises "only me"', () =
   for (const change of [{ sql: 'SELECT 2' }, { datasourceId: 3 }, { authConnectionId: 4 }, { accessPolicy: policy([rule(['E002'])]) }]) {
     assert.notEqual(testedConfiguration({ ...api, ...change }), tested, JSON.stringify(change))
   }
+
+  // What a pass vouches for also covers the test parameters and which credential was entered (by its edit count).
+  const signature = testSignature(api, '{"start_date": "2026-12-17"}', 3)
+  assert.equal(testSignature(api, '{\n  "start_date": "2026-12-17"\n}', 3), signature, 'the same parameters, laid out differently')
+  assert.notEqual(testSignature(api, '{"start_date": "2026-12-18"}', 3), signature, 'another test date')
+  assert.notEqual(testSignature(api, '{"start_date": "2026-12-17"}', 4), signature, 'the credential was edited')
+  assert.notEqual(testSignature({ ...api, params: [{ name: 'start_date', type: 'string', required: true }] }, '{"start_date": "2026-12-17"}', 3), signature, 'a parameter changed type')
+  assert.ok(!signature.includes('tok-'), 'no credential in it')
 })
 
 test('the environment check says what is missing and who can put it right', () => {

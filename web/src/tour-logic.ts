@@ -50,6 +50,16 @@ export function testedConfiguration(api: { mode: string; datasourceId: number | 
   return JSON.stringify([api.mode, api.datasourceId, api.sql ?? '', api.params, api.auth, api.authConnectionId, api.accessPolicy])
 }
 
+/**
+ * What a passing test vouches for: the API's configuration, the test parameters and which credential was entered.
+ * The credential is known only by a counter the form bumps on every edit, so it is never kept or compared as text.
+ */
+export function testSignature(api: Parameters<typeof testedConfiguration>[0], testParams: string, credentialVersion: number) {
+  let params = testParams.trim() || '{}'
+  try { params = JSON.stringify(JSON.parse(params)) } catch {}
+  return JSON.stringify([testedConfiguration(api), params, credentialVersion])
+}
+
 // ---- whether the tenant is ready for the tour ----
 
 export interface EnvironmentData {

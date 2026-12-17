@@ -18,7 +18,7 @@ import ProjectEditor from './ProjectEditor.vue'
 import AccessPolicyForm from './AccessPolicyForm.vue'
 import HelloTour from './HelloTour.vue'
 import { tour } from '../tour'
-import { testedConfiguration } from '../tour-logic.ts'
+import { onlyPerson, testSignature } from '../tour-logic.ts'
 import type { Project, AccessDecision } from '../api'
 import { accessProblem as accessProblemOf, type Blocker } from '../access-check.ts'
 const authorization = ref<AccessDecision>()
@@ -244,6 +244,11 @@ async function save() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
     return ElMessage.warning('请填写接口名称、路径，并选择需要的连接')
   }
+  // In the running tour, enabling needs a pass for exactly this configuration and an API only its author may call.
+  if (props.tutorial && tour.running && body.enabled && !(tested.value && onlyPerson(body.accessPolicy))) {
+    form.value.enabled = false
+    return ElMessage.warning('请先用当前配置测试成功，并确认只允许本人调用，再启用')
+  }
   if (!await confirmDataChanges(body)) return
   saving.value = true
   try {
@@ -293,6 +298,9 @@ async function runTest() {
   requestTrace.value = undefined
   testError.value = ''
   sqlFailure.value = undefined
+  // A new test, even one stopped before it is sent, ends what the last one vouched for.
+  testedConfig.value = ''
+  const run = ++testRun
   syncParams()
   await nextTick() // the test parameter template follows the parameters
   const blocker = testBlocker()
@@ -307,6 +315,8 @@ async function runTest() {
     testError.value = error instanceof Error ? error.message : '测试配置无效'
     return ElMessage.error((error as Error).message)
   }
+  // A pass counts for what was sent, not for what the form holds when the answer arrives.
+  const signature = testSignatureNow()
   try {
     result.value = await request('/admin/apis/test', {
       method: 'POST',
@@ -316,7 +326,7 @@ async function runTest() {
     })
     authTrace.value = result.value?.externalAuthTrace
     authorization.value = result.value?.authorization
-    testedConfig.value = testedConfiguration(form.value)
+    if (run === testRun) testedConfig.value = signature
   } catch (error) {
     if (error instanceof RequestError) {
       authorization.value = error.authorization; authTrace.value = error.externalAuthTrace; testError.value = error.message; sqlFailure.value = error.sqlFailure
@@ -377,9 +387,14 @@ async function reveal(blocker: Blocker) {
 
 // ---- the Hello tour ----
 
-// A test counts for the tour only while the configuration it ran with is unchanged.
+// A test counts for the tour only while the configuration, test parameters and credential it ran with are unchanged.
+// The credential is tracked by a counter of its edits, never by its text.
+const credentialVersion = ref(0)
+watch(testCredential, () => { credentialVersion.value++ })
+const testSignatureNow = () => testSignature(form.value, testParams.value, credentialVersion.value)
 const testedConfig = ref('')
-const tested = computed(() => !!testedConfig.value && testedConfig.value === testedConfiguration(form.value))
+let testRun = 0
+const tested = computed(() => !!testedConfig.value && testedConfig.value === testSignatureNow())
 /** The first row of the last test, as the completion dialog shows it: hello 0001 · 2026-12-16. */
 const sample = computed(() => {
   let rows: unknown
