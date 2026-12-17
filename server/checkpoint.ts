@@ -14,9 +14,10 @@ const MiB = 1024 * 1024
 export interface WalState { logBytes: number; pendingBytes: number; fileBytes: number }
 
 /**
- * Log lengths at which large writes slow down. Below paced they never wait. Above it they wait for the copying to
- * finish, so that the next commit starts the log over; how long depends on the length. The log only gets long when a
- * reader keeps an old snapshot (a long export or backup) or the checkpoint thread cannot keep up.
+ * Log lengths at which large writes slow down. Below paced a large write follows the copying one pass behind (see
+ * settle). Above it, it waits for everything to be copied, so that the next commit starts the log over; how long
+ * depends on the length. The log only gets long when a reader keeps an old snapshot (a long export or backup) or the
+ * disk cannot keep up.
  */
 export const WAL_LIMITS = { paced: 16 * MiB, slowed: 64 * MiB, paused: 256 * MiB }
 /** The longest a large write waits per transaction in each band, in milliseconds. */
@@ -51,10 +52,13 @@ const checkpointers = new WeakMap<Db, Checkpointer>()
  * past 1000 pages, on the main thread: copying 4 MB back into the database and syncing it held every request up for
  * hundreds of milliseconds, and through a large snapshot sync, which commits every few milliseconds, for minutes.
  *
- * Large writes call writePause between their transactions. It wakes the thread when there is something to copy, so the
- * copying runs alongside the writing, and makes the write wait only once the log is long (see WAL_LIMITS): the log
- * starts over only at a commit that finds all of it copied. If the thread exits or hangs, every waiting write is let go
- * at once and commits checkpoint again until the thread is back.
+ * Large writes call writePause between their transactions. After each, the write wakes the thread and waits for the
+ * pass that copies it, so it stays one transaction ahead of the copying: passes stay small, the log starts over often
+ * (only a commit that finds all of it copied starts it over), and while the write waits, requests have the event loop.
+ * Measured on a 200,000-row sync, this was both faster and kinder to concurrent calls than writing on until the log is
+ * long (16 MiB) and then waiting for all of it. Once the log is long anyway (see WAL_LIMITS), the write waits for all
+ * of it to be copied. If the thread exits or hangs, every waiting write is let go at once and commits checkpoint again
+ * until the thread is back.
  */
 export class Checkpointer {
   readonly status = {
@@ -228,7 +232,7 @@ export class Checkpointer {
     const started = performance.now()
     this.status.waiting++
     try {
-      for (;;) {
+      for (let followed = false; ; followed = true) {
         if (!this.active || this.stopping) return
         const wal = this.wal()
         if (stats) stats.walPeakBytes = Math.max(stats.walPeakBytes, wal.logBytes)
@@ -236,7 +240,13 @@ export class Checkpointer {
         const { limits, waits } = this.options
         const lowDisk = this.freeBytes() < this.options.minFreeBytes
         // Everything is copied: the next commit starts the log over.
-        if (!lowDisk && (wal.logBytes < limits.paced || wal.pendingBytes === 0)) return
+        if (!lowDisk && wal.pendingBytes === 0) return
+        // A short log: one pass behind is enough.
+        if (!lowDisk && wal.logBytes < limits.paced) {
+          if (followed) return
+          await this.nextPass(waits.paced)
+          continue
+        }
         const limit = lowDisk || wal.logBytes >= limits.paused ? this.options.maxPauseMs
           : wal.logBytes >= limits.slowed ? waits.slowed : waits.paced
         const waited = performance.now() - started

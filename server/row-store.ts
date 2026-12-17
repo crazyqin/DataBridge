@@ -261,7 +261,7 @@ export class RowStore {
       throw error
     }
     const insert = this.statement('INSERT OR IGNORE INTO api_row_filter (api_id, generation, name, type, value, row_key) VALUES (?, ?, ?, ?, ?, ?)')
-    const count = keys.keys.length
+    const count = keys.rows
     for (const [index, spec] of specs.entries()) {
       try {
         check(spec)
@@ -270,22 +270,27 @@ export class RowStore {
           finish.run('NEEDS_SYNC', count, 0, new Date().toISOString(), null, api.id, generation, spec.name, spec.type)
           continue
         }
-        const column = keys.values[index]
-        const order = await sortedOrder(count, (a, b) => compare(column[a], column[b]) || compare(keys.keys[a], keys.keys[b]))
+        const entries = Buffer.from(keys.entries[index].buffer, keys.entries[index].byteOffset, keys.entries[index].byteLength)
         const running = { spec, built: 0, rows: count }
         this.indexing.set(api.id, running)
         const batch = new Batch()
-        for (let from = 0; from < count;) {
+        for (let offset = 0; offset < entries.length;) {
           check(spec)
-          const to = batch.run(this.db, size => {
-            const end = Math.min(from + size, count)
-            for (let k = from; k < end; k++) insert.run(api.id, generation, spec.name, spec.type, column[order[k]], keys.keys[order[k]])
-            return end
+          let written = 0
+          offset = batch.run(this.db, size => {
+            let at = offset
+            for (; written < size && at < entries.length; written++) {
+              const end = entries.indexOf(10, at)
+              const line = entries.toString('utf8', at, end)
+              const split = line.indexOf('\u0000')
+              insert.run(api.id, generation, spec.name, spec.type, line.slice(0, split), line.slice(split + 1))
+              at = end + 1
+            }
+            return at
           })
           progress.indexMs += batch.elapsed
           progress.batches++
-          running.built = to
-          from = to
+          running.built += written
           await writePause(this.db, progress)
         }
         check(spec)

@@ -13,9 +13,13 @@ import type { Field } from './values.ts'
 export interface OpenTask {
   kind: 'open'; apiId: number; filters: RowFilter[]; maxRows: number; page?: number; pageSize?: number
 }
-/** The row keys of a generation in key order, and for each filter the rows' keys and whether any row has the field. */
+/**
+ * For each filter, a generation's index entries in index order and whether any row has the field. Entries are UTF-8
+ * lines "value\0row key\n" in one buffer per filter, handed over without copying: a million strings as one message
+ * would hold the main thread up while it reads them. Filter keys and row keys never contain \0 or \n (JSON and hex).
+ */
 export interface KeysTask { kind: 'keys'; apiId: number; generation: number; filters: { name: string; field: Field }[] }
-export interface KeysResult { keys: string[]; values: string[][]; present: boolean[] }
+export interface KeysResult { rows: number; entries: Uint8Array[]; present: boolean[] }
 /** chunks hold the JSON rows of the data array, comma separated; preview holds the first rows for the call log. */
 export interface OpenResult { chunks: Uint8Array[]; count: number; total?: number; preview: string[] }
 export interface ListTask { kind: 'list'; apiId: number; page: number; pageSize: number; search: string }
@@ -146,23 +150,31 @@ function open(task: OpenTask): OpenResult {
   })
 }
 
-/** Reads a generation's rows in key order and works out their filter keys, for an index build on the main thread. */
+/** Reads a generation's rows and works out their index entries, sorted, for an index build on the main thread. */
 function keys(task: KeysTask): KeysResult {
-  return read(() => {
-    const result: KeysResult = { keys: [], values: task.filters.map(() => []), present: task.filters.map(() => false) }
+  const rowKeys: string[] = []
+  const values: string[][] = task.filters.map(() => [])
+  const present = task.filters.map(() => false)
+  read(() => {
     const rows = db.prepare('SELECT row_key, data FROM api_row WHERE api_id = ? AND generation = ? ORDER BY row_key')
       .iterate(task.apiId, task.generation) as Iterable<{ row_key: string; data: string }>
     for (const row of rows) {
       const data = parse(row.data) as JsonObject
-      result.keys.push(row.row_key)
+      rowKeys.push(row.row_key)
       task.filters.forEach((filter, index) => {
         const has = Object.hasOwn(data, filter.name)
-        if (has) result.present[index] = true
-        result.values[index].push(filterKey(has ? data[filter.name] : undefined, filter.field))
+        if (has) present[index] = true
+        values[index].push(filterKey(has ? data[filter.name] : undefined, filter.field))
       })
     }
-    return result
   })
+  const encoder = new TextEncoder()
+  const entries = values.map(column => {
+    // Row keys are in order already, so a stable sort by value gives (value, row key) order.
+    const order = Array.from(column.keys()).sort((a, b) => column[a] < column[b] ? -1 : column[a] > column[b] ? 1 : 0)
+    return encoder.encode(order.map(index => `${column[index]}\u0000${rowKeys[index]}\n`).join(''))
+  })
+  return { rows: rowKeys.length, entries, present }
 }
 
 function list(task: ListTask): ListResult {
@@ -197,7 +209,8 @@ parentPort!.on('message', (task: RowTask) => {
       const result = open(task)
       parentPort!.postMessage({ result }, result.chunks.map(chunk => chunk.buffer as ArrayBuffer))
     } else if (task.kind === 'keys') {
-      parentPort!.postMessage({ result: keys(task) })
+      const result = keys(task)
+      parentPort!.postMessage({ result }, result.entries.map(entries => entries.buffer as ArrayBuffer))
     } else {
       parentPort!.postMessage({ result: list(task) })
     }
