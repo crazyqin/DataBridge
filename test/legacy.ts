@@ -1,12 +1,20 @@
 import type { DatabaseSync } from 'node:sqlite'
 
+/** Undoes the migrations of 2.4.0 (22 onwards), leaving the 2.3.1 schema (version 21); user_version is left to the caller. */
+export function undoV24(db: DatabaseSync) {
+  db.exec(`
+    ALTER TABLE sync_log DROP COLUMN stats;
+  `)
+}
+
 /**
- * Turns a current database back into the v1.10.0 schema (version 13), undoing migrations 14 to 21 and keeping the default tenant's data.
+ * Turns a current database back into the v1.10.0 schema (version 13), undoing migrations 14 to 21 and later and keeping the default tenant's data.
  * Upgrade tests call it before removing the artifacts of earlier migrations and lowering user_version.
  */
 export function undoTenants(db: DatabaseSync) {
   db.exec('PRAGMA foreign_keys = OFF')
   try {
+    undoV24(db)
     db.exec(`
       DROP TABLE user_tour;
       DROP TABLE api_sequence; ALTER TABLE api DROP COLUMN row_key_fields;

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { undoV24 } from './legacy.ts'
 import { Apis } from '../server/apis.ts'
 import { createApp } from '../server/app.ts'
 import { Auth } from '../server/auth.ts'
@@ -79,8 +80,8 @@ test('accounts that exist when upgrading are not shown the welcome', async () =>
     first.exec("INSERT INTO tenant (code, name, created_at, updated_at) VALUES ('sales', '销售部', 'now', 'now')")
     await auth.createUser({ username: 'zhangsan', password: 'zhangsan-password' })
     first.exec("INSERT INTO tenant_member (tenant_id, username, role, created_at) SELECT id, 'zhangsan', 'ADMIN', 'now' FROM tenant WHERE code = 'sales'")
-    const version = Number((first.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
-    first.exec(`DROP TABLE user_tour; PRAGMA user_version = ${version - 1}`)
+    undoV24(first)
+    first.exec('DROP TABLE user_tour; PRAGMA user_version = 20')
     first.close()
     const upgraded = openDb(config.dbFile)
     const rows = upgraded.prepare('SELECT t.code, u.username, u.status FROM user_tour u JOIN tenant t ON t.id = u.tenant_id ORDER BY t.code, u.username').all()

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { undoV24 } from './legacy.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { Apis } from '../server/apis.ts'
 import { createApp } from '../server/app.ts'
@@ -67,6 +68,7 @@ test('the ID of a deleted API is never given to a new one, also for IDs only the
     const snapshot = f.apis.save(DEFAULT_TENANT, undefined, { ...manual('/open/snapshot'), mode: 'SNAPSHOT', fields: [], keyFields: ['code', 'region'],
       datasourceId: f.sources.save(DEFAULT_TENANT, undefined, { name: 'pg', host: 'localhost', database: 'x', username: 'x', password: 'x' }).id,
       sql: 'SELECT 1 AS code, 2 AS region', cron: '0 0 1 * * *' })
+    undoV24(f.db)
     f.db.exec(`DROP TABLE user_tour; ALTER TABLE api DROP COLUMN row_key_fields; DROP TABLE api_sequence; PRAGMA user_version = 19;
       INSERT INTO request_log (tenant_id, request_id, at, api_id, mode, elapsed_ms, row_count, ok) VALUES (1, 'deleted', '2026-01-01T00:00:00Z', 500, 'MANUAL', 1, 0, 1)`)
     await f.reopen()
