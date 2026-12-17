@@ -9,11 +9,16 @@ import { Logs } from './logs.ts'
 import { Sources } from './sources.ts'
 import { Exports } from './exports.ts'
 import { Audit } from './audit.ts'
+import { LogMaintenance, LogSettings } from './retention.ts'
 
 process.umask(0o077) // the data directory holds keys and password hashes
 const config = loadConfig()
 const db = openDb(config.dbFile)
 const checkpointer = new Checkpointer(db, config.dbFile)
+// Before the first account is created: a database without accounts or calls is a new installation (see LogSettings).
+const logSettings = new LogSettings(db)
+logSettings.ensure(config)
+const maintenance = new LogMaintenance(db, logSettings)
 const auth = new Auth(db, config)
 const sources = new Sources(db, config)
 const apis = new Apis(db, sources, config)
@@ -27,18 +32,16 @@ if (passwordFile) console.log(`Initial admin password for "${config.adminUsernam
 apis.startSchedules()
 apis.directory.start()
 
+// Records past their retention go hourly, in small batches (see LogMaintenance); compression a restart interrupted resumes.
 const housekeeping = setInterval(() => {
-  logs.prune(config.logRetentionDays)
-  apis.pruneSyncHistory(config.logRetentionDays)
-  audit.prune(config.auditRetentionDays)
+  void maintenance.cleanup('SCHEDULED')
   auth.prune()
 }, 60 * 60 * 1000)
 housekeeping.unref()
-logs.prune(config.logRetentionDays)
-apis.pruneSyncHistory(config.logRetentionDays)
-audit.prune(config.auditRetentionDays)
+void maintenance.cleanup('SCHEDULED')
+maintenance.resume()
 
-const app = createApp({ config, db, auth, sources, apis, logs, audit, exports })
+const app = createApp({ config, db, auth, sources, apis, logs, audit, exports, logSettings, maintenance, checkpointer })
 const server = serve({ fetch: app.fetch, port: config.port }, info => {
   console.log(`DataBridge listening on port ${info.port} (time zone ${config.timezone})`)
 })
@@ -52,7 +55,7 @@ async function shutdown() {
   await new Promise(resolve => server.close(resolve))
   clearTimeout(grace)
   // Each step runs even if an earlier one fails, so the database is always closed.
-  for (const step of [() => exports.close(), () => apis.close(), () => sources.closeAll(), () => checkpointer.stop(), () => db.close()]) {
+  for (const step of [() => exports.close(), () => apis.close(), () => maintenance.close(), () => sources.closeAll(), () => checkpointer.stop(), () => db.close()]) {
     try {
       await step()
     } catch (error) {

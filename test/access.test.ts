@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { storedDetails } from './details.ts'
 import { test } from 'node:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -157,7 +158,7 @@ test('Studio action policies share authorization and do not log task bodies', as
       assert.equal(res.status, path === 'feedback' ? 200 : 403)
     }
     assert.equal(forwarded, 1)
-    const details = JSON.stringify(f.db.prepare('SELECT detail FROM request_detail_log').all())
+    const details = JSON.stringify(storedDetails(f.db, 'request_detail_log'))
     assert.match(details, /authorization/); assert.doesNotMatch(details, /synthetic-private-task|synthetic-token/)
   } finally { await f.close() }
 })

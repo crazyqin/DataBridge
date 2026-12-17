@@ -9,6 +9,7 @@ import { archiveFiles } from './export-archive.ts'
 import { parse, stringify } from './json.ts'
 import { logTraceFor } from './auth-diagnostics.ts'
 import { LEGACY_OWNER, withOwner } from './logs.ts'
+import { decodeDetail, encodeDetail } from './log-codec.ts'
 
 /** tenantId null exports everything; a number exports only that tenant's own data. */
 interface Input { dbFile: string; directory: string; secretKey: Uint8Array; timezone: string; logRetentionDays: number; filename: string; tenantId: number | null }
@@ -24,6 +25,17 @@ function value(item: SQLOutputValue): unknown {
   if (item instanceof Uint8Array) return { encoding: 'base64', data: Buffer.from(item).toString('base64') }
   return item
 }
+/** A detail as JSON text; one that cannot be read back is exported as the reason, not failing the export. */
+function detailText(value: unknown): unknown {
+  if (value === null) return null
+  const stored = typeof value === 'object' && 'data' in (value as object) ? Buffer.from((value as { data: string }).data, 'base64') : value
+  try {
+    return decodeDetail(stored as string | Uint8Array)
+  } catch (error) {
+    return { unreadable: (error as Error).message }
+  }
+}
+
 function* rows(db: DatabaseSync, sql: string): Generator<Record<string, unknown>> {
   const statement = db.prepare(sql)
   statement.setReadBigInts(true)
@@ -87,6 +99,9 @@ const BY_PARENT: Record<string, string> = {
   sql_database_limit: '0',
   // The platform's API ID counter would tell how many APIs exist.
   api_sequence: '0',
+  // Platform retention settings and background jobs over all tenants' logs.
+  log_setting: '0',
+  background_job: '0',
 }
 
 /**
@@ -110,10 +125,10 @@ function keepTenant(file: string, tenantId: number) {
     // (and with them the shared service's connection, which older logs need for their owner) are deleted.
     const update = db.prepare('UPDATE request_auth_log SET detail = ? WHERE log_id = ?')
     for (const row of db.prepare(`SELECT a.log_id AS id, a.detail, ${LEGACY_OWNER} AS legacyOwner FROM request_auth_log a
-      JOIN request_log l ON l.id = a.log_id WHERE l.tenant_id = ?`).all(tenantId) as { id: number; detail: string; legacyOwner: number | null }[]) {
+      JOIN request_log l ON l.id = a.log_id WHERE l.tenant_id = ?`).all(tenantId) as { id: number; detail: string | Uint8Array; legacyOwner: number | null }[]) {
       const trace = withOwner(row.detail, row.legacyOwner)
       const visible = logTraceFor(trace, { tenantId, role: 'ADMIN', platformAdmin: false })
-      if (visible !== trace) update.run(stringify(visible), row.id)
+      if (visible !== trace) update.run(encodeDetail(stringify(visible)), row.id)
     }
     db.prepare('DELETE FROM tenant WHERE id != ?').run(tenantId)
     // NULL tenants (unmatched calls, platform records) are not this tenant's either.
@@ -165,7 +180,10 @@ async function main() {
       const primaryKey = (table.columns as { name: string; pk: number }[]).filter(column => column.pk > 0)
         .sort((a, b) => a.pk - b.pk).map(column => quote(column.name)).join(', ')
       const order = /\bWITHOUT\s+ROWID\b/i.test(table.sql) ? primaryKey : 'rowid'
-      counts[table.name] = await writeRows(`tables/${table.name}.jsonl`, rows(db, `SELECT * FROM ${quote(table.name)} ORDER BY ${order}`))
+      // Details may be stored compressed (log-codec.ts); the tables hold them as the JSON text they were before.
+      const items = rows(db, `SELECT * FROM ${quote(table.name)} ORDER BY ${order}`)
+      counts[table.name] = await writeRows(`tables/${table.name}.jsonl`, table.name === 'request_detail_log' || table.name === 'request_auth_log'
+        ? (function* () { for (const row of items) yield { ...row, detail: detailText(row.detail) } })() : items)
     }
     progress('configuration', '正在导出可读配置与业务数据')
     function* decoded(table: string, jsonFields: string[], encryptedFields: string[], sql = `SELECT * FROM ${quote(table)} ORDER BY rowid`) {
@@ -189,8 +207,9 @@ async function main() {
       for (const row of rows(db, `SELECT l.*, a.name AS api_name_current, d.detail AS request, e.detail AS external_auth
         FROM request_log l LEFT JOIN api a ON a.id = l.api_id LEFT JOIN request_detail_log d ON d.log_id = l.id
         LEFT JOIN request_auth_log e ON e.log_id = l.id ORDER BY l.id`)) {
-        row.request = row.request === null ? null : parse(String(row.request))
-        row.external_auth = row.external_auth === null ? null : parse(String(row.external_auth))
+        const request = detailText(row.request), auth = detailText(row.external_auth)
+        row.request = typeof request === 'string' ? parse(request) : request
+        row.external_auth = typeof auth === 'string' ? parse(auth) : auth
         yield row
       }
     }
@@ -219,6 +238,8 @@ async function main() {
     await writeRows('analysis/sync_history.csv', rows(db, 'SELECT * FROM sync_log ORDER BY id'),
       ['id', 'api_id', 'started_at', 'finished_at', 'trigger', 'status', 'row_count', 'error'])
     const tenant = input.tenantId === null ? undefined : db.prepare('SELECT code, name FROM tenant WHERE id = ?').get(input.tenantId) as { code: string; name: string }
+    const retention = db.prepare('SELECT request_days AS days FROM log_setting WHERE id = 1').get() as { days: number } | undefined
+    const retentionDays = retention?.days ?? input.logRetentionDays
     await write('README.txt', (tenant
       ? `DataBridge 租户数据导出（格式版本 1）\n租户：${tenant.name}（${tenant.code}）\n快照时间：${snapshotAt}\n\n` +
         '导出范围\n只包含本租户自己的数据：接口、数据、项目、数据源、连接、调用密钥、人员目录、成员、调用日志和操作记录。\n' +
@@ -226,7 +247,7 @@ async function main() {
         '账号只包含本租户成员，不含密码哈希；未匹配任何接口的调用和平台级操作记录不在其中。不包含平台加密密钥，raw/databridge.sqlite 中的加密字段无法解密，解密后的本租户配置见 configuration/。\n\n' +
         '导出内容\n- raw/databridge.sqlite：筛选为本租户数据后的 SQLite 一致性快照。\n'
       : `DataBridge 完整原始导出（格式版本 1）\n快照时间：${snapshotAt}\n\n` +
-        '导出内容\n- raw/databridge.sqlite：完整 SQLite 一致性快照，包含全部表、索引、触发器和原始字段。\n' +
+        '导出内容\n- raw/databridge.sqlite：完整 SQLite 一致性快照，包含全部表、索引、触发器和原始字段。其中 request_detail_log 和 request_auth_log 的 detail 可能是压缩格式（BLOB：首字节 0x01、4 字节小端原文长度、raw DEFLATE 数据），tables/ 与 analysis/ 中已还原为 JSON 文本。\n' +
         '- raw/secret.key：该快照使用的加密密钥；configuration/ 下已提供解密后的完整连接、数据源和接口配置。\n') +
       '- tables/*.jsonl：所有业务表逐行导出，字段名与原数据库一致；JSON 文本字段保留原始字符串。\n' +
       '- schema.json：各表建表语句、字段类型、主键和外键。\n' +
@@ -237,7 +258,7 @@ async function main() {
       '- manifest.json：软件与导出格式版本、时间、记录数量、每个文件的 SHA-256。\n\n' +
       '范围与解释\n所有内容不脱敏，包括凭据、内部地址、SQL 和业务原始值。导出不是当前页面的一页，也不应用日志列表筛选。\n' +
       '范围限于 DataBridge 当前已保存的数据；不连接外部数据库执行查询，不抓取外部服务的数据、服务器控制台日志、源码或环境变量。\n' +
-      `日志保留配置为 ${input.logRetentionDays} 天；已清理的记录无法补回。响应预览此前被截断、脱敏或未保存的部分（例如完整 SSE 流）无法恢复，原有 truncated/redacted/note 标记保留。\n` +
+      `调用日志保留配置为 ${retentionDays} 天，请求响应详情和身份验证详情可能保留更短（见平台「日志与存储设置」）；已清理的记录无法补回。响应预览此前被截断、脱敏或未保存的部分（例如完整 SSE 流）无法恢复，原有 truncated/redacted/note 标记保留。\n` +
       '管理员密码和调用 API Key 原值从未保存，导出只有其哈希（租户导出不含密码哈希）；公开密钥前缀不能用于恢复完整 Key。\n' +
       'api_id 可以为空或指向已删除的接口。api_name_current 表示导出时名称；调用时接口快照在 requests.jsonl 的 request.api 中。ok=1/0 表示调用成功/失败，包括 SSE 流内结果，不能仅用 HTTP 状态替代。\n' +
       'JSONL 一行一个对象，使用支持大整数和精确小数的读取器；CSV 导入 Excel 时将标识符设为文本以保留前导零。\n\n' +
@@ -250,7 +271,7 @@ async function main() {
     const manifest = { format: tenant ? 'databridge-tenant-export' : 'databridge-full-export', formatVersion: 1, appVersion: app.version,
       ...(tenant ? { tenant: { id: input.tenantId, ...tenant } } : {}),
       snapshotAt, generatedAt: new Date().toISOString(), schemaVersion: db.prepare('PRAGMA user_version').get()!.user_version,
-      redacted: false, timezone: input.timezone, logRetentionDays: input.logRetentionDays,
+      redacted: false, timezone: input.timezone, logRetentionDays: retentionDays,
       scope: tenant ? 'the tenant\'s own persisted data' : 'all persisted DataBridge data', tableCounts: counts, files }
     await writeFile(join(input.directory, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 })
   } finally { db.close() }

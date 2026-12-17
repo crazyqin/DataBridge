@@ -474,6 +474,37 @@ const MIGRATIONS: Migration[] = [
         AND NOT EXISTS (SELECT 1 FROM api_row r WHERE r.api_id = a.id AND r.generation = a.row_generation);
     CREATE TABLE api_removal (api_id INTEGER PRIMARY KEY REFERENCES api(id) ON DELETE CASCADE, started_at TEXT NOT NULL);`,
   },
+  // 2.4.0: call details may be stored compressed (see log-codec.ts), so the API name a call was made under is kept with
+  // the call itself for the log list. Details can be kept for less time than calls: request_expired and auth_expired
+  // mark calls whose details went that way, to tell them from calls that never had any. log_setting holds how long each
+  // kind of record is kept (filled in at start, see LogSettings); background_job the state of resumable jobs.
+  `ALTER TABLE request_log ADD COLUMN api_name TEXT;
+  ALTER TABLE request_log ADD COLUMN request_expired INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE request_log ADD COLUMN auth_expired INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE log_setting (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    request_days INTEGER NOT NULL,
+    success_detail_days INTEGER NOT NULL,
+    failure_detail_days INTEGER NOT NULL,
+    auth_detail_days INTEGER NOT NULL,
+    sync_days INTEGER NOT NULL,
+    audit_days INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT
+  );
+  CREATE TABLE background_job (
+    name TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    cursor INTEGER NOT NULL DEFAULT 0,
+    processed INTEGER NOT NULL DEFAULT 0,
+    bytes_before INTEGER NOT NULL DEFAULT 0,
+    bytes_after INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT,
+    updated_at TEXT,
+    finished_at TEXT,
+    error TEXT,
+    result TEXT
+  );`,
 ]
 
 /**

@@ -259,13 +259,6 @@ export class Apis {
     }
   }
 
-  pruneSyncHistory(retentionDays: number) {
-    const cutoff = new Date(Date.now() - retentionDays * 86_400_000).toISOString()
-    this.db.prepare("DELETE FROM sync_log WHERE started_at < ? AND status != 'RUNNING'").run(cutoff)
-    // A pending candidate waits for an administrator's decision however old it is.
-    this.db.prepare("DELETE FROM directory_sync WHERE started_at < ? AND status NOT IN ('RUNNING', 'PENDING')").run(cutoff)
-  }
-
   /** Validates a submitted configuration; the result is what gets stored. */
   validate(tenantId: number, input: JsonObject) {
     const mode = choice(input, 'mode', '数据模式', MODES)

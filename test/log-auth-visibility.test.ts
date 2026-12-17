@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { storedDetails } from './details.ts'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { gunzipSync } from 'node:zlib'
@@ -84,7 +85,7 @@ test('identity service details in call logs follow who owned the service when th
     const logIds = Object.fromEntries(f.logs.list({ tenantId: sales.id, unrouted: false }, {}).items.map(item => [item.apiId === viaShared.id ? 'shared' : 'own', item.id]))
 
     // Stored: both with details and the owner at the time; the shared one with every secret redacted.
-    const stored = (id: number) => f.db.prepare('SELECT detail FROM request_auth_log WHERE log_id = ?').get(id) as { detail: string }
+    const stored = (id: number) => ({ detail: storedDetails(f.db, 'request_auth_log', id)[0] })
     const sharedRow = stored(logIds.shared).detail, ownRow = stored(logIds.own).detail
     assert.deepEqual([JSON.parse(sharedRow).ownerTenantId, JSON.parse(sharedRow).connectionId], [DEFAULT_TENANT, shared.id])
     assert.deepEqual([JSON.parse(ownRow).ownerTenantId, JSON.parse(ownRow).connectionId], [sales.id, own.id])

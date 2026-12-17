@@ -80,7 +80,14 @@ export interface CallRequestTrace {
 /** PostgreSQL's report on a statement an SQL API refused to run. */
 export interface SqlFailure { sqlstate: string; message: string; detail: string | null; hint: string | null; position: number | null }
 
-export interface CallDetails { request: CallRequestTrace | null; externalAuth: ExternalAuthTrace | null }
+/**
+ * A call's details. requestExpired/authExpired: removed by the retention settings; requestError/externalAuthError: the
+ * stored details could not be read back. Otherwise a null part was never recorded (or is withheld, see the trace).
+ */
+export interface CallDetails {
+  request: CallRequestTrace | null; externalAuth: ExternalAuthTrace | null
+  requestExpired?: boolean; authExpired?: boolean; requestError?: string | null; externalAuthError?: string | null
+}
 
 export class RequestError extends Error {
   readonly authorization?: AccessDecision

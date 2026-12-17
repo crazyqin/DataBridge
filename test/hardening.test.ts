@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { LogMaintenance, LogSettings } from '../server/retention.ts'
 import { test } from 'node:test'
 import { Apis } from '../server/apis.ts'
 import { Auth } from '../server/auth.ts'
@@ -73,7 +74,7 @@ test('directory sync history is pruned with the log retention but pending candid
       VALUES (?, 'MANUAL', ?, 1, 1, 0)`)
     const old = '2020-01-01T00:00:00.000Z', recent = new Date().toISOString()
     for (const [at, state] of [[old, 'SUCCESS'], [old, 'FAILED'], [old, 'PENDING'], [recent, 'SUCCESS']]) insert.run(at, state)
-    f.apis.pruneSyncHistory(30)
+    await new LogMaintenance(f.db, (s => (s.ensure({ logRetentionDays: 30, auditRetentionDays: 365 } as never), s))(new LogSettings(f.db))).cleanup('MANUAL')
     const left = f.db.prepare('SELECT started_at AS at, status FROM directory_sync ORDER BY id').all()
     assert.deepEqual(left.map(row => ({ ...row })), [{ at: old, status: 'PENDING' }, { at: recent, status: 'SUCCESS' }])
   } finally { await f.close() }

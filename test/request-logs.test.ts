@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { LogMaintenance, LogSettings } from '../server/retention.ts'
+import { storedDetails } from './details.ts'
 import { test } from 'node:test'
 import { Apis } from '../server/apis.ts'
 import { createApp } from '../server/app.ts'
@@ -252,7 +254,7 @@ test('GET, POST, rejected authorization and invalid parameters retain request de
     assert.match(last().bodyNote!, /未匹配/)
     assert.equal(JSON.parse(last().responseBody!).code, 40401)
     assert.equal(f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].apiId, null)
-    const stored = JSON.stringify(f.db.prepare('SELECT detail FROM request_detail_log').all())
+    const stored = JSON.stringify(storedDetails(f.db, 'request_detail_log'))
     // Body values stay as sent; only the X-API-Key header itself is masked.
     assert.match(stored, /"alias.*invalid-synthetic-key/)
     assert.doesNotMatch(stored, /x-api-key[^,]*invalid-synthetic-key/)
@@ -283,7 +285,7 @@ test('call details require admin access, remain readable after API deletion and 
     assert.equal(detail.url, 'http://localhost/open/request-logs?q=admin-only-query')
     assert.equal((await f.app.request('/admin/logs/9999/details', { headers })).status, 404)
     f.db.prepare('UPDATE request_log SET at = ?').run('2000-01-01T00:00:00.000Z')
-    f.logs.prune(30)
+    await new LogMaintenance(f.db, (s => (s.ensure({ logRetentionDays: 30, auditRetentionDays: 365 } as never), s))(new LogSettings(f.db))).cleanup('MANUAL')
     assert.equal(f.db.prepare('SELECT count(*) AS n FROM request_detail_log').get()!.n, 0)
     assert.equal((await f.app.request(path, { headers })).status, 404)
   } finally { await f.close() }

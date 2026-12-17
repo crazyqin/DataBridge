@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { LogMaintenance, LogSettings } from '../server/retention.ts'
+import { storedDetails } from './details.ts'
 import { test } from 'node:test'
 import { Apis } from '../server/apis.ts'
 import { createApp } from '../server/app.ts'
@@ -202,8 +204,8 @@ test('admin identity tests and persisted call details are available without expo
       assert.equal(combined.body.externalAuth.response.status, 500)
       assert.equal(JSON.parse(combined.body.request.headers)['x-access-token'], '[REDACTED]')
       assert.match(combined.body.externalAuth.response.body, /upstream failure details/)
-      const stored = JSON.stringify(f.db.prepare('SELECT detail FROM request_auth_log').all()) +
-        JSON.stringify(f.db.prepare('SELECT detail FROM request_detail_log').all())
+      const stored = JSON.stringify(storedDetails(f.db, 'request_auth_log')) +
+        JSON.stringify(storedDetails(f.db, 'request_detail_log'))
       assert.doesNotMatch(stored, /private-user-token|private-rotated-token/)
     })
     await t.test('numeric credentials do not mask matching digits or numeric fields in persisted identity details', async () => {
@@ -266,9 +268,9 @@ test('admin identity tests and persisted call details are available without expo
       assert.equal(result.body.externalAuthTrace.response.status, 500)
       query.mock.restore()
     })
-    await t.test('stored details share the parent log retention policy', () => {
+    await t.test('stored details share the parent log retention policy', async () => {
       f.db.prepare('UPDATE request_log SET at = ?').run('2000-01-01T00:00:00.000Z')
-      logs.prune(30)
+      await new LogMaintenance(f.db, (s => (s.ensure({ logRetentionDays: 30, auditRetentionDays: 365 } as never), s))(new LogSettings(f.db))).cleanup('MANUAL')
       assert.equal(f.db.prepare('SELECT count(*) AS count FROM request_auth_log').get()!.count, 0)
     })
   } finally {

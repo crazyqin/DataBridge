@@ -3,6 +3,11 @@ import type { DatabaseSync } from 'node:sqlite'
 /** Undoes the migrations of 2.4.0 (22 onwards), leaving the 2.3.1 schema (version 21); user_version is left to the caller. */
 export function undoV24(db: DatabaseSync) {
   db.exec(`
+    DROP TABLE background_job;
+    DROP TABLE log_setting;
+    ALTER TABLE request_log DROP COLUMN api_name;
+    ALTER TABLE request_log DROP COLUMN request_expired;
+    ALTER TABLE request_log DROP COLUMN auth_expired;
     DROP TABLE api_removal;
     CREATE TABLE api_row_filter_v23 (
       api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE, generation INTEGER NOT NULL, name TEXT NOT NULL,

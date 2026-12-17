@@ -4,7 +4,7 @@ import { formatTime, MODE_LABELS, request, type Api, type CallDetails, type Call
 import ExternalAuthTrace from './ExternalAuthTrace.vue'
 import UiIcon from '../components/UiIcon.vue'
 
-interface LogItem { id: number; requestId: string; at: string; apiId: number | null; apiName: string | null; mode: string | null; elapsedMs: number; rowCount: number; ok: boolean; error: string | null; hasExternalAuth: boolean; hasRequest: boolean; method: string | null; path: string | null; status: number | null }
+interface LogItem { id: number; requestId: string; at: string; apiId: number | null; apiName: string | null; mode: string | null; elapsedMs: number; rowCount: number; ok: boolean; error: string | null; hasExternalAuth: boolean; hasRequest: boolean; requestExpired?: boolean; authExpired?: boolean; method: string | null; path: string | null; status: number | null }
 
 const props = defineProps<{ failedWindow?: LogWindow }>()
 const apis = ref<Api[]>([])
@@ -103,6 +103,7 @@ onMounted(async () => {
       <el-table-column prop="requestId" label="Request ID" min-width="150" show-overflow-tooltip />
       <el-table-column label="调用详情" width="110" fixed="right"><template #default="{ row }">
         <el-button link type="primary" :loading="loadingDetail === row.id" @click="inspect(row)">查看详情</el-button>
+        <div v-if="row.requestExpired && !row.hasRequest" class="muted">详情已过期</div>
       </template></el-table-column>
     </el-table>
     <div v-if="nextBefore" style="text-align: center; margin-top: 12px"><el-button :loading="loading" @click="load(true)">加载更多</el-button></div>
@@ -173,7 +174,9 @@ onMounted(async () => {
             </el-collapse-item></el-collapse>
             <p class="muted">请求地址、参数、Header 和正文各保留最多 8 KiB 的预览。SSE 流内失败时 HTTP 状态仍可能为 200，请结合调用结果和结束状态判断。</p>
           </template>
-          <el-empty v-else description="旧日志未记录请求参数，升级后的新调用会显示在这里" />
+          <el-alert v-else-if="detail.requestError" type="error" :closable="false" show-icon :title="`${detail.requestError}，只影响这一条日志的详情`" />
+          <el-empty v-else-if="detail.requestExpired" description="详情已超过保留期限，已按「日志与存储」设置删除；调用记录本身仍然保留" />
+          <el-empty v-else description="这次调用没有记录请求详情（旧日志或未匹配接口的调用不记录）" />
         </el-tab-pane>
         <el-tab-pane v-if="detail.request?.sql" label="SQL" name="sql">
           <h4>执行的 SQL</h4>
@@ -195,6 +198,8 @@ onMounted(async () => {
         <el-tab-pane label="权限检查" name="authorization"><template v-if="detail.request?.authorization"><el-alert :type="detail.request.authorization.allowed ? 'success' : 'warning'" :title="detail.request.authorization.reason" :closable="false" /><dl class="call-facts"><div><dt>工号</dt><dd>{{ detail.request.authorization.staffNo || '—' }}</dd></div><div><dt>命中规则</dt><dd>{{ detail.request.authorization.rule || '—' }}</dd></div><div><dt>目录版本</dt><dd>{{ detail.request.authorization.directoryVersion }}</dd></div><div><dt>授权配置版本</dt><dd>{{ detail.request.authorization.policyVersion ?? '—' }}</dd></div></dl></template><el-empty v-else description="本次调用没有人员授权详情" /></el-tab-pane>
         <el-tab-pane label="身份验证" name="auth">
           <ExternalAuthTrace v-if="detail.externalAuth" :trace="detail.externalAuth" />
+          <el-alert v-else-if="detail.externalAuthError" type="error" :closable="false" show-icon :title="`${detail.externalAuthError}，只影响这一条日志的详情`" />
+          <el-empty v-else-if="detail.authExpired" description="身份验证详情已超过保留期限，已按「日志与存储」设置删除" />
           <el-empty v-else description="本次调用没有外部身份验证详情" />
         </el-tab-pane>
       </el-tabs>

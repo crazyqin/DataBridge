@@ -32,19 +32,24 @@ import { DEFAULT_TENANT, type Scope } from './tenants.ts'
 import { TenantSlots } from './slots.ts'
 import { openApi } from './openapi.ts'
 import { Tours } from './tours.ts'
+import { LogMaintenance, LogSettings } from './retention.ts'
+import type { Checkpointer } from './checkpoint.ts'
 
 type Env = { Variables: { requestId: string; user: string; scope: Scope | undefined; externalAuthTrace: ExternalAuthTrace | undefined;
   authorization: AccessDecision | undefined; audit: { action: string; target: string | null } | null | undefined;
   callDiagnostic: ReturnType<typeof callDiagnostics> | undefined; completeCall: ((response: Response) => void) | undefined } }
 type Ctx = Context<Env>
 
-export interface Services { config: Config; db: Db; auth: Auth; sources: Sources; apis: Apis; logs: Logs; audit?: Audit; exports?: Exports }
+export interface Services {
+  config: Config; db: Db; auth: Auth; sources: Sources; apis: Apis; logs: Logs; audit?: Audit; exports?: Exports
+  logSettings?: LogSettings; maintenance?: LogMaintenance; checkpointer?: Checkpointer
+}
 
 const COOKIE = 'databridge_session'
 /** Names the tenant an /admin request acts in by its code; without it, the default tenant. Open calls never need it. */
 export const TENANT_HEADER = 'X-DataBridge-Tenant'
 /** Admin routes outside any tenant. */
-const PLATFORM_ROUTE = /^\/admin\/(password|users|tenants|exports|sql-settings)(\/|$)/
+const PLATFORM_ROUTE = /^\/admin\/(password|users|tenants|exports|sql-settings|log-settings|monitor|backups)(\/|$)/
 
 function send(c: Ctx, data: unknown, status = 200, forBrowser = false) {
   const text = forBrowser ? stringifyForBrowser(data) : stringify(data)
@@ -111,7 +116,11 @@ function withDetail(error: unknown): never {
   throw error
 }
 
-export function createApp({ config, db, auth, sources, apis, logs, audit = new Audit(db), exports = new Exports(config) }: Services) {
+export function createApp({ config, db, auth, sources, apis, logs, audit = new Audit(db), exports = new Exports(config), ...services }: Services) {
+  const logSettings = services.logSettings ?? new LogSettings(db)
+  logSettings.ensure(config)
+  const maintenance = services.maintenance ?? new LogMaintenance(db, logSettings)
+  const checkpointer = services.checkpointer
   const app = new Hono<Env>()
   const tenants = apis.tenants
   // Each tenant has its own share of realtime queries, identity verifications and Xingchen forwards: its own limit,
@@ -354,6 +363,27 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     sql.settings.save(await readJson(c))
     sql.slots.pump()
     return admin(c, sql.settings.get(sql.slots.usage()))
+  })
+
+  // Retention of logs, details, sync history and operation records; cleanup and the compression of older details.
+  const logState = () => ({ settings: logSettings.get(), cleanup: maintenance.cleanupStatus(), compression: maintenance.compressionStatus() })
+  app.get('/admin/log-settings', platformAdmin, c => admin(c, logState()))
+  app.put('/admin/log-settings', audited('修改日志与存储设置'), platformAdmin, async c => {
+    logSettings.save(await readJson(c))
+    return admin(c, logState())
+  })
+  app.get('/admin/log-settings/preview', platformAdmin, c => admin(c, maintenance.preview()))
+  app.post('/admin/log-settings/cleanup', audited('立即清理日志'), platformAdmin, c => {
+    void maintenance.cleanup('MANUAL').catch(() => {})
+    return admin(c, logState(), 202)
+  })
+  app.post('/admin/log-settings/compression/start', audited('开始压缩历史日志详情'), platformAdmin, c => {
+    maintenance.startCompression()
+    return admin(c, logState(), 202)
+  })
+  app.post('/admin/log-settings/compression/pause', audited('暂停压缩历史日志详情'), platformAdmin, async c => {
+    await maintenance.pauseCompression()
+    return admin(c, logState())
   })
 
   // Complete exports hold every tenant's data and the encryption key; tenant exports hold one tenant's own data.
@@ -605,7 +635,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.get('/admin/logs/:id/details', c => {
     const detail = logs.detail(logView(c), id(c.req.param('id')))
     const reader = logReader(c)
-    return admin(c, { request: detail.request && reader.role !== 'ADMIN' ? withoutStatement(detail.request) : detail.request,
+    return admin(c, { ...detail, request: detail.request && reader.role !== 'ADMIN' ? withoutStatement(detail.request) : detail.request,
       externalAuth: detail.externalAuth && logTraceFor(detail.externalAuth, reader) })
   })
 

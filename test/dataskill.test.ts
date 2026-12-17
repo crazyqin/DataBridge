@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { storedDetails } from './details.ts'
 import { test } from 'node:test'
 import { decrypt, loadConfig } from '../server/config.ts'
 import { openDb } from '../server/db.ts'
@@ -93,7 +94,7 @@ test('DataSkill forwards verified staff, scopes status calls, and never stores t
     assert.throws(() => apis.connections.remove(DEFAULT_TENANT, connection.id), /DataSkill/)
     assert.throws(() => apis.connections.save(DEFAULT_TENANT, connection.id, { name: 'uap', kind: 'EXTERNAL_AUTH', version: 1,
       config: { ...settings, bindings: [] } }), /DataSkill/)
-    assert.doesNotMatch(JSON.stringify(db.prepare('SELECT detail FROM request_detail_log').all()), /sensitive SQL|personal-A|server-only-token|rotated-service-token|99999/)
+    assert.doesNotMatch(JSON.stringify(storedDetails(db, 'request_detail_log')), /sensitive SQL|personal-A|server-only-token|rotated-service-token|99999/)
     assert.equal((db.prepare('SELECT count(*) AS n FROM request_auth_log').get() as {n:number}).n, 0)
     const logText = JSON.stringify(logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}))
     assert.doesNotMatch(logText, /sensitive SQL|personal-A|server-only-token|rotated-service-token|99999/)

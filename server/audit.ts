@@ -79,8 +79,4 @@ export class Audit {
     }
   }
 
-  prune(retentionDays: number) {
-    const cutoff = new Date(Date.now() - retentionDays * 86_400_000).toISOString()
-    this.db.prepare('DELETE FROM audit_log WHERE at < ?').run(cutoff)
-  }
 }
