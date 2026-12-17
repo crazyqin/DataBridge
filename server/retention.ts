@@ -4,7 +4,8 @@ import { now, transaction, type Db } from './db.ts'
 import { bad, conflict } from './errors.ts'
 import { integer } from './input.ts'
 import type { JsonObject } from './json.ts'
-import { encodeDetailAsync } from './log-codec.ts'
+import { Worker } from 'node:worker_threads'
+import type { CompressedBatch } from './log-worker.ts'
 
 /** How long each kind of record is kept, in days. */
 export interface LogSettingValues {
@@ -104,9 +105,10 @@ const BATCH = 300
  *
  * - Cleanup removes calls, details, sync history and operation records past their retention, hourly and on request.
  *   Calls whose details it removes are marked, so the log can say they expired rather than that none were recorded.
- * - Compression rewrites details stored as text (all details from before 2.4.0) in compressed form. It runs only when
- *   a platform administrator starts it, can be paused and resumed, continues after a restart, and keeps count of the
- *   space before and after.
+ * - Compression rewrites details stored as text (all details from before 2.4.0) in compressed form. A worker with a
+ *   read-only connection reads and compresses them, since reading several MB from a busy disk can take seconds; the
+ *   main thread only writes the results. It runs only when a platform administrator starts it, can be paused and
+ *   resumed, continues after a restart, and keeps count of the space before and after.
  */
 export class LogMaintenance {
   private readonly db: Db
@@ -270,45 +272,53 @@ export class LogMaintenance {
   }
 
   private async compress() {
+    const worker = new Worker(new URL('./log-worker.ts', import.meta.url), { workerData: { dbFile: this.db.location()! } })
+    const failed = new Promise<never>((_, reject) => {
+      worker.once('error', reject)
+      worker.once('exit', () => reject(new Error('压缩线程意外退出')))
+    })
+    failed.catch(() => {})
+    const next = (after: number) => Promise.race([failed, new Promise<CompressedBatch>(resolve => {
+      worker.once('message', resolve)
+      worker.postMessage({ after, limit: BATCH })
+    })]).then(result => {
+      if ('error' in result) throw new Error(String((result as { error: string }).error))
+      return result
+    })
     const job = () => this.db.prepare("SELECT cursor FROM background_job WHERE name = 'compress'").get() as { cursor: number }
-    const ids = this.db.prepare('SELECT id FROM request_log WHERE id > ? ORDER BY id LIMIT ?')
-    const texts = (table: string) => this.db.prepare(`SELECT log_id AS id, detail FROM ${table} WHERE log_id > ? AND log_id <= ? AND typeof(detail) = 'text'`)
-    const tables = ['request_detail_log', 'request_auth_log'] as const
-    const read = Object.fromEntries(tables.map(table => [table, texts(table)]))
-    // The detail is replaced only if it is still the text that was compressed.
-    const replace = Object.fromEntries(tables.map(table => [table, this.db.prepare(`UPDATE ${table} SET detail = ? WHERE log_id = ? AND detail = ?`)]))
-    const name = this.db.prepare("UPDATE request_log SET api_name = json_extract(?, '$.api.name') WHERE id = ? AND api_name IS NULL")
+    // The detail is replaced only if it is still the text compressed: details are never changed, but they can go.
+    const replace = Object.fromEntries((['request_detail_log', 'request_auth_log'] as const).map(table => [table,
+      this.db.prepare(`UPDATE ${table} SET detail = ? WHERE log_id = ? AND typeof(detail) = 'text' AND octet_length(detail) = ?`)]))
+    const name = this.db.prepare('UPDATE request_log SET api_name = ? WHERE id = ? AND api_name IS NULL')
     const save = this.db.prepare(`UPDATE background_job SET cursor = ?, bytes_before = bytes_before + ?, bytes_after = bytes_after + ?, updated_at = ?
       WHERE name = 'compress'`)
-    for (;;) {
-      if (this.stopped || !this.db.isOpen) return
-      if (this.pauseRequested) {
-        this.db.prepare("UPDATE background_job SET status = 'PAUSED', updated_at = ? WHERE name = 'compress'").run(now())
-        return
-      }
-      const from = job().cursor
-      const batch = ids.all(from, BATCH) as { id: number }[]
-      if (!batch.length) break
-      const to = batch.at(-1)!.id
-      const work = tables.flatMap(table => (read[table].all(from, to) as { id: number; detail: string }[]).map(row => ({ table, ...row })))
-      // Compressed on the thread pool, off the main thread.
-      const packed = await Promise.all(work.map(row => encodeDetailAsync(row.detail)))
-      let before = 0, after = 0
-      transaction(this.db, () => {
-        work.forEach((row, index) => {
-          if (row.table === 'request_detail_log') name.run(row.detail, row.id)
-          const value = packed[index]
-          if (typeof value === 'string') return
-          if (replace[row.table].run(value, row.id, row.detail).changes) {
-            before += Buffer.byteLength(row.detail)
-            after += value.byteLength
+    try {
+      for (;;) {
+        if (this.stopped || !this.db.isOpen) return
+        if (this.pauseRequested) {
+          this.db.prepare("UPDATE background_job SET status = 'PAUSED', updated_at = ? WHERE name = 'compress'").run(now())
+          return
+        }
+        const batch = await next(job().cursor)
+        if (batch.last === null) break
+        let before = 0, after = 0
+        transaction(this.db, () => {
+          for (const item of batch.items) {
+            if (item.apiName !== null) name.run(item.apiName, item.id)
+            if (item.packed && replace[item.table].run(item.packed, item.id, item.bytes).changes) {
+              before += item.bytes
+              after += item.packed.byteLength
+            }
           }
+          save.run(batch.last, before, after, now())
         })
-        save.run(to, before, after, now())
-      })
-      await writePause(this.db)
+        await writePause(this.db)
+      }
+      this.db.prepare("UPDATE background_job SET status = 'DONE', finished_at = ?1, updated_at = ?1 WHERE name = 'compress'").run(now())
+    } finally {
+      worker.removeAllListeners('exit')
+      await worker.terminate()
     }
-    this.db.prepare("UPDATE background_job SET status = 'DONE', finished_at = ?1, updated_at = ?1 WHERE name = 'compress'").run(now())
   }
 
   async close() {

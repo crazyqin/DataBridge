@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { createReadStream } from 'node:fs'
+import { closeSync, createReadStream, fdatasyncSync, openSync } from 'node:fs'
 import { chmod, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { backup, DatabaseSync } from 'node:sqlite'
@@ -30,7 +30,17 @@ async function main() {
     source.exec('PRAGMA busy_timeout = 5000; BEGIN;')
     source.prepare('SELECT count(*) FROM sqlite_schema').get()
     snapshotAt = new Date().toISOString()
-    await backup(source, copy, { rate: 4096 })
+    // The copy is written to disk as it goes: left to the kernel, a gigabyte of unwritten pages makes it hold up every
+    // other writer, the service's commits included, while it catches up.
+    const flush = setInterval(() => {
+      try {
+        const fd = openSync(copy, 'r+')
+        try { fdatasyncSync(fd) } finally { closeSync(fd) }
+      } catch { /* not created yet */ }
+    }, 250)
+    try {
+      await backup(source, copy, { rate: 4096 })
+    } finally { clearInterval(flush) }
   } finally { source.close() }
   await chmod(copy, 0o600)
   progress('check')
