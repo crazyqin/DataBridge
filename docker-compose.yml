@@ -1,10 +1,10 @@
 services:
   databridge:
-    image: databridge:2.2.4
+    image: databridge:2.3.0
     build:
       context: .
       args:
-        DATABRIDGE_VERSION: 2.2.4
+        DATABRIDGE_VERSION: 2.3.0
         DATABRIDGE_BUILD_COMMIT: ${DATABRIDGE_BUILD_COMMIT:-unknown}
     platform: linux/amd64
     restart: unless-stopped
