@@ -1,7 +1,6 @@
 import { mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { Worker } from 'node:worker_threads'
 
 /** The oldest schema this release upgrades: DataBridge 1.10.0. Older databases go through 1.12.0 first. */
 const BASELINE_VERSION = 13
@@ -502,97 +501,6 @@ function backup(db: Db, file: string, version: number) {
   const newestPerVersion = new Map(backups.map(name => [name.match(/schema(\d+)\.db$/)![1], name]))
   const keep = new Set([...backups.slice(-BACKUPS_KEPT), ...newestPerVersion.values()])
   for (const name of backups.filter(name => !keep.has(name))) rmSync(join(directory, name), { force: true })
-}
-
-const checkpointers = new WeakMap<Db, Checkpointer>()
-
-/**
- * Checkpoints the write-ahead log on a thread of its own. SQLite otherwise does it in the commit that takes the log
- * past 1000 pages, on the main thread: copying 4 MB back into the database and syncing it held every request up for
- * hundreds of milliseconds, and through a large snapshot sync, which commits every few milliseconds, for minutes.
- * The log starts over only at a commit that finds all of it copied, which a write that never pauses would not leave
- * time for: a sync of 200,000 rows grew it by a gigabyte. So a large write keeps pace with the copying (see writePause).
- */
-export class Checkpointer {
-  /** How often an idle log is checked for new writes; a pass that copied something is followed by the next at once. */
-  private static readonly INTERVAL_MS = 250
-  /** Pages in the log above which a large write waits until all are copied, so that the log starts over: 16 MiB. */
-  private static readonly LOG_LIMIT = 4096
-  private readonly db: Db
-  private readonly worker: Worker
-  private readonly exited: Promise<unknown>
-  /** The latest pass: the log's length, the pages it found waiting, and whether a reader held some back. */
-  private last = { log: 0, pending: 0, held: false }
-  /** Passes reported, and the one after which a large write last went ahead. */
-  private passes = 0
-  private paced = 0
-  private waiting: (() => void)[] = []
-  private stopping = false
-
-  constructor(db: Db, dbFile: string) {
-    this.db = db
-    // The log file is cut back to 16 MiB when it starts over, so a log that once grew does not stay big.
-    this.db.exec('PRAGMA wal_autocheckpoint = 0; PRAGMA journal_size_limit = 16777216;')
-    this.worker = new Worker(new URL('./checkpoint-worker.ts', import.meta.url), { workerData: { dbFile, intervalMs: Checkpointer.INTERVAL_MS } })
-    this.worker.unref()
-    this.exited = new Promise(resolve => this.worker.once('exit', resolve))
-    this.worker.on('message', (pass: { log: number; pending: number; held: boolean }) => {
-      this.last = pass
-      this.passes++
-      this.release()
-    })
-    this.worker.on('error', error => console.error('WAL checkpoint failed:', error))
-    this.worker.on('exit', () => {
-      checkpointers.delete(this.db)
-      this.last = { log: 0, pending: 0, held: false }
-      this.release()
-      if (this.stopping || !this.db.isOpen) return
-      // Without the worker the log would grow without limit; the commits take the checkpoints over again.
-      console.error('WAL checkpoint thread stopped; checkpointing on commit again')
-      this.db.exec('PRAGMA wal_autocheckpoint = 1000')
-    })
-    checkpointers.set(db, this)
-  }
-
-  /**
-   * A large write goes ahead one transaction per pass: a pass syncs the database file and can take seconds, much longer
-   * than a transaction. Once the log is long, it waits for a pass that found everything copied.
-   */
-  async settled() {
-    for (;;) {
-      const { log, pending, held } = this.last
-      // Everything is copied, so the next commit starts the log over; or a reader holds it back and waiting would not help.
-      const caughtUp = pending === 0 || held
-      if ((log < Checkpointer.LOG_LIMIT || caughtUp) && this.paced < this.passes) {
-        this.paced = this.passes
-        return
-      }
-      // The worker is unreferenced so that it never keeps the process running, except while a write waits for it.
-      this.worker.ref()
-      await new Promise<void>(resolve => this.waiting.push(resolve))
-    }
-  }
-
-  private release() {
-    for (const resolve of this.waiting.splice(0)) resolve()
-    if (!this.stopping) this.worker.unref()
-  }
-
-  /** Stops the thread; the last connection to close checkpoints what is left. */
-  async stop() {
-    this.stopping = true
-    checkpointers.delete(this.db)
-    this.worker.ref()
-    this.worker.postMessage('stop')
-    await this.exited
-    if (this.db.isOpen) this.db.exec('PRAGMA wal_autocheckpoint = 1000')
-  }
-}
-
-/** Between the transactions of a large write: lets requests run, and keeps the write in step with the checkpoints. */
-export async function writePause(db: Db) {
-  await new Promise<void>(resolve => setImmediate(resolve))
-  await checkpointers.get(db)?.settled()
 }
 
 /** Runs fn atomically. SQLite calls are synchronous, so nothing else interleaves with it. */

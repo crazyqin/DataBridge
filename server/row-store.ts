@@ -1,7 +1,8 @@
 import { availableParallelism } from 'node:os'
 import type { StatementSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
-import { transaction, writePause, type Db } from './db.ts'
+import { writePause } from './checkpoint.ts'
+import { transaction, type Db } from './db.ts'
 import { HttpError } from './errors.ts'
 import { parse, type JsonObject } from './json.ts'
 import { filterKey, filterSignature } from './row-data.ts'
@@ -254,7 +255,10 @@ export class RowStore {
       try {
         while (!this.stopped && this.db.isOpen && step()) await writePause(this.db)
       } catch (error) {
-        if (this.db.isOpen) console.error(`Removing old rows of API ${apiId} failed:`, error)
+        if (!this.db.isOpen) return
+        console.error(`Removing old rows of API ${apiId} failed:`, error)
+        // A long log or a full disk passes; the rows are removed later, and at the latest at the next start.
+        setTimeout(() => this.collect(apiId), 60_000).unref()
       } finally {
         done()
       }
