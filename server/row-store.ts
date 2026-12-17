@@ -1,7 +1,7 @@
 import { availableParallelism } from 'node:os'
 import type { StatementSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
-import { transaction, type Db } from './db.ts'
+import { transaction, writePause, type Db } from './db.ts'
 import { HttpError } from './errors.ts'
 import { parse, type JsonObject } from './json.ts'
 import { filterKey, filterSignature } from './row-data.ts'
@@ -181,7 +181,7 @@ export class RowStore {
             write(start, end)
             return end
           })
-          await pause()
+          await writePause(this.db)
         }
       }
       const byKey = (a: number, b: number) => compare(keys[a], keys[b])
@@ -252,7 +252,7 @@ export class RowStore {
     }
     const run = async () => {
       try {
-        while (!this.stopped && this.db.isOpen && step()) await pause()
+        while (!this.stopped && this.db.isOpen && step()) await writePause(this.db)
       } catch (error) {
         if (this.db.isOpen) console.error(`Removing old rows of API ${apiId} failed:`, error)
       } finally {

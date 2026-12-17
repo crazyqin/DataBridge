@@ -3,7 +3,7 @@ import { Apis } from './apis.ts'
 import { createApp } from './app.ts'
 import { Auth } from './auth.ts'
 import { loadConfig } from './config.ts'
-import { openDb } from './db.ts'
+import { Checkpointer, openDb } from './db.ts'
 import { Logs } from './logs.ts'
 import { Sources } from './sources.ts'
 import { Exports } from './exports.ts'
@@ -12,6 +12,7 @@ import { Audit } from './audit.ts'
 process.umask(0o077) // the data directory holds keys and password hashes
 const config = loadConfig()
 const db = openDb(config.dbFile)
+const checkpointer = new Checkpointer(db, config.dbFile)
 const auth = new Auth(db, config)
 const sources = new Sources(db, config)
 const apis = new Apis(db, sources, config)
@@ -50,7 +51,7 @@ async function shutdown() {
   await new Promise(resolve => server.close(resolve))
   clearTimeout(grace)
   // Each step runs even if an earlier one fails, so the database is always closed.
-  for (const step of [() => exports.close(), () => apis.close(), () => sources.closeAll(), () => db.close()]) {
+  for (const step of [() => exports.close(), () => apis.close(), () => sources.closeAll(), () => checkpointer.stop(), () => db.close()]) {
     try {
       await step()
     } catch (error) {

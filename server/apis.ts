@@ -6,7 +6,7 @@ import { Directory } from './directory.ts'
 import { Tenants } from './tenants.ts'
 import { validatePolicy, type AccessPolicy } from './access.ts'
 import { decrypt, encrypt, type Config } from './config.ts'
-import { now, transaction, type Db } from './db.ts'
+import { now, transaction, writePause, type Db } from './db.ts'
 import { bad, conflict, forbidden, HttpError, notFound } from './errors.ts'
 import { AUTH_PARAM_PREFIX, type ExternalAuthConfig, type QueryIdentity } from './external-auth.ts'
 import { choice, flag, integer, list, NAME, names, text, type Cursor } from './input.ts'
@@ -477,7 +477,7 @@ export class Apis {
         await this.stopRebuild(id)
         // A sync started before the tenant was disabled finishes or fails first.
         while (this.syncing.has(id) || this.store.writing(id)) await new Promise(resolve => setTimeout(resolve, 200))
-        while (!this.store.closed && Number(rows.run(id).changes) + Number(keys.run(id).changes) > 0) await pause()
+        while (!this.store.closed && Number(rows.run(id).changes) + Number(keys.run(id).changes) > 0) await writePause(this.db)
         if (this.store.closed) return
         this.db.prepare('DELETE FROM api WHERE id = ?').run(id)
       }
