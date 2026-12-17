@@ -531,6 +531,11 @@ class RowReader {
       if (message.error) job?.reject(new HttpError(message.error.status, message.error.message))
       else job?.resolve(message.result!)
       worker.unref()
+      // Working out a generation's index keys leaves the worker's heap the size of the snapshot: it is not kept waiting.
+      if (job?.task.kind === 'keys') {
+        void worker.terminate()
+        return
+      }
       this.idle.push(worker)
       this.idleTimers.set(worker, setTimeout(() => void worker.terminate(), READER_IDLE_MS).unref())
       this.next()

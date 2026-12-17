@@ -105,7 +105,13 @@ async function objects(result: RawResult, timing?: QueryTiming): Promise<QueryRe
   for (let start = 0; start < result.rows.length; start += 5000) {
     if (start) await pause()
     const started = performance.now()
-    for (const row of result.rows.slice(start, start + 5000)) rows.push(Object.fromEntries(result.columns.map((name, i) => [name, row[i]])))
+    const end = Math.min(start + 5000, result.rows.length)
+    for (let index = start; index < end; index++) {
+      const row = result.rows[index]
+      rows.push(Object.fromEntries(result.columns.map((name, i) => [name, row[i]])))
+      // Converted rows are let go at once, so the raw and the converted result are not both held in full.
+      result.rows[index] = undefined as never
+    }
     if (timing) timing.convertMs += performance.now() - started
   }
   return { rows, truncated: result.truncated, columns: result.columns }
