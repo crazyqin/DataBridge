@@ -75,6 +75,7 @@ export class Checkpointer {
   private wakeSentAt = 0
   /** When the last pass found pages it could not copy and copied nothing new (a reader holds them); 0 otherwise. */
   private heldSince = 0
+  private wakeTimer?: NodeJS.Timeout
   private readonly listeners = new Set<() => void>()
   private readonly watchdog: NodeJS.Timeout
   private restartTimer?: NodeJS.Timeout
@@ -174,8 +175,13 @@ export class Checkpointer {
    * copy nothing: then at most one is asked for every 100 ms instead of one after the other.
    */
   wake() {
-    if (!this.worker || this.wakeSentAt) return
-    if (this.heldSince && Date.now() - Date.parse(this.status.lastPassAt!) < 100) return
+    if (!this.worker || this.wakeSentAt || this.wakeTimer) return
+    const wait = this.heldSince ? 100 - (Date.now() - Date.parse(this.status.lastPassAt!)) : 0
+    if (wait > 0) {
+      this.wakeTimer = setTimeout(() => { this.wakeTimer = undefined; this.wake() }, wait)
+      this.wakeTimer.unref()
+      return
+    }
     this.wakeSentAt = Date.now()
     this.worker.postMessage('wake')
   }
@@ -249,9 +255,14 @@ export class Checkpointer {
         const lowDisk = this.freeBytes() < this.options.minFreeBytes
         // Everything is copied: the next commit starts the log over.
         if (!lowDisk && wal.pendingBytes === 0) return
-        // A short log: one pass behind is enough.
+        // A short log: one pass behind is enough. While a reader holds pages back, passes copy nothing to follow; the
+        // write still rests for about a transaction's time, so that requests keep half of the main thread.
         if (!lowDisk && wal.logBytes < limits.paced) {
           if (followed) return
+          if (this.heldSince) {
+            await this.nextPass(15)
+            return
+          }
           await this.nextPass(waits.paced)
           continue
         }
@@ -287,6 +298,7 @@ export class Checkpointer {
     this.stopping = true
     clearInterval(this.watchdog)
     clearTimeout(this.restartTimer)
+    clearTimeout(this.wakeTimer)
     checkpointers.delete(this.db)
     const worker = this.worker
     this.notify()
