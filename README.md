@@ -460,6 +460,27 @@ API 编辑页将诊断收在「身份服务诊断」和「测试请求详情」�
 
 目录没有有效期。同步失败或差异待处理时，接口继续使用上一版成功目录；不会因此增加过期错误或自动停用接口。首次开启受控接口前须成功建立目录。人员源数据库只在同步/预览时访问，正式授权查询本地目录。
 
+### 在实时查询中引用人员目录字段
+
+开启人员授权的实时查询接口，可以在 SQL 中直接引用调用人在人员目录中的字段，按调用人限定取数范围时不必再按工号关联人员表。参数统一以 `_staff_` 开头，按映射的结果列取值：
+
+| 参数 | 取值 |
+| --- | --- |
+| `:_staff_no`、`:_staff_name` | 工号、姓名 |
+| `:_staff_department_1` … `:_staff_department_4` | 部门路径第 1～4 层（按映射的层数） |
+| `:_staff_employment_unified`、`:_staff_employment_local` | 统一 / 本地用工方式 |
+| `:_staff_post_1`、`:_staff_post_2` | 岗位来源列 1、2，按列分别取，不合并去重 |
+| `:_staff_<参数名>` | 扩展字段 |
+
+**扩展字段**在「人员目录 → 同步配置」中添加，最多 20 个：在人员查询 SQL 中多返回几列，为每列指定参数名（字母开头，字母、数字和下划线，最长 40 个字符，不能与上表的固定字段重名）。例如人员 SQL 多返回数据权限范围 `post_area_id`，扩展字段填参数名 `post_area_id`、结果列 `post_area_id`，接口 SQL 即可写 `WHERE area_id = :_staff_post_area_id::int`。
+
+- 值都按文本传给数据库（与目录中的值一样，人员 SQL 的结果须为文本），空值为 NULL，与任何值比较都不成立；与数字等其他类型的列比较时请转换类型，如 `:_staff_post_area_id::int`。
+- 只用于外部身份验证并开启人员授权的实时查询：先按工号通过授权，再按同一个工号取目录记录。调用者不能通过请求传入这些参数，请求参数也不能以 `_staff_` 开头。保存接口时检查参数是否存在于所用目录（自己的或共享的）。
+- 编辑实时查询时，SQL 下方的「插入参数」列出可用的目录参数。
+- 新加的扩展字段在下一次同步成功后才有值，此前调用返回 503「人员目录中还没有字段……」。从 2.5.0 之前升级后，目录要重新同步一次才能提供这些参数；这次同步不会把所有人都计为「变更」。
+- 接口正在使用的字段不能从目录配置中移除，引用了目录参数的租户也不能切换到缺少这些字段的目录，页面会提示是哪个接口在用。
+- 目录字段随同步更新，调用时取当前有效目录中的值；合并相同请求时，不同人员的参数值不同，不会共用结果。
+
 ### 配置授权规则
 
 授权使用身份服务返回的 string 工号字段，即使 SQL 不使用工号也会提取；星辰授权与转发必须使用同一工号字段。允许和拒绝规则都支持人员多选、部门树选择（包含下级或仅本部门）、统一/本地用工方式多选、合并后的岗位多选。
@@ -474,7 +495,7 @@ API 编辑页将诊断收在「身份服务诊断」和「测试请求详情」�
 
 DataSkill 在连接编辑器中为提交反馈、查询状态、撤回、检查 Skill、下载 Skill 分别配置规则，复用连接工号映射。旧连接缺少规则时兼容原行为，新建连接默认各动作开启授权；任务正文和服务凭据不写入新增授权诊断。
 
-人员目录按租户分别配置和同步，接口按所属租户选择的目录（自己的或共享的）判断人员授权；人员查询和规则选项也来自该目录。管理 API（读取要求租户成员会话，修改要求租户管理员；写操作要求 CSRF Header）：`GET/PUT /admin/directory`、`POST /admin/directory/preview`、`POST /admin/directory/sync`、`GET /admin/directory/members?search=&page=1`、`GET /admin/directory/options`、`GET /admin/directory/history?before=`、`GET /admin/directory/history/:id/candidate?page=1`、`POST /admin/directory/history/:id/force`、`POST /admin/access/preview`。配置保存需要 `version`，强制覆盖绑定候选批次与基线版本。API 配置新增 `accessPolicy`（`enabled`、`staffBinding`、`allow`、`deny`）；更新省略时保留已保存策略，新建 EXTERNAL 时需选择工号映射或明确提交 `enabled: false`。
+人员目录按租户分别配置和同步，接口按所属租户选择的目录（自己的或共享的）判断人员授权；人员查询和规则选项也来自该目录。管理 API（读取要求租户成员会话，修改要求租户管理员；写操作要求 CSRF Header）：`GET/PUT /admin/directory`、`POST /admin/directory/preview`、`POST /admin/directory/sync`、`GET /admin/directory/members?search=&page=1`、`GET /admin/directory/options`、`GET /admin/directory/parameters`、`GET /admin/directory/history?before=`、`GET /admin/directory/history/:id/candidate?page=1`、`POST /admin/directory/history/:id/force`、`POST /admin/access/preview`。配置保存需要 `version`，强制覆盖绑定候选批次与基线版本。API 配置新增 `accessPolicy`（`enabled`、`staffBinding`、`allow`、`deny`）；更新省略时保留已保存策略，新建 EXTERNAL 时需选择工号映射或明确提交 `enabled: false`。
 
 ## 接口规则
 

@@ -9,6 +9,8 @@ export interface AccessRule {
 export interface AccessPolicy { enabled: boolean; staffBinding: string; allow: AccessRule[]; deny: AccessRule[] }
 export interface StaffMember {
   staffNo: string; name: string; department: (string | null)[]; employmentUnified: string | null; employmentLocal: string | null; posts: string[]
+  /** Every mapped column by parameter name (see staffFields), for realtime SQL; absent in records synced before 2.5.0. */
+  fields?: Record<string, string | null>
 }
 export interface AccessDecision {
   allowed: boolean; reason: string; staffNo: string | null; rule: string | null; directoryVersion: number; policyVersion: number | null

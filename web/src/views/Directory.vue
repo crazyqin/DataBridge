@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { confirm, request, session, type Datasource, type DirectoryConfig, type StaffMember } from '../api'
+import { confirm, FIXED_STAFF_FIELD, request, session, STAFF_PARAM_PREFIX, type Datasource, type DirectoryConfig, type StaffMember } from '../api'
 interface SharedDirectory { tenantId: number; name: string; snapshotVersion: number; syncedAt: string | null; count: number }
 interface DirectoryState {
   config: DirectoryConfig | null; version: number; snapshotVersion: number; syncedAt: string | null; count: number; running: boolean; nextSyncAt: string | null
@@ -10,7 +10,7 @@ interface DirectoryState {
 interface SyncRecord { id: number; startedAt: string; finishedAt: string | null; trigger: string; status: string; error: string | null; summary: { before: number; after: number; added: number; removed: number; updated: number; changePercent: number } | null }
 const state = ref<DirectoryState>()
 const form = ref<DirectoryConfig>({ datasourceId: 0, sql: '', cron: '0 0 2 * * *', timezone: 'Asia/Shanghai', scheduled: true, timeoutSeconds: 60, maxRows: 100000, changeThreshold: 20,
-  mapping: { staffNo: '工号', name: '姓名', departments: ['org_name_lv1', 'org_name_lv2', 'org_name_lv3', 'org_name_lv4'], employmentUnified: '用工方式_统一工号', employmentLocal: '用工方式_本地', posts: ['岗位1', '岗位2'] } })
+  mapping: { staffNo: '工号', name: '姓名', departments: ['org_name_lv1', 'org_name_lv2', 'org_name_lv3', 'org_name_lv4'], employmentUnified: '用工方式_统一工号', employmentLocal: '用工方式_本地', posts: ['岗位1', '岗位2'], extras: [] } })
 const sources = ref<Datasource[]>([]), history = ref<SyncRecord[]>([]), historyNext = ref<number | null>(null), members = ref<StaffMember[]>([])
 const total = ref(0), page = ref(1), search = ref(''), busy = ref(false), previewRows = ref<StaffMember[]>()
 const tab = ref('members'), previewOpen = ref(false), previewTruncated = ref(false)
@@ -20,6 +20,13 @@ const statuses: Record<string, string> = { RUNNING: '同步中', SUCCESS: '成�
 // A shared directory decides access in other tenants too: its settings, forced overwrites and data source are the platform administrators'.
 const locked = computed(() => !!state.value?.shared && !session.account?.platformAdmin)
 const stamp = (value: string | null | undefined) => value ? new Date(value).toLocaleString() : '—'
+/** A record's extra fields, as name: value. */
+const extrasOf = (person: StaffMember) => Object.entries(person.fields ?? {}).filter(([name]) => !FIXED_STAFF_FIELD.test(name))
+  .map(([name, value]) => `${name}: ${value ?? '空'}`).join('；')
+/** The :_staff_ parameters the settings as edited give realtime SQL (see staffFields on the server). */
+const staffParams = computed(() => ['no', 'name', ...form.value.mapping.departments.map((_, i) => `department_${i + 1}`), 'employment_unified', 'employment_local',
+  ...form.value.mapping.posts.map((_, i) => `post_${i + 1}`), ...(form.value.mapping.extras ?? []).map(extra => extra.name.trim()).filter(Boolean)]
+  .map(name => STAFF_PARAM_PREFIX + name))
 async function loadMembers() {
   const result = await request<{ total: number; items: StaffMember[] }>(`/admin/directory/members?page=${page.value}&pageSize=50&search=${encodeURIComponent(search.value)}`)
   members.value = result.items; total.value = result.total
@@ -81,6 +88,7 @@ async function older() {
 onMounted(async () => {
   await Promise.all([refresh(), request<Datasource[]>('/admin/datasources').then(value => { sources.value = value })])
   if (state.value?.config) form.value = JSON.parse(JSON.stringify(state.value.config))
+  form.value.mapping.extras ??= []
 })
 </script>
 
@@ -105,7 +113,7 @@ onMounted(async () => {
   <el-card shadow="never"><el-tabs v-model="tab">
     <el-tab-pane :label="state?.usingShared ? '人员查询（共享目录）' : '人员查询'" name="members">
       <div class="toolbar"><el-input v-model="search" clearable placeholder="按工号或姓名搜索" style="max-width:360px" @keyup.enter="page = 1; loadMembers()" /><el-button @click="page = 1; loadMembers()">查询</el-button></div>
-      <el-table :data="members" empty-text="尚无人员，请配置数据源并立即同步"><el-table-column prop="staffNo" label="工号" min-width="120" /><el-table-column prop="name" label="姓名" min-width="110" /><el-table-column label="部门" min-width="240"><template #default="{ row }">{{ row.department.filter(Boolean).join(' / ') }}</template></el-table-column><el-table-column prop="employmentUnified" label="用工方式 · 统一" min-width="140" /><el-table-column prop="employmentLocal" label="用工方式 · 本地" min-width="140" /><el-table-column label="岗位" min-width="160"><template #default="{ row }">{{ row.posts.join('、') }}</template></el-table-column></el-table>
+      <el-table :data="members" empty-text="尚无人员，请配置数据源并立即同步"><el-table-column prop="staffNo" label="工号" min-width="120" /><el-table-column prop="name" label="姓名" min-width="110" /><el-table-column label="部门" min-width="240"><template #default="{ row }">{{ row.department.filter(Boolean).join(' / ') }}</template></el-table-column><el-table-column prop="employmentUnified" label="用工方式 · 统一" min-width="140" /><el-table-column prop="employmentLocal" label="用工方式 · 本地" min-width="140" /><el-table-column label="岗位" min-width="160"><template #default="{ row }">{{ row.posts.join('、') }}</template></el-table-column><el-table-column v-if="members.some(member => extrasOf(member))" label="扩展字段" min-width="200"><template #default="{ row }">{{ extrasOf(row) }}</template></el-table-column></el-table>
       <el-pagination v-model:current-page="page" :total="total" :page-size="50" layout="prev, pager, next, total" @current-change="loadMembers" />
     </el-tab-pane>
     <el-tab-pane label="同步配置" name="config">
@@ -119,6 +127,21 @@ onMounted(async () => {
         <div class="form-grid"><el-form-item v-for="(_, index) in form.mapping.posts" :key="index" :label="`岗位来源列 ${index + 1}`"><el-input v-model="form.mapping.posts[index]" /></el-form-item></div>
         <div class="toolbar"><el-button :disabled="form.mapping.posts.length >= 2" @click="form.mapping.posts.push('')">添加岗位来源</el-button><el-button :disabled="form.mapping.posts.length <= 1" @click="form.mapping.posts.pop()">移除末项岗位来源</el-button></div>
         <p class="muted">部门按路径合并，空层级保留；岗位合并去重，复合岗位名称完整保留。工号必须是文本，以保留前导零。</p>
+        <el-form-item label="扩展字段">
+          <div class="extras">
+            <div v-for="(extra, index) in form.mapping.extras" :key="index" class="extra-row">
+              <el-input v-model="extra.name" placeholder="参数名，如 post_area_id" class="mono"><template #prepend>:{{ STAFF_PARAM_PREFIX }}</template></el-input>
+              <el-input v-model="extra.column" placeholder="结果列名" />
+              <el-button text @click="form.mapping.extras!.splice(index, 1)">移除</el-button>
+            </div>
+            <el-button class="add-extra" :disabled="(form.mapping.extras?.length ?? 0) >= 20" @click="(form.mapping.extras ??= []).push({ name: '', column: '' })">添加扩展字段</el-button>
+          </div>
+          <div class="field-help">在人员查询 SQL 中多返回几列（如数据权限范围 post_area_id），随目录一起同步，结果需为文本。参数名用字母开头的字母、数字和下划线，最多 20 个。</div>
+        </el-form-item>
+        <div class="identity-hint"><strong>在实时查询中引用</strong><p class="muted">开启人员授权的实时查询接口，可以在 SQL 中直接引用调用人在本目录中的字段，不必再按工号关联人员表：</p>
+          <div class="param-list"><code v-for="name in staffParams" :key="name">:{{ name }}</code></div>
+          <p class="muted">按映射的结果列取值（岗位按来源列分别取，不去重）。
+          值都是文本，空值为 NULL（与任何值比较都不成立）；与数字列比较时请转换类型，如 <code>WHERE area_id = :{{ STAFF_PARAM_PREFIX }}post_area_id::int</code>。新增的字段在下一次同步成功后才有值；接口正在使用的字段不能移除。</p></div>
         <el-form-item label="定时同步"><el-switch v-model="form.scheduled" /></el-form-item>
         <div class="form-grid"><el-form-item label="同步 Cron（秒 分 时 日 月 周）"><el-input v-model="form.cron" /><div class="field-help">默认每天 02:00：0 0 2 * * *</div></el-form-item><el-form-item label="时区"><el-input v-model="form.timezone" /></el-form-item><el-form-item label="数量变化保护阈值（%）"><el-input-number v-model="form.changeThreshold" :min="1" :max="100" /></el-form-item><el-form-item label="最大人数"><el-input-number v-model="form.maxRows" :min="1" :max="1000000" /></el-form-item><el-form-item label="查询超时（秒）"><el-input-number v-model="form.timeoutSeconds" :min="1" :max="120" /></el-form-item></div>
         <p class="muted">比较总人数变化、新增人数及移除人数占原目录的比例。超过阈值或返回空目录时保留旧数据，可查看差异后强制覆盖。同步失败继续使用原目录，无有效期限制。立即同步使用已保存的配置。</p>
@@ -130,8 +153,8 @@ onMounted(async () => {
       <el-button v-if="historyNext !== null" @click="older">加载更早记录</el-button>
     </el-tab-pane>
   </el-tabs></el-card>
-  <el-dialog v-model="previewOpen" title="同步预览（不会覆盖目录）" width="min(1000px, 95vw)"><p>最多预览 20 人{{ previewTruncated ? '，还有更多结果' : '' }}。</p><el-table :data="previewRows"><el-table-column prop="staffNo" label="工号" /><el-table-column prop="name" label="姓名" /><el-table-column label="部门" min-width="250"><template #default="{ row }">{{ row.department.filter(Boolean).join(' / ') }}</template></el-table-column><el-table-column label="岗位"><template #default="{ row }">{{ row.posts.join('、') }}</template></el-table-column><el-table-column prop="employmentUnified" label="统一用工" /><el-table-column prop="employmentLocal" label="本地用工" /></el-table></el-dialog>
-  <el-dialog v-model="candidateOpen" title="待覆盖批次差异" width="min(1000px, 95vw)"><template v-if="candidate"><el-table :data="candidate.items"><el-table-column prop="kind" label="变化" width="80" /><el-table-column prop="person.staffNo" label="工号" /><el-table-column prop="person.name" label="姓名" /><el-table-column label="部门" min-width="250"><template #default="{ row }"><span v-if="row.kind === '变更'">{{ row.previous.department.filter(Boolean).join(' / ') }} → </span>{{ row.person.department.filter(Boolean).join(' / ') }}</template></el-table-column><el-table-column label="岗位"><template #default="{ row }"><span v-if="row.kind === '变更'">{{ row.previous.posts.join('、') }} → </span>{{ row.person.posts.join('、') }}</template></el-table-column><el-table-column label="用工方式（统一 / 本地）" min-width="180"><template #default="{ row }"><span v-if="row.kind === '变更'">{{ row.previous.employmentUnified || '空' }} / {{ row.previous.employmentLocal || '空' }} → </span>{{ row.person.employmentUnified || '空' }} / {{ row.person.employmentLocal || '空' }}</template></el-table-column></el-table><el-pagination :current-page="candidatePage" :total="candidate.total" :page-size="50" layout="prev, pager, next, total" @current-change="inspect(candidate.id, $event)" /></template><template #footer><el-button @click="candidateOpen = false">保留原目录</el-button><el-button type="danger" :loading="busy" :disabled="state?.running || locked" @click="force(candidate!.id)">强制覆盖此批次</el-button></template></el-dialog>
+  <el-dialog v-model="previewOpen" title="同步预览（不会覆盖目录）" width="min(1000px, 95vw)"><p>最多预览 20 人{{ previewTruncated ? '，还有更多结果' : '' }}。</p><el-table :data="previewRows"><el-table-column prop="staffNo" label="工号" /><el-table-column prop="name" label="姓名" /><el-table-column label="部门" min-width="250"><template #default="{ row }">{{ row.department.filter(Boolean).join(' / ') }}</template></el-table-column><el-table-column label="岗位"><template #default="{ row }">{{ row.posts.join('、') }}</template></el-table-column><el-table-column prop="employmentUnified" label="统一用工" /><el-table-column prop="employmentLocal" label="本地用工" /><el-table-column v-if="previewRows?.some(row => extrasOf(row))" label="扩展字段" min-width="200"><template #default="{ row }">{{ extrasOf(row) }}</template></el-table-column></el-table></el-dialog>
+  <el-dialog v-model="candidateOpen" title="待覆盖批次差异" width="min(1000px, 95vw)"><template v-if="candidate"><el-table :data="candidate.items"><el-table-column prop="kind" label="变化" width="80" /><el-table-column prop="person.staffNo" label="工号" /><el-table-column prop="person.name" label="姓名" /><el-table-column label="部门" min-width="250"><template #default="{ row }"><span v-if="row.kind === '变更'">{{ row.previous.department.filter(Boolean).join(' / ') }} → </span>{{ row.person.department.filter(Boolean).join(' / ') }}</template></el-table-column><el-table-column label="岗位"><template #default="{ row }"><span v-if="row.kind === '变更'">{{ row.previous.posts.join('、') }} → </span>{{ row.person.posts.join('、') }}</template></el-table-column><el-table-column label="用工方式（统一 / 本地）" min-width="180"><template #default="{ row }"><span v-if="row.kind === '变更'">{{ row.previous.employmentUnified || '空' }} / {{ row.previous.employmentLocal || '空' }} → </span>{{ row.person.employmentUnified || '空' }} / {{ row.person.employmentLocal || '空' }}</template></el-table-column><el-table-column v-if="candidate.items.some(row => extrasOf(row.person))" label="扩展字段" min-width="200"><template #default="{ row }"><span v-if="row.kind === '变更' && extrasOf(row.previous) !== extrasOf(row.person)">{{ extrasOf(row.previous) || '空' }} → </span>{{ extrasOf(row.person) }}</template></el-table-column></el-table><el-pagination :current-page="candidatePage" :total="candidate.total" :page-size="50" layout="prev, pager, next, total" @current-change="inspect(candidate.id, $event)" /></template><template #footer><el-button @click="candidateOpen = false">保留原目录</el-button><el-button type="danger" :loading="busy" :disabled="state?.running || locked" @click="force(candidate!.id)">强制覆盖此批次</el-button></template></el-dialog>
 </template>
 
 <style scoped>
@@ -139,4 +162,8 @@ onMounted(async () => {
 .source-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .source-row + .source-row { margin-top: 12px; }
 .muted-strip { opacity: .7; }
+.extras { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+.add-extra { align-self: flex-start; }
+.param-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
+.extra-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; }
 </style>

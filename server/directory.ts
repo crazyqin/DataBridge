@@ -13,7 +13,55 @@ import { matchesRule, type AccessDecision, type AccessPolicy, type StaffMember }
 export interface DirectoryConfig {
   datasourceId: number; sql: string; cron: string; timezone: string; scheduled: boolean
   timeoutSeconds: number; maxRows: number; changeThreshold: number
-  mapping: { staffNo: string; name: string; departments: string[]; employmentUnified: string; employmentLocal: string; posts: string[] }
+  mapping: {
+    staffNo: string; name: string; departments: string[]; employmentUnified: string; employmentLocal: string; posts: string[]
+    /** More columns to keep for each person, for realtime SQL to use as :_staff_<name>; absent before 2.5.0. */
+    extras?: ExtraField[]
+  }
+}
+export interface ExtraField { name: string; column: string }
+
+/**
+ * Realtime SQL of an API with staff authorization can use the caller's directory record as :_staff_<name>
+ * parameters, such as :_staff_post_1 or an extra field :_staff_post_area_id, so it needs no lookup of its own.
+ */
+export const STAFF_PARAM_PREFIX = '_staff_'
+const EXTRA_NAME = /^[A-Za-z][A-Za-z0-9_]{0,39}$/
+const RESERVED_NAME = /^(no|name|employment_unified|employment_local|department_\d+|post_\d+)$/i
+const MAX_EXTRAS = 20
+
+/** The fields a directory gives each person, by parameter name without the prefix, with the result column each comes from. */
+export function staffFields(mapping: DirectoryConfig['mapping']): ExtraField[] {
+  return [
+    { name: 'no', column: mapping.staffNo }, { name: 'name', column: mapping.name },
+    ...mapping.departments.map((column, i) => ({ name: `department_${i + 1}`, column })),
+    { name: 'employment_unified', column: mapping.employmentUnified }, { name: 'employment_local', column: mapping.employmentLocal },
+    ...mapping.posts.map((column, i) => ({ name: `post_${i + 1}`, column })),
+    ...mapping.extras ?? [],
+  ]
+}
+
+function extras(mapping: JsonObject): ExtraField[] {
+  const values = list(mapping, 'extras', '扩展字段')
+  if (values.length > MAX_EXTRAS) throw bad(`扩展字段最多 ${MAX_EXTRAS} 个`)
+  const names = new Set<string>()
+  return values.map(value => {
+    const item = body(value)
+    const name = text(item, 'name', '扩展字段参数名（字母开头，字母、数字和下划线，最长 40 个字符）', { max: 40, pattern: EXTRA_NAME })
+    if (RESERVED_NAME.test(name)) throw bad(`参数名 ${name} 已用于固定字段，请换一个`)
+    if (names.has(name.toLowerCase())) throw bad(`扩展字段参数名 ${name} 重复`)
+    names.add(name.toLowerCase())
+    return { name, column: text(item, 'column', `扩展字段 ${name} 的结果列`, { max: 100 }) }
+  })
+}
+
+/**
+ * Whether a person's record changed. Records synced before 2.5.0 have no fields; they are compared without them, so
+ * the first sync after the upgrade does not report everyone as changed.
+ */
+function changed(previous: StaffMember, next: StaffMember): boolean {
+  const { fields: _fields, ...rest } = next
+  return JSON.stringify(previous) !== JSON.stringify(previous.fields === undefined ? rest : next)
 }
 interface State { config: string; version: number; snapshot_version: number; synced_at: string | null; shared: number }
 /** Who changes a directory: a shared one is the platform administrators' to change. */
@@ -39,7 +87,8 @@ export function normalizeStaff(rows: JsonObject[], mapping: DirectoryConfig['map
     ids.add(staffNo)
     return { staffNo, name: read(mapping.name, true)!, department: mapping.departments.map(column => read(column)),
       employmentUnified: read(mapping.employmentUnified), employmentLocal: read(mapping.employmentLocal),
-      posts: [...new Set(mapping.posts.map(column => read(column)).filter((value): value is string => value !== null))] }
+      posts: [...new Set(mapping.posts.map(column => read(column)).filter((value): value is string => value !== null))],
+      fields: Object.fromEntries(staffFields(mapping).map(field => [field.name, read(field.column)])) }
   })
 }
 
@@ -53,6 +102,10 @@ export class Directory {
   constructor(db: Db, sources: Sources, config: Config) { this.db = db; this.sources = sources; this.config = config }
 
   private state(tenantId: number) { return this.db.prepare('SELECT * FROM staff_directory WHERE tenant_id = ?').get(tenantId) as State | undefined }
+  private settings(tenantId: number): DirectoryConfig | null {
+    const state = this.state(tenantId)
+    return state ? JSON.parse(decrypt(this.config.secretKey, state.config)) as DirectoryConfig : null
+  }
   /** The tenant whose staff decide access for this tenant: the shared directory if it chose that, else its own. */
   private source(tenantId: number): number {
     return (this.db.prepare('SELECT directory_tenant_id AS id FROM tenant WHERE id = ?').get(tenantId) as { id: number | null } | undefined)?.id ?? tenantId
@@ -70,7 +123,7 @@ export class Directory {
     const shared = this.db.prepare(`SELECT d.tenant_id AS tenantId, t.name, d.snapshot_version AS snapshotVersion, d.synced_at AS syncedAt
       FROM staff_directory d JOIN tenant t ON t.id = d.tenant_id WHERE d.shared = 1`).get() as
       { tenantId: number; name: string; snapshotVersion: number; syncedAt: string | null } | undefined
-    return { config: state ? JSON.parse(decrypt(this.config.secretKey, state.config)) as DirectoryConfig : null,
+    return { config: this.settings(tenantId),
       version: state?.version ?? 0, snapshotVersion: state?.snapshot_version ?? 0, syncedAt: state?.synced_at ?? null,
       count: this.count(tenantId), running: this.running.has(tenantId),
       nextSyncAt: this.jobs.get(tenantId)?.nextRun()?.toISOString() ?? null,
@@ -78,6 +131,47 @@ export class Directory {
       usedByOtherTenants: Number(this.db.prepare('SELECT count(*) AS n FROM tenant WHERE directory_tenant_id = ?').get(tenantId)!.n),
       usingShared: this.source(tenantId) !== tenantId,
       sharedDirectory: shared && shared.tenantId !== tenantId ? { ...shared, count: this.count(shared.tenantId) } : null }
+  }
+
+  /** Tenants whose access is decided by this tenant's directory. */
+  private users(tenantId: number): number[] {
+    return (this.db.prepare('SELECT id FROM tenant WHERE coalesce(directory_tenant_id, id) = ?').all(tenantId) as { id: number }[]).map(row => row.id)
+  }
+
+  /**
+   * The :_staff_ parameters realtime SQL of this tenant can use: the fields of the directory that decides its access,
+   * as configured (a field added is filled in by the next sync). Columns are shown for the tenant's own directory only.
+   */
+  parameters(tenantId: number): { name: string; column: string | null }[] {
+    const directory = this.source(tenantId), config = this.settings(directory)
+    if (!config) return []
+    return staffFields(config.mapping).map(field => ({ name: STAFF_PARAM_PREFIX + field.name, column: directory === tenantId ? field.column : null }))
+  }
+
+  /** Refuses a change that would take away a field realtime SQL of these tenants uses; fields are what stays. */
+  private keepUsedFields(tenants: number[], fields: () => ExtraField[]) {
+    if (!tenants.length) return
+    const apis = this.db.prepare(`SELECT name, sql_text AS sql FROM api WHERE mode = 'REALTIME' AND auth = 'EXTERNAL'
+      AND instr(sql_text, ':${STAFF_PARAM_PREFIX}') > 0 AND tenant_id IN (${tenants.map(() => '?').join(',')}) ORDER BY id`).all(...tenants) as
+      { name: string; sql: string }[]
+    if (!apis.length) return
+    const available = new Set(fields().map(field => STAFF_PARAM_PREFIX + field.name))
+    for (const api of apis) {
+      const missing = parseSql(api.sql).names.find(name => name.startsWith(STAFF_PARAM_PREFIX) && !available.has(name))
+      if (missing) throw conflict(`接口「${api.name}」的 SQL 使用了人员目录参数 :${missing}，改动后目录不再提供它。请先修改接口`)
+    }
+  }
+
+  /**
+   * The caller's directory record as :_staff_ parameter values (without the prefix), for realtime SQL; the record is
+   * the one authorize found. Empty fields are null. Records synced before 2.5.0 have none.
+   */
+  staffValues(tenantId: number, policy: AccessPolicy, identity: QueryIdentity | undefined): Record<string, string | null> {
+    const value = identity?.[policy.staffBinding]
+    const staffNo = typeof value === 'string' ? value.trim() : ''
+    const row = staffNo ? this.db.prepare('SELECT data FROM staff_member WHERE tenant_id = ? AND staff_no = ?').get(this.source(tenantId), staffNo) : undefined
+    if (!row) throw forbidden('工号不在当前有效人员目录')
+    return (JSON.parse(String(row.data)) as StaffMember).fields ?? {}
   }
 
   /** Platform administrators share one directory at a time; it stays shared while other tenants use it. */
@@ -104,6 +198,10 @@ export class Directory {
     transaction(this.db, () => {
       const shared = this.db.prepare('SELECT tenant_id AS id FROM staff_directory WHERE shared = 1').get() as { id: number } | undefined
       if (use && (!shared || shared.id === tenantId)) throw bad('当前没有其他租户共享的人员目录')
+      this.keepUsedFields([tenantId], () => {
+        const next = this.settings(use ? shared!.id : tenantId)
+        return next ? staffFields(next.mapping) : []
+      })
       this.db.prepare('UPDATE tenant SET directory_tenant_id = ? WHERE id = ?').run(use ? shared!.id : null, tenantId)
     })
     return this.get(tenantId)
@@ -129,11 +227,10 @@ export class Directory {
         staffNo: text(mapping, 'staffNo', '工号列', { max: 100 }), name: text(mapping, 'name', '姓名列', { max: 100 }),
         employmentUnified: text(mapping, 'employmentUnified', '统一用工方式列', { max: 100 }),
         employmentLocal: text(mapping, 'employmentLocal', '本地用工方式列', { max: 100 }),
-        departments: columns('departments', 4), posts: columns('posts', 2),
+        departments: columns('departments', 4), posts: columns('posts', 2), extras: extras(mapping),
       },
     }
-    const mapped = [result.mapping.staffNo, result.mapping.name, result.mapping.employmentUnified, result.mapping.employmentLocal,
-      ...result.mapping.departments, ...result.mapping.posts]
+    const mapped = staffFields(result.mapping).map(field => field.column)
     if (new Set(mapped).size !== mapped.length) throw bad('字段映射不能重复')
     if (parseSql(result.sql).names.length) throw bad('人员同步 SQL 不能包含请求或身份参数')
     this.sources.get(tenantId, result.datasourceId)
@@ -158,6 +255,7 @@ export class Directory {
     const expected = integer(input, 'version', '目录配置版本', 0, Number.MAX_SAFE_INTEGER)
     transaction(this.db, () => {
       if ((this.state(tenantId)?.version ?? 0) !== expected) throw conflict('目录配置已修改，请刷新')
+      this.keepUsedFields(this.users(tenantId), () => staffFields(settings.mapping))
       this.db.prepare(`INSERT INTO staff_directory (tenant_id, config) VALUES (?, ?)
         ON CONFLICT(tenant_id) DO UPDATE SET config = excluded.config, version = version + 1`).run(tenantId, encrypt(this.config.secretKey, JSON.stringify(settings)))
       this.db.prepare("UPDATE directory_sync SET status = 'SUPERSEDED', candidate = NULL WHERE tenant_id = ? AND status = 'PENDING'").run(tenantId)
@@ -193,8 +291,7 @@ export class Directory {
   }
 
   private checkColumns(columns: string[], mapping: DirectoryConfig['mapping']) {
-    const required = [mapping.staffNo, mapping.name, mapping.employmentUnified, mapping.employmentLocal, ...mapping.departments, ...mapping.posts]
-    const missing = required.find(column => !columns.includes(column))
+    const missing = staffFields(mapping).map(field => field.column).find(column => !columns.includes(column))
     if (missing) throw bad(`同步结果缺少映射列 ${missing}`)
   }
 
@@ -218,7 +315,7 @@ export class Directory {
       const ids = new Set(people.map(person => person.staffNo))
       const added = people.filter(person => !old.has(person.staffNo)).length
       const removed = [...old.keys()].filter(id => !ids.has(id)).length
-      const updated = people.filter(person => old.has(person.staffNo) && JSON.stringify(old.get(person.staffNo)) !== JSON.stringify(person)).length
+      const updated = people.filter(person => old.has(person.staffNo) && changed(old.get(person.staffNo)!, person)).length
       const ratio = old.size ? Math.max(Math.abs(people.length - old.size), added, removed) / old.size * 100 : people.length ? 100 : 0
       const blocked = state.snapshotVersion > 0 && (!people.length || ratio > settings.changeThreshold)
       transaction(this.db, () => {
@@ -270,7 +367,7 @@ export class Directory {
     const previous = new Map(this.all(tenantId).map(person => [person.staffNo, person]))
     const ids = new Set(people.map(person => person.staffNo))
     const changes = people.flatMap<{ kind: string; person: StaffMember; previous: StaffMember | null }>(person => !previous.has(person.staffNo) ? [{ kind: '新增', person, previous: null }]
-      : JSON.stringify(previous.get(person.staffNo)) !== JSON.stringify(person) ? [{ kind: '变更', person, previous: previous.get(person.staffNo)! }] : [])
+      : changed(previous.get(person.staffNo)!, person) ? [{ kind: '变更', person, previous: previous.get(person.staffNo)! }] : [])
     changes.push(...[...previous.values()].filter(person => !ids.has(person.staffNo)).map(person => ({ kind: '移除', person, previous: person })))
     return { items: changes.slice((page - 1) * pageSize, page * pageSize), total: changes.length, page, pageSize }
   }

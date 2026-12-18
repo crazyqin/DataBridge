@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
 import { computed, defineAsyncComponent, h, nextTick, onMounted, ref, watch } from 'vue'
-import { confirm, defaultAccessPolicy, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, display, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure, testCredentialKey } from '../api'
+import { confirm, defaultAccessPolicy, STAFF_PARAM_PREFIX, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, display, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure, testCredentialKey } from '../api'
 import XingchenForm from './XingchenForm.vue'
 import FieldTable from './FieldTable.vue'
 import ConnectionEditor from './ConnectionEditor.vue'
@@ -121,10 +121,20 @@ const statements = computed(() => form.value.mode === 'SQL')
 const autoParams = new Set<string>()
 const identityParams = computed(() => form.value.auth === 'EXTERNAL' ? selectedAuth.value?.bindings.map(binding => binding.name) ?? [] : [])
 const sqlNames = computed(() => form.value.mode === 'REALTIME' ? sqlParams(form.value.sql ?? '') : [])
+// Fields of the caller's directory record, for realtime SQL of APIs with staff authorization.
+const directoryParams = ref<{ name: string; column: string | null }[]>([])
+const staffParams = computed(() => form.value.mode === 'REALTIME' && form.value.auth === 'EXTERNAL' && form.value.accessPolicy.enabled ? directoryParams.value : [])
+let directoryLoaded = false
+watch(() => form.value.mode === 'REALTIME' && form.value.auth === 'EXTERNAL', needed => {
+  if (!needed || directoryLoaded) return
+  directoryLoaded = true
+  request<{ name: string; column: string | null }[]>('/admin/directory/parameters', { silent: true })
+    .then(value => { directoryParams.value = value }, () => { directoryLoaded = false })
+}, { immediate: true })
 const unusedParams = computed(() => form.value.mode === 'REALTIME' ? form.value.params.map(param => param.name).filter(name => name && !sqlNames.value.includes(name)) : [])
 function syncParams() {
   if (form.value.mode !== 'REALTIME') return
-  const used = sqlNames.value.filter(name => !identityParams.value.includes(name) && !name.startsWith('_auth_'))
+  const used = sqlNames.value.filter(name => !identityParams.value.includes(name) && !name.startsWith('_auth_') && !name.startsWith(STAFF_PARAM_PREFIX))
   const untouched = (param: Field) => autoParams.has(param.name) && param.type === 'string' && param.required
   form.value.params = form.value.params.filter(param => used.includes(param.name) || !untouched(param))
   for (const name of used.filter(name => !form.value.params.some(param => param.name === name))) {
@@ -491,11 +501,14 @@ onMounted(async () => {
         <el-form-item label="数据源" required data-check="datasource" data-tour="datasource"><el-select v-model="form.datasourceId" placeholder="选择 PostgreSQL 数据源" style="width: 100%"><el-option v-for="source in sources" :key="source.id" :label="source.enabled ? source.name : `${source.name}（已停用）`" :value="source.id" /></el-select><div v-if="!sources.length" class="field-help">还没有数据源，请先在「连接 → 数据库」中添加。</div></el-form-item>
         <el-form-item label="SELECT SQL" required data-check="sql" data-tour="sql">
           <SqlEditor ref="sqlEditor" v-model="form.sql" :readonly="readOnly" run-label="执行测试" :placeholder="form.mode === 'REALTIME' ? 'SELECT id, name FROM customer WHERE id = :id' : 'SELECT id, name FROM product ORDER BY id'" @blur="syncParams" @run="test" />
-          <div v-if="form.mode === 'REALTIME' && !readOnly && (form.params.some(param => param.name) || identityParams.length)" class="param-chips">
+          <div v-if="form.mode === 'REALTIME' && !readOnly && (form.params.some(param => param.name) || identityParams.length || staffParams.length)" class="param-chips">
             <span class="muted">插入参数</span>
             <el-button v-for="param in form.params.filter(param => param.name)" :key="param.name" size="small" @click="insertParam(param.name)">:{{ param.name }}</el-button>
             <el-tooltip v-for="name in identityParams" :key="name" content="身份参数：由身份服务提供，调用者不能覆盖" placement="top">
               <el-button size="small" type="primary" plain @click="insertParam(name)">:{{ name }}</el-button>
+            </el-tooltip>
+            <el-tooltip v-for="param in staffParams" :key="param.name" :content="`人员目录参数：调用人在人员目录中的${param.column ? `「${param.column}」列` : '字段'}，文本类型，空值为 NULL；与数字列比较时请转换类型，如 :${param.name}::int`" placement="top">
+              <el-button size="small" type="success" plain @click="insertParam(param.name)">:{{ param.name }}</el-button>
             </el-tooltip>
           </div>
         </el-form-item>

@@ -131,15 +131,16 @@
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/admin/directory` | 成员 | 本租户目录状态，含 `usingShared`、`sharedDirectory`、`shared`、`usedByOtherTenants` |
-| PUT | `/admin/directory` | 管理员 | 保存同步配置（含 `version`）；目录共享期间只有平台管理员可以保存（403） |
+| PUT | `/admin/directory` | 管理员 | 保存同步配置（含 `version`）；`mapping.extras` 为扩展字段 `[{name, column}]`（最多 20 个）。目录共享期间只有平台管理员可以保存（403）；移除接口正在使用的字段时返回 409 |
 | PUT | `/admin/directory/sharing` | 平台管理员 | `{shared}`：把本租户的目录共享给所有租户 |
-| PUT | `/admin/directory/source` | 管理员 | `{useShared}`：人员授权改用共享目录或切回自己的 |
+| PUT | `/admin/directory/source` | 管理员 | `{useShared}`：人员授权改用共享目录或切回自己的；目标目录缺少本租户接口正在使用的字段时返回 409 |
 | POST | `/admin/directory/preview`、`/admin/directory/sync` | 管理员 | 预览 SQL 和映射、立即同步 |
 | GET | `/admin/directory/history` | 成员 | 同步历史（游标分页，`limit` 默认 50，最大 200） |
 | GET | `/admin/directory/history/:id/candidate` | 成员 | 待覆盖批次的差异（页码分页，`pageSize` 默认 50，最大 200） |
 | POST | `/admin/directory/history/:id/force` | 管理员 | 强制覆盖；目录共享期间只有平台管理员可以执行（403） |
 | GET | `/admin/directory/members?search=` | 成员 | 授权依据的目录中的人员（页码分页，`pageSize` 默认 50，最大 200） |
 | GET | `/admin/directory/options` | 成员 | 部门、用工方式、岗位选项 |
+| GET | `/admin/directory/parameters` | 成员 | 实时查询 SQL 可引用的人员目录参数 `[{name, column}]`（如 `_staff_post_1`）；`column` 为映射的结果列，使用共享目录时为 `null` |
 | POST | `/admin/access/preview` | 成员 | `{policy, staffNo}`，预览人员授权结果 |
 
 ## 7. 接口、项目与数据

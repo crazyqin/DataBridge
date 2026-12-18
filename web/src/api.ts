@@ -16,11 +16,19 @@ export interface DepartmentScope { path: (string | null)[]; descendants: boolean
 export interface AccessRule { staffNos: string[]; departments: DepartmentScope[]; employmentUnified: string[]; employmentLocal: string[]; posts: string[] }
 export interface AccessPolicy { enabled: boolean; staffBinding: string; allow: AccessRule[]; deny: AccessRule[] }
 export interface AccessDecision { allowed: boolean; reason: string; staffNo: string | null; rule: string | null; directoryVersion: number; policyVersion: number | null }
-export interface StaffMember { staffNo: string; name: string; department: (string | null)[]; employmentUnified: string | null; employmentLocal: string | null; posts: string[] }
+export interface StaffMember {
+  staffNo: string; name: string; department: (string | null)[]; employmentUnified: string | null; employmentLocal: string | null; posts: string[]
+  /** Every mapped column by parameter name (realtime SQL uses them as :_staff_<name>); absent before the first sync of 2.5.0. */
+  fields?: Record<string, string | null>
+}
 export interface DirectoryConfig {
   datasourceId: number; sql: string; cron: string; timezone: string; scheduled: boolean; timeoutSeconds: number; maxRows: number; changeThreshold: number
-  mapping: { staffNo: string; name: string; departments: string[]; employmentUnified: string; employmentLocal: string; posts: string[] }
+  mapping: { staffNo: string; name: string; departments: string[]; employmentUnified: string; employmentLocal: string; posts: string[]; extras?: { name: string; column: string }[] }
 }
+/** Realtime SQL refers to fields of the caller's directory record as :_staff_<name>. */
+export const STAFF_PARAM_PREFIX = '_staff_'
+/** Parameter names of the fixed fields; the rest of a record's fields are extras. */
+export const FIXED_STAFF_FIELD = /^(no|name|employment_unified|employment_local|department_\d+|post_\d+)$/
 export const defaultAccessPolicy = (enabled = true): AccessPolicy => ({ enabled, staffBinding: '', allow: [], deny: [] })
 export const STUDIO_ACTION_LABELS = { feedback: '提交反馈', status: '查询状态', withdraw: '撤回反馈', 'skill-check': '检查 Skill', 'skill-download': '下载 Skill' }
 

@@ -486,6 +486,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.get('/admin/directory/history', c => admin(c, apis.directory.history(tenantOf(c), cursor(c.req.query(), 200, 50))))
   app.get('/admin/directory/members', c => admin(c, apis.directory.members(tenantOf(c), (c.req.query('search') ?? '').slice(0, 200), paging(c.req.query(), 200, 50))))
   app.get('/admin/directory/options', c => admin(c, apis.directory.options(tenantOf(c))))
+  app.get('/admin/directory/parameters', c => admin(c, apis.directory.parameters(tenantOf(c))))
   app.get('/admin/directory/history/:id/candidate', c => admin(c, apis.directory.candidate(tenantOf(c), id(c.req.param('id')), paging(c.req.query(), 200, 50))))
   app.post('/admin/directory/history/:id/force', audited('强制覆盖人员目录'), tenantAdmin,
     c => admin(c, apis.directory.force(tenantOf(c), id(c.req.param('id')), sharingActor(c))))
@@ -587,7 +588,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       return admin(c, { elapsedMs: Math.round(performance.now() - started), response: parse(await response.text()),
         externalAuthTrace: c.get('externalAuthTrace'), authorization: c.get('authorization') })
     }
-    const rows = await apis.realtime(draft, body(input.params ?? {}), { truncate: true, identity }).catch(withDetail)
+    const rows = await apis.realtime({ ...draft, tenantId }, body(input.params ?? {}), { truncate: true, identity }).catch(withDetail)
     // rowsJson is the result as the API returns it: the admin JSON sends numbers a browser would round as strings.
     return admin(c, { elapsedMs: Math.round(performance.now() - started), count: rows.length, rows, rowsJson: stringify(rows),
       authorization: c.get('authorization'), ...(c.get('externalAuthTrace') ? { externalAuthTrace: c.get('externalAuthTrace') } : {}) })
