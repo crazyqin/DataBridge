@@ -94,12 +94,7 @@ test('a backup that fails or is interrupted by a restart leaves no files, and on
     assert.deepEqual(readdirSync(join(dir, 'backups', 'online')), [])
     const backups = new Backups(db, config)
     await backups.initialize()
-    const run = async () => {
-      await backups.start('quick', 'admin')
-      for (let i = 0; i < 500 && backups.list()[0].status === 'RUNNING'; i++) await new Promise(resolve => setTimeout(resolve, 20))
-      return backups.list()[0]
-    }
-    for (let i = 0; i < 4; i++) assert.equal((await run()).status, 'READY')
+    for (let i = 0; i < 4; i++) assert.equal((await runOnce(backups)).status, 'READY')
     assert.equal(backups.list().filter(backup => backup.status === 'READY').length, 3)
     assert.equal(readdirSync(join(dir, 'backups', 'online')).length, 3)
     // A restart during a backup: the record fails and its partial directory goes.
@@ -112,4 +107,90 @@ test('a backup that fails or is interrupted by a restart leaves no files, and on
   } finally {
     db.close(); rmSync(dir, { recursive: true, force: true })
   }
+})
+
+/** Backups with a stand-in worker (test/fixtures/backup-fake-worker.ts) behaving as mode says. */
+async function withFakes(run: (context: { backups: Backups; dir: string; config: ReturnType<typeof loadConfig>; db: ReturnType<typeof openDb>
+  as: (mode: string) => void }) => Promise<void>, timeoutMs = 60_000) {
+  const dir = mkdtempSync(join(tmpdir(), 'databridge-backup-fake-'))
+  const config = loadConfig({ DATA_DIR: dir, WEB_DIR: join(dir, 'none') })
+  const db = openDb(config.dbFile)
+  const backups = new Backups(db, config, { timeoutMs, workerUrl: new URL('./fixtures/backup-fake-worker.ts', import.meta.url) })
+  await backups.initialize()
+  const previous = process.env.BACKUP_FAKE
+  try {
+    await run({ backups, dir, config, db, as: mode => { process.env.BACKUP_FAKE = mode } })
+  } finally {
+    process.env.BACKUP_FAKE = previous
+    await backups.close()
+    db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+const runOnce = async (backups: Backups) => {
+  await backups.start('quick', 'admin')
+  for (let i = 0; i < 500 && backups.list()[0].status === 'RUNNING'; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  // end() runs after the worker exits; wait until the lock is free again.
+  for (let i = 0; i < 500 && (backups as unknown as { busy: boolean }).busy; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  return backups.list()[0]
+}
+
+test('backups whose check fails are recorded as failed, keep no archive, and never push out a good backup', async () => {
+  await withFakes(async ({ backups, dir, as }) => {
+    as('good')
+    const good = await runOnce(backups)
+    assert.deepEqual([good.status, good.checkOk], ['READY', true])
+    as('bad-check')
+    for (let i = 0; i < 4; i++) {
+      const bad = await runOnce(backups)
+      assert.deepEqual([bad.status, bad.checkOk], ['FAILED', false])
+      assert.match(bad.error!, /完整性检查未通过/)
+      // The report, sizes and hashes stay for diagnosis.
+      assert.match(bad.checkResult!, /btreeInitPage/)
+      assert.equal(bad.dbSha256, 'a'.repeat(64))
+      await assert.rejects(backups.download(bad.id), /尚未完成|不存在/)
+    }
+    // The only good backup is still there, with its archive.
+    assert.deepEqual(backups.list().filter(backup => backup.status === 'READY').map(backup => backup.id), [good.id])
+    assert.deepEqual(readdirSync(join(dir, 'backups', 'online')), [good.filename])
+    // Good backups are the ones counted: the newest three stay.
+    as('good')
+    const ids = [good.id]
+    for (let i = 0; i < 3; i++) ids.push((await runOnce(backups)).id)
+    assert.deepEqual(backups.list().filter(backup => backup.status === 'READY').map(backup => backup.id), ids.slice(1).reverse())
+    assert.equal(readdirSync(join(dir, 'backups', 'online')).length, 3)
+  })
+})
+
+test('only one backup starts when two are asked for at once, and every way a backup ends frees the next', async () => {
+  await withFakes(async ({ backups, dir, as }) => {
+    as('hang')
+    const results = await Promise.allSettled([backups.start('quick', 'a'), backups.start('quick', 'b')])
+    assert.deepEqual(results.map(result => result.status).sort(), ['fulfilled', 'rejected'])
+    assert.equal((results.find(result => result.status === 'rejected') as PromiseRejectedResult).reason.status, 409)
+    assert.equal(backups.list().length, 1)
+    // The hanging one times out (300 ms here); its files go and the next can start.
+    for (let i = 0; i < 300 && (backups as unknown as { busy: boolean }).busy; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    const timedOut = backups.list()[0]
+    assert.equal(timedOut.status, 'FAILED')
+    assert.match(timedOut.error!, /未完成，已停止/)
+    for (const [mode, reason] of [['crash', /备份未完成/], ['archive-error', /no space left/]] as const) {
+      as(mode)
+      const ended = await runOnce(backups)
+      assert.equal(ended.status, 'FAILED', mode)
+      assert.match(ended.error!, reason)
+    }
+    as('good')
+    assert.equal((await runOnce(backups)).status, 'READY')
+    assert.equal(readdirSync(join(dir, 'backups', 'online')).filter(name => name.endsWith('.partial')).length, 0)
+  }, 300)
+})
+
+test('a backup that cannot start leaves no lock behind', async () => {
+  await withFakes(async ({ config, db }) => {
+    const broken = new Backups(db, { ...config, dbFile: join(config.dataDir, 'missing.db') })
+    // Each attempt fails for its own reason, not with 409: the first one did not keep the lock.
+    for (let i = 0; i < 2; i++) await assert.rejects(broken.start('quick', 'admin'), (error: NodeJS.ErrnoException) => error.code === 'ENOENT')
+  })
 })

@@ -67,8 +67,9 @@ onBeforeUnmount(() => clearTimeout(timer))
       </el-table-column>
       <el-table-column label="完整性检查" min-width="140">
         <template #default="{ row }">
-          <span v-if="row.checkResult">{{ row.check === 'full' ? 'integrity_check' : 'quick_check' }}：{{ row.checkResult }}</span>
-          <span v-else-if="row.error" class="error">{{ row.error }}</span><span v-else class="muted">—</span>
+          <span v-if="row.checkResult" :title="row.checkResult">{{ row.check === 'full' ? 'integrity_check' : 'quick_check' }}：{{ row.checkResult.split('\n')[0] }}</span>
+          <span v-else-if="!row.error" class="muted">—</span>
+          <div v-if="row.status === 'FAILED' && row.error" class="error">{{ row.error }}</div>
         </template>
       </el-table-column>
       <el-table-column label="数据库 / 备份包" min-width="150">
@@ -94,7 +95,7 @@ onBeforeUnmount(() => clearTimeout(timer))
     <template #header><strong>说明与恢复步骤</strong></template>
     <ul class="notes">
       <li>备份包（tar.gz）包含 <code>databridge.db</code>、<code>secret.key</code>、<code>manifest.json</code>（版本、检查结果和 SHA-256）和恢复说明 <code>RESTORE.txt</code>。<code>secret.key</code> 可解密数据源密码等配置，备份包只能由平台管理员下载，下载会记入操作审计，请妥善保管。</li>
-      <li>保留最近 3 份，保存在数据卷的 <code>backups/online/</code> 目录；需要约两倍数据库大小的磁盘空间。失败时不留下未完成的文件，也不影响正在运行的服务。</li>
+      <li>保留最近 3 份完整性检查通过的备份，保存在数据卷的 <code>backups/online/</code> 目录；需要约两倍数据库大小的磁盘空间。检查未通过的备份标记为失败、删除备份包、保留检查结果，不占用保留名额。失败时不留下未完成的文件，也不影响正在运行的服务。同一时间只能进行一个备份。</li>
       <li>复制期间数据库日志暂时无法回写到复制开始之后，批量同步会相应放慢；接口调用不受影响。</li>
       <li>恢复：停止容器 → 先用 <code>scripts/backup.sh</code> 备份当前数据卷 → 把备份包中的 <code>databridge.db</code> 和 <code>secret.key</code> 复制到数据卷并删除 <code>databridge.db-wal</code>、<code>databridge.db-shm</code> → 用不低于备份时版本的镜像启动。管理页面不提供直接覆盖生产数据库的操作。</li>
       <li>停服备份脚本 <code>scripts/backup.sh</code> 照常可用。</li>
