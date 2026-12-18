@@ -159,7 +159,9 @@ export async function runStatements(pool: pg.Pool, statements: Statement[], time
   let cancelling: Promise<void> | undefined
   const onAbort = () => {
     aborted = true
-    cancelling = cancelBackend(pool.options as pg.ClientConfig, (client as unknown as { processID?: number }).processID)
+    // The pool keeps the password as a property a spread does not copy.
+    const options = pool.options as pg.ClientConfig
+    cancelling = cancelBackend({ ...options, password: options.password }, (client as unknown as { processID?: number }).processID)
   }
   signal?.addEventListener('abort', onAbort, { once: true })
   let broken = false
