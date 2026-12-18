@@ -49,7 +49,7 @@ function entry(at: number, ok: boolean, options: { auth?: boolean; name?: string
       api: { name: options.name ?? '星辰查询' } as never },
     ...(options.auth ? { externalAuthTrace: { at: new Date(at).toISOString(), elapsedMs: 20, ok: true, error: null, detail: null, redacted: true,
       request: { method: 'POST', url: 'https://uap.example/verify', headers: { authorization: '[REDACTED]' }, body: 'x'.repeat(2000), truncated: false },
-      response: { status: 200, statusText: 'OK', headers: {}, body: JSON.stringify({ active: true, staff: '400440', pad: 'y'.repeat(1500) }), truncated: false },
+      response: { status: 200, statusText: 'OK', headers: {}, body: JSON.stringify({ active: true, staff: 'S000001', pad: 'y'.repeat(1500) }), truncated: false },
       checks: [] } as never } : {}),
   }
 }
