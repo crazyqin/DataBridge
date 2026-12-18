@@ -93,7 +93,11 @@ test('a reader that holds the log back slows a large write down without stopping
     assert.ok(checkpointer.status.passes < stats.waitMs / 100 + 60, `${checkpointer.status.passes} passes in ${stats.waitMs} ms of waiting`)
     reader.exec('COMMIT')
     reader.close()
+    // The writes go on and get the log copied back; once it all is, the next commit starts the log over. Copying the
+    // 8 MB can take longer than these writes' short waits on a slow disk, so the test waits for it rather than a time.
     await largeWrite(db, 3)
+    await until(() => checkpointer.wal().pendingBytes === 0, 'the log was copied back')
+    await largeWrite(db, 1)
     assert.ok(checkpointer.wal().logBytes < 2 * MiB, `the log holds ${checkpointer.wal().logBytes} bytes`)
   })
 })
