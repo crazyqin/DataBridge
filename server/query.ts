@@ -119,13 +119,18 @@ async function objects(result: RawResult, timing?: QueryTiming): Promise<QueryRe
 
 /** Runs one read-only statement and returns at most maxRows rows. */
 export async function runQuery(pool: pg.Pool, text: string, values: (string | null)[],
-                               options: { timeoutSeconds: number; maxRows: number }, timing?: QueryTiming): Promise<QueryResult> {
-  const [result] = await runStatements(pool, [{ text, values, maxRows: options.maxRows }], options.timeoutSeconds, timing)
+                               options: { timeoutSeconds: number; maxRows: number }, timing?: QueryTiming, signal?: AbortSignal): Promise<QueryResult> {
+  const [result] = await runStatements(pool, [{ text, values, maxRows: options.maxRows }], options.timeoutSeconds, timing, signal)
   return result
 }
 
-/** Runs statements in one read-only transaction; with several, they all see the same snapshot. */
-export async function runStatements(pool: pg.Pool, statements: Statement[], timeoutSeconds: number, timing?: QueryTiming): Promise<QueryResult[]> {
+/**
+ * Runs statements in one read-only transaction; with several, they all see the same snapshot. When signal aborts (every
+ * caller has gone), the statement is cancelled in the database too and the call fails with 499.
+ */
+export async function runStatements(pool: pg.Pool, statements: Statement[], timeoutSeconds: number, timing?: QueryTiming,
+                                    signal?: AbortSignal): Promise<QueryResult[]> {
+  if (signal?.aborted) throw new SourceError(499, '调用方已断开', 'aborted before start')
   let client: pg.PoolClient
   const asked = performance.now()
   if (timing) timing.pool = { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount, max: pool.options.max ?? 10 }
@@ -150,6 +155,13 @@ export async function runStatements(pool: pg.Pool, statements: Statement[], time
   // restart, terminated backend) would otherwise emit an unhandled 'error' and end the process. The query fails anyway.
   const dropped = () => {}
   client.on('error', dropped)
+  let aborted = false
+  let cancelling: Promise<void> | undefined
+  const onAbort = () => {
+    aborted = true
+    cancelling = cancelBackend(pool.options as pg.ClientConfig, (client as unknown as { processID?: number }).processID)
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
   let broken = false
   let timer: NodeJS.Timeout | undefined
   // Backstop for a hung network, covering every round trip: the server-side timeout normally fires first.
@@ -164,6 +176,7 @@ export async function runStatements(pool: pg.Pool, statements: Statement[], time
   }
   const results: RawResult[] = []
   try {
+    if (signal?.aborted) throw new SourceError(499, '调用方已断开', 'aborted while waiting for a connection')
     const started = performance.now()
     await bounded(client.query(statements.length > 1 ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN READ ONLY'))
     await bounded(client.query(`SET LOCAL statement_timeout = ${timeoutSeconds * 1000}`))
@@ -172,11 +185,16 @@ export async function runStatements(pool: pg.Pool, statements: Statement[], time
   } catch (error) {
     // PostgreSQL errors leave the connection usable; network failures and our deadline do not.
     const fromServer = /^[0-9A-Z]{5}$/.test(String((error as { code?: unknown }).code ?? ''))
-    broken = error instanceof SourceError || (!fromServer && !(error instanceof HttpError))
+    broken = (error instanceof SourceError && error.status !== 499) || (!fromServer && !(error instanceof HttpError))
+    if (aborted) throw new SourceError(499, '调用方已断开', String((error as Error).message ?? error))
     const failure = sourceError(error)
     if (failure.status === 504) count(pool, 'queryTimeouts')
     throw failure
   } finally {
+    signal?.removeEventListener('abort', onAbort)
+    // The cancel request goes over a connection of its own; the connection is reused only after it arrived, so that it
+    // cannot cancel the next caller's statement.
+    if (cancelling) await cancelling
     if (!broken) await bounded(client.query('ROLLBACK')).catch(() => { broken = true })
     clearTimeout(timer)
     client.off('error', dropped)

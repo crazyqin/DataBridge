@@ -793,7 +793,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
         const queryTiming: QueryCallTiming = { slots: null, acquireMs: 0, newConnection: false, pool: null, executeMs: 0, readMs: 0,
           convertMs: 0, serializeMs: 0, joined: null }
         diagnostic.trace.queryTiming = queryTiming
-        const call: CallOptions = { requestId, timing, joined: leader => { queryTiming.joined = leader },
+        const call: CallOptions = { requestId, timing, signal: c.req.raw.signal, joined: leader => { queryTiming.joined = leader },
           slot: () => {
             queryTiming.slots = queries.usage(api.tenantId)
             return queries.take(api.tenantId)

@@ -104,6 +104,8 @@ export interface CallOptions {
   slot?: () => (() => void) | undefined
   /** Told the request ID of the identical call whose result this one takes. */
   joined?: (leader: string) => void
+  /** The caller's own: when it aborts, the call stops waiting (499); its query is cancelled once nobody waits for it. */
+  signal?: AbortSignal
 }
 
 export type Row = Record<string, Json>
@@ -983,10 +985,10 @@ export class Apis {
     const sourceSql = `(${sql}) AS databridge_source`
     // One snapshot for both, so the total matches the page even while the source changes.
     const [count, result] = await this.flight(api, call, { sql, values, page, pageSize, identity, source: [source.id, source.version] },
-      () => runStatements(pool, [
+      signal => runStatements(pool, [
         { text: `SELECT count(*)::text AS total FROM ${sourceSql}`, values, maxRows: 1 },
         { text: `SELECT * FROM ${sourceSql} LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, values, maxRows: pageSize },
-      ], api.timeoutSeconds, call.timing))
+      ], api.timeoutSeconds, call.timing, signal))
     const total = Number(count.rows[0].total)
     if (!Number.isSafeInteger(total)) throw new HttpError(422, '结果总数过大，无法分页')
     return { rows: result.rows, total, page, pageSize }
@@ -998,7 +1000,7 @@ export class Apis {
     const call = options.call ?? {}
     const { sql, values, pool, source } = this.realtimeStatement(api, input, options.identity)
     const result = await this.flight(api, call, { sql, values, identity: options.identity, source: [source.id, source.version] },
-      () => runQuery(pool, sql, values, api, call.timing))
+      signal => runQuery(pool, sql, values, api, call.timing, signal))
     if (result.truncated && !options.truncate) throw new HttpError(422, `查询结果超过最大行数 ${api.maxRows}`)
     return result.rows
   }
@@ -1009,16 +1011,16 @@ export class Apis {
    */
   private flight<T>(api: Partial<Pick<Api, 'id' | 'tenantId' | 'version' | 'coalesce' | 'timeoutSeconds'>>, call: CallOptions,
                     parts: { sql: string; values: (string | null)[]; identity?: QueryIdentity; source: number[]; page?: number; pageSize?: number },
-                    work: () => Promise<T>): Promise<T> {
-    const run = async () => {
+                    work: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+    const run = async (signal?: AbortSignal) => {
       const release = call.slot ? call.slot() : () => {}
       if (!release) throw new HttpError(503, '服务繁忙，请稍后再试')
-      try { return await work() } finally { release() }
+      try { return await work(signal) } finally { release() }
     }
-    if (!call.requestId || api.id === undefined) return run()
+    if (!call.requestId || api.id === undefined) return run(call.signal)
     const key = Flights.key({ tenant: api.tenantId, api: api.id, version: api.version, source: parts.source, sql: parts.sql, values: parts.values,
       page: parts.page, pageSize: parts.pageSize, identity: (parts.identity ?? null) as Json })
-    return this.flights.run(api.id, key, call.requestId, api.coalesce === true, ((api.timeoutSeconds ?? 10) + 5) * 1000, run, call.joined)
+    return this.flights.run(api.id, key, call.requestId, api.coalesce === true, ((api.timeoutSeconds ?? 10) + 5) * 1000, run, call.joined, call.signal)
   }
 
   private realtimeStatement(api: Pick<Api, 'auth' | 'externalAuth' | 'datasourceId' | 'sql' | 'params'>, input: JsonObject, identity?: QueryIdentity) {

@@ -19,7 +19,36 @@ export interface FlightStats {
   since: string
 }
 
-interface Flight<T> { promise: Promise<T>; leader: string; callers: number }
+interface Flight<T> {
+  promise: Promise<T>
+  leader: string
+  /** Callers waiting for it; when the last one leaves before it ends, the query is cancelled. */
+  callers: number
+  controller: AbortController
+}
+
+const gone = () => new HttpError(499, '调用方已断开')
+
+/**
+ * Waits for a flight on behalf of one caller: until it ends, the caller's own signal aborts (499) or its own time is
+ * up (504). Whichever way the caller leaves, it stops counting; the last to leave a flight still running cancels it.
+ */
+async function wait<T>(flight: Flight<T>, signal: AbortSignal | undefined, waitMs: number, leave: () => void): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  let onAbort: (() => void) | undefined
+  try {
+    if (signal?.aborted) throw gone()
+    return await Promise.race([flight.promise, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new HttpError(504, '等待相同请求的结果超时')), waitMs)
+      onAbort = () => reject(gone())
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })])
+  } finally {
+    clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener('abort', onAbort)
+    leave()
+  }
+}
 
 export class Flights {
   /** Keys in flight above which calls run on their own; joined callers per key above which further ones do. */
@@ -49,43 +78,50 @@ export class Flights {
   }
 
   /**
-   * Runs work, or with join waits for the identical call already running (at most waitMs; a caller that gives up
-   * leaves the others waiting). joined is told the running call's request ID.
+   * Runs work, or with join waits for the identical call already running. Each caller waits on its own: its signal
+   * (the request's) makes it leave at once with 499, and it waits at most waitMs (504); others keep waiting. work gets a
+   * signal of its own, aborted only when every caller has left before it ended, to cancel the query in the database.
+   * joined is told the running call's request ID.
    */
-  async run<T>(apiId: number, key: string, requestId: string, join: boolean, waitMs: number, work: () => Promise<T>,
-               joined?: (leader: string) => void): Promise<T> {
+  async run<T>(apiId: number, key: string, requestId: string, join: boolean, waitMs: number, work: (signal: AbortSignal) => Promise<T>,
+               joined?: (leader: string) => void, signal?: AbortSignal): Promise<T> {
     const stats = this.statsOf(apiId)
     stats.calls++
+    if (signal?.aborted) throw gone()
     const running = this.flights.get(key) as Flight<T> | undefined
     if (running) {
       stats.duplicates++
       stats.peak = Math.max(stats.peak, running.callers + 1)
       if (join && running.callers <= Flights.MAX_JOINED) {
         stats.joined++
-        running.callers++
         joined?.(running.leader)
-        let timer: NodeJS.Timeout | undefined
-        try {
-          return await Promise.race([running.promise, new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new HttpError(504, '等待相同请求的结果超时')), waitMs)
-          })])
-        } finally {
-          clearTimeout(timer)
-          running.callers--
-        }
+        return this.follow(key, running, signal, waitMs)
       }
-      // Not joined: the call runs on its own and is counted while it runs.
+      // Not joined: the call runs on its own, with its own cancellation, and is counted while it runs.
       running.callers++
-      try { return await work() } finally { running.callers-- }
+      try { return await work(signal ?? new AbortController().signal) } finally { running.callers-- }
     }
-    if (this.flights.size >= Flights.MAX_KEYS) return work()
-    const flight: Flight<T> = { promise: work(), leader: requestId, callers: 1 }
+    if (this.flights.size >= Flights.MAX_KEYS) return work(signal ?? new AbortController().signal)
+    const controller = new AbortController()
+    const flight: Flight<T> = { promise: work(controller.signal), leader: requestId, callers: 0, controller }
+    // Nobody may be waiting when it fails (all left); the failure is theirs to see, not an unhandled rejection.
+    flight.promise.catch(() => {})
     stats.peak = Math.max(stats.peak, 1)
     this.flights.set(key, flight as Flight<unknown>)
-    try {
-      return await flight.promise
-    } finally {
-      this.flights.delete(key)
-    }
+    void flight.promise.finally(() => { if (this.flights.get(key) === flight) this.flights.delete(key) }).catch(() => {})
+    return this.follow(key, flight, signal, waitMs)
+  }
+
+  private follow<T>(key: string, flight: Flight<T>, signal: AbortSignal | undefined, waitMs: number): Promise<T> {
+    flight.callers++
+    let settled = false
+    void flight.promise.then(() => { settled = true }, () => { settled = true })
+    return wait(flight, signal, waitMs, () => {
+      flight.callers--
+      if (flight.callers > 0 || settled) return
+      // The last caller left before the result: cancel the query, and let identical calls from now on start their own.
+      if (this.flights.get(key) === flight) this.flights.delete(key)
+      flight.controller.abort()
+    })
   }
 }

@@ -46,6 +46,53 @@ test('identical calls in flight share one run; callers give up on their own; not
   assert.equal(await flights.run(3, 'k3', 'r10', true, 1000, slow('i')), 'i')
 })
 
+test('each caller of a shared call can leave on its own; the work is cancelled only when all have left', async () => {
+  const flights = new Flights()
+  const signals: AbortSignal[] = []
+  let runs = 0
+  const slow = (value: string, ms = 200) => (signal: AbortSignal) => {
+    runs++
+    signals.push(signal)
+    return new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(value), ms)
+      signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('cancelled')) })
+    })
+  }
+  const abortAt = (ms: number) => { const controller = new AbortController(); setTimeout(() => controller.abort(), ms); return controller.signal }
+  const timed = async <T>(work: Promise<T>) => { const started = performance.now(); try { return { value: await work, ms: performance.now() - started } } catch (error) { return { error: error as { status: number }, ms: performance.now() - started } } }
+
+  // The first caller leaves: the others still get the result, and the work is not cancelled.
+  let [first, second] = await Promise.all([timed(flights.run(1, 'a', 'r1', true, 5000, slow('A'), undefined, abortAt(50))),
+    timed(flights.run(1, 'a', 'r2', true, 5000, slow('B')))])
+  assert.deepEqual([first.error?.status, second.value, runs], [499, 'A', 1])
+  assert.ok(first.ms < 150, `left after ${first.ms} ms`)
+  assert.equal(signals[0].aborted, false)
+
+  // A follower leaves: it returns at once, the first caller gets the result.
+  ;[first, second] = await Promise.all([timed(flights.run(1, 'b', 'r3', true, 5000, slow('C'))),
+    timed(flights.run(1, 'b', 'r4', true, 5000, slow('D'), undefined, abortAt(50)))])
+  assert.deepEqual([first.value, second.error?.status, runs], ['C', 499, 2])
+  assert.ok(second.ms < 150)
+
+  // Everybody leaves: the work is cancelled, and an identical call from then on runs anew.
+  const all = await Promise.all([timed(flights.run(1, 'c', 'r5', true, 5000, slow('E'), undefined, abortAt(30))),
+    timed(flights.run(1, 'c', 'r6', true, 5000, slow('F'), undefined, abortAt(60)))])
+  assert.deepEqual(all.map(result => result.error?.status), [499, 499])
+  assert.equal(signals[2].aborted, true)
+  assert.equal(await flights.run(1, 'c', 'r7', true, 5000, slow('G', 10)), 'G')
+  assert.equal(runs, 4)
+
+  // Each waits its own time: the impatient one gets 504, the other the result.
+  ;[first, second] = await Promise.all([timed(flights.run(1, 'd', 'r8', true, 5000, slow('H'))),
+    timed(flights.run(1, 'd', 'r9', true, 40, slow('I')))])
+  assert.deepEqual([first.value, second.error?.status], ['H', 504])
+  // A caller already gone does not start or join anything.
+  const gone = new AbortController()
+  gone.abort()
+  await assert.rejects(flights.run(1, 'e', 'r10', true, 5000, slow('J'), undefined, gone.signal), (error: { status: number }) => error.status === 499)
+  assert.equal(runs, 5)
+})
+
 test('the key tells apart everything that can change a result, including who calls', () => {
   const base = { tenant: 1, api: 7, version: 3, source: [2, 5], sql: 'SELECT $1', values: ['x'], identity: { staff: 'A' } }
   const key = Flights.key(base)
@@ -94,6 +141,64 @@ test('a realtime API that coalesces serves identical concurrent calls from one q
       assert.equal(apis.save(DEFAULT_TENANT, undefined, { name: 'm', code: 'm', path: '/open/m', mode: 'MANUAL', auth: 'PUBLIC',
         fields: [{ name: 'a', type: 'string' }], coalesce: true }).coalesce, false)
     } finally {
+      apis.stopSchedules(); await apis.close(); await sources.closeAll(); db.close(); rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+test('a caller that goes away while a shared realtime query runs is logged as 499; the query is cancelled when nobody waits',
+  { skip: !PG_URL && 'set TEST_PG_URL to run integration tests' }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'databridge-flights-cancel-'))
+    const config = loadConfig({ DATA_DIR: dir, WEB_DIR: join(dir, 'none') })
+    const db = openDb(config.dbFile), sources = new Sources(db, config), apis = new Apis(db, sources, config), logs = new Logs(db)
+    const app = createApp({ config, db, auth: new Auth(db, config), sources, apis, logs })
+    const url = new URL(PG_URL!)
+    const pg = (await import('pg')).default
+    const probe = new pg.Client({ host: url.hostname, port: Number(url.port || 5432), database: url.pathname.slice(1),
+      user: decodeURIComponent(url.username), password: decodeURIComponent(url.password) })
+    await probe.connect()
+    try {
+      const source = sources.save(DEFAULT_TENANT, undefined, { name: 'pg', host: url.hostname, port: Number(url.port || 5432), database: url.pathname.slice(1),
+        username: decodeURIComponent(url.username), password: decodeURIComponent(url.password) })
+      apis.save(DEFAULT_TENANT, undefined, { name: 'slow', code: 'slow', path: '/open/slow', mode: 'REALTIME', auth: 'PUBLIC', enabled: true,
+        datasourceId: source.id, sql: 'SELECT :id AS id, pg_backend_pid() AS pid FROM pg_sleep(1)', params: [{ name: 'id', type: 'integer' }], coalesce: true })
+      const call = async (query: string, abortAfter?: number) => {
+        const controller = new AbortController()
+        if (abortAfter !== undefined) setTimeout(() => controller.abort(), abortAfter)
+        const started = performance.now()
+        const response = await app.request(`/open/slow?${query}`, { signal: controller.signal })
+        return { status: response.status, ms: performance.now() - started, body: response.status === 200 ? await response.json() : null }
+      }
+      const logged = () => logs.list({ tenantId: DEFAULT_TENANT, unrouted: false }, {}).items
+        .map(item => ({ status: item.status, ok: item.ok, error: item.error, joined: logs.detail({ tenantId: DEFAULT_TENANT, unrouted: false }, item.id).request?.queryTiming?.joined ?? null }))
+      const running = async () => Number((await probe.query("SELECT count(*) AS n FROM pg_stat_activity WHERE query LIKE '%pg_sleep(1)%' AND state = 'active' AND pid <> pg_backend_pid()")).rows[0].n)
+
+      // The second caller leaves after 50 ms: it returns at once and is logged as 499, the first still gets its rows.
+      const [first, second] = await Promise.all([call('id=1'), new Promise<Awaited<ReturnType<typeof call>>>(resolve => setTimeout(() => resolve(call('id=1', 50)), 20))])
+      assert.deepEqual([first.status, second.status], [200, 499])
+      assert.ok(second.ms < 400, `the second waited ${second.ms} ms`)
+      assert.equal(first.body.data[0].id, 1)
+      let entries = logged()
+      assert.deepEqual(entries.map(entry => [entry.status, entry.ok, entry.error]).sort(), [[200, true, null], [499, false, '调用方已断开']])
+      assert.ok(entries.find(entry => entry.status === 499)!.joined)
+
+      // The first caller leaves: the query goes on for the one still waiting.
+      const [leaving, staying] = await Promise.all([call('id=2', 50), new Promise<Awaited<ReturnType<typeof call>>>(resolve => setTimeout(() => resolve(call('id=2')), 20))])
+      assert.deepEqual([leaving.status, staying.status, staying.body.data[0].id], [499, 200, 2])
+
+      // Everybody leaves: the query is cancelled in the database within moments, and its slot and connection are free.
+      const both = Promise.all([call('id=3', 50), call('id=3', 80)])
+      await new Promise(resolve => setTimeout(resolve, 30))
+      assert.equal(await running(), 1)
+      assert.deepEqual((await both).map(result => result.status), [499, 499])
+      const cancelled = performance.now()
+      while (await running() && performance.now() - cancelled < 2000) await new Promise(resolve => setTimeout(resolve, 20))
+      assert.equal(await running(), 0)
+      assert.ok(performance.now() - cancelled < 700, `still running ${performance.now() - cancelled} ms after both left`)
+      entries = logged()
+      assert.deepEqual(entries.slice(0, 2).map(entry => entry.status), [499, 499])
+      assert.equal((await call('id=4')).status, 200)
+    } finally {
+      await probe.end()
       apis.stopSchedules(); await apis.close(); await sources.closeAll(); db.close(); rmSync(dir, { recursive: true, force: true })
     }
   })
