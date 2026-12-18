@@ -1,6 +1,6 @@
 // Only the shape needed here, so that this module stays free of the browser-side imports of api.ts.
 type AccessRule = Record<string, readonly unknown[]>
-interface AccessPolicy { enabled: boolean; staffBinding: string; allow: readonly AccessRule[]; deny: readonly AccessRule[] }
+interface AccessPolicy { enabled: boolean; staffBinding: string; allow: readonly AccessRule[]; deny: readonly AccessRule[]; ruleSetId?: number | null }
 
 export interface Blocker { message: string; target: string; access?: boolean }
 
@@ -33,6 +33,9 @@ export function accessProblem(api: { auth: string; authConnectionId: number | nu
       : '请选择调用人工号映射（身份服务返回的文本类型工号）', target: 'staff-binding', access: true }
   }
   if (!policy.enabled) return null
+  // A shared rule set has at least one allow rule and only filled ones; the server checks that it exists.
+  if (policy.ruleSetId === 0) return { message: '请选择授权规则集，或改用接口自定义规则', target: 'rule-set', access: true }
+  if (policy.ruleSetId != null) return null
   if (!policy.allow.length) return { message: '人员授权已开启，请至少添加一条允许规则：未命中允许规则的人员会被拒绝', target: 'allow-rules', access: true }
   for (const [group, label] of [['allow', '允许'], ['deny', '拒绝']] as const) {
     const index = policy[group].findIndex(rule => !filled(rule))

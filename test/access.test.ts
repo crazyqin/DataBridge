@@ -147,6 +147,81 @@ test('open queries and streams stop before business execution; previews, logs, c
   } finally { await f.close() }
 })
 
+test('APIs that choose a shared rule set are decided by its current rules; a set in use stays', async t => {
+  const f = fixture(); f.seed()
+  let staff = '0001', queries = 0
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ active: true, staff }))
+  t.mock.method(f.apis, 'query', async () => { queries++; return [{ ok: true }] })
+  const admin = { username: 'admin', admin: true }, member = { username: 'member', admin: false }
+  // As submitted: JSON objects.
+  const r = (values: Partial<AccessRule>) => rule(values) as unknown as JsonObject
+  const using = (ruleSetId: number, values: Partial<AccessPolicy> = {}) => ({ ...policy(), ...values, ruleSetId }) as unknown as JsonObject
+  try {
+    assert.throws(() => f.apis.ruleSets.save(DEFAULT_TENANT, undefined, { name: '空', allow: [] }, admin), /至少需要一条允许规则/)
+    const set = f.apis.ruleSets.save(DEFAULT_TENANT, undefined, { name: '运营部', allow: [r({ staffNos: ['0001'] })] }, admin)
+    assert.throws(() => f.apis.ruleSets.save(DEFAULT_TENANT, undefined, { name: '运营部', allow: [r({ posts: ['营业员'] })] }, admin), /名称已存在/)
+    assert.throws(() => f.apis.ruleSets.get(DEFAULT_TENANT + 1, set.id), /不存在/)
+
+    const connection = f.apis.connections.save(DEFAULT_TENANT, undefined, { name: 'identity', kind: 'EXTERNAL_AUTH', config: verifier })
+    const base = { name: 'shared', code: 'shared', path: '/open/shared', mode: 'REALTIME', auth: 'EXTERNAL', authConnectionId: connection.id,
+      datasourceId: f.source.id, sql: 'SELECT 1 AS n', enabled: true }
+    // The API's own rules are not kept beside the set's.
+    const api = f.apis.save(DEFAULT_TENANT, undefined, { ...base, accessPolicy: using(set.id, { allow: [rule({ staffNos: ['0002'] })] }) })
+    assert.deepEqual(api.accessPolicy, { enabled: true, staffBinding: '_auth_staff', allow: [], deny: [], ruleSetId: set.id })
+    const other = f.apis.save(DEFAULT_TENANT, undefined, { ...base, code: 'other', path: '/open/other', accessPolicy: using(set.id) })
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, code: 'x', path: '/open/x', accessPolicy: using(set.id + 100) }), /不存在/)
+    assert.equal(f.apis.save(DEFAULT_TENANT, undefined, { ...base, code: 'off', path: '/open/off', enabled: false,
+      accessPolicy: using(set.id, { enabled: false }) }).accessPolicy.ruleSetId, undefined, 'a policy that is off uses no set')
+    assert.deepEqual(f.apis.ruleSets.get(DEFAULT_TENANT, set.id).apis.map(item => item.id).sort(), [api.id, other.id].sort())
+
+    const call = (path = api.path) => f.app.request(path, { headers: { Authorization: 'synthetic-token' } })
+    assert.equal((await call()).status, 200)
+    staff = '0002'
+    assert.equal((await call()).status, 403)
+    const denied = f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].id)
+    assert.deepEqual(denied.request!.authorization!.ruleSet, { id: set.id, name: '运营部', version: 1 })
+    assert.equal(denied.request!.authorization!.policyVersion, api.version)
+
+    // A change of the set applies to every API that uses it at its next call, without saving the APIs.
+    const changed = f.apis.ruleSets.save(DEFAULT_TENANT, set.id, { name: '运营部', allow: [r({ posts: ['营业员'] })], deny: [r({ staffNos: ['0001'] })], version: set.version }, member)
+    assert.equal(changed.version, 2)
+    assert.equal((await call()).status, 200)
+    assert.equal((await call(other.path)).status, 200)
+    staff = '0001'
+    assert.equal((await call(other.path)).status, 403)
+    assert.equal(f.apis.get(DEFAULT_TENANT, api.id).version, api.version)
+    const allowed = f.logs.detail({ tenantId: DEFAULT_TENANT, unrouted: true }, f.logs.list({ tenantId: DEFAULT_TENANT, unrouted: true }, {}).items[0].id)
+    assert.equal(allowed.request!.authorization!.rule, 'deny:1')
+    assert.deepEqual(allowed.request!.authorization!.ruleSet, { id: set.id, name: '运营部', version: 2 })
+    assert.throws(() => f.apis.ruleSets.save(DEFAULT_TENANT, set.id, { name: '运营部', allow: [r({ posts: ['x'] })], version: 1 }, admin), /已被修改/)
+
+    assert.throws(() => f.apis.ruleSets.remove(DEFAULT_TENANT, set.id, admin), /仍被 2 个接口使用/)
+    // Back to rules of its own: the set is no longer the API's.
+    f.apis.save(DEFAULT_TENANT, other.id, { ...other, accessPolicy: policy([rule({ staffNos: ['0001'] })]) } as unknown as JsonObject)
+    assert.equal((await call(other.path)).status, 200)
+    assert.deepEqual(f.apis.ruleSets.get(DEFAULT_TENANT, set.id).apis.map(item => item.id), [api.id])
+
+    // A set that a self-service SQL API uses decides who may run SQL: tenant administrators only.
+    f.apis.save(DEFAULT_TENANT, undefined, { name: 'sql', code: 'sql', path: '/open/sql', mode: 'SQL', auth: 'EXTERNAL', authConnectionId: connection.id,
+      datasourceId: f.source.id, enabled: false, accessPolicy: using(set.id) })
+    assert.throws(() => f.apis.ruleSets.save(DEFAULT_TENANT, set.id, { name: '运营部', allow: [r({ posts: ['x'] })], version: 2 }, member), /租户管理员/)
+    assert.throws(() => f.apis.ruleSets.remove(DEFAULT_TENANT, set.id, member), /租户管理员/)
+
+    await f.auth.bootstrap()
+    const session = await f.auth.login('admin', 'synthetic-admin-password', 'test')
+    const headers = { Cookie: `databridge_session=${session}`, 'X-Requested-With': 'DataBridge', 'Content-Type': 'application/json' }
+    const preview = await (await f.app.request('/admin/access/preview', { method: 'POST', headers,
+      body: JSON.stringify({ policy: { enabled: true, ruleSetId: set.id }, staffNo: '0002' }) })).json()
+    assert.equal(preview.allowed, true); assert.equal(preview.ruleSet.version, 2)
+    const listed = await (await f.app.request('/admin/access-rule-sets', { headers })).json()
+    assert.deepEqual(listed.map((item: { name: string; apis: unknown[] }) => [item.name, item.apis.length]), [['运营部', 2]])
+    const created = await f.app.request('/admin/access-rule-sets', { method: 'POST', headers, body: JSON.stringify({ name: '临时', allow: [r({ staffNos: ['0002'] })] }) })
+    assert.equal(created.status, 201)
+    assert.equal((await f.app.request(`/admin/access-rule-sets/${(await created.json()).id}`, { method: 'DELETE', headers })).status, 204)
+    assert.ok(queries >= 4)
+  } finally { await f.close() }
+})
+
 test('Studio action policies share authorization and do not log task bodies', async t => {
   const f = fixture(); f.seed()
   let forwarded = 0

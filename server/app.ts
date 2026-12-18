@@ -497,7 +497,23 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.post('/admin/access/preview', audited('预览人员授权'), async c => {
     const input = await readJson(c)
     if (typeof input.staffNo !== 'string' || !input.staffNo.trim() || input.staffNo.length > 300) throw bad('请填写工号')
-    return admin(c, apis.directory.decide(tenantOf(c), validatePolicy(input.policy), input.staffNo.trim()))
+    const draft = validatePolicy(input.policy, { ruleSets: true })
+    if (draft.ruleSetId != null) apis.ruleSets.get(tenantOf(c), draft.ruleSetId)
+    const { policy, ruleSet } = apis.ruleSets.resolve(tenantOf(c), draft)
+    return admin(c, { ...apis.directory.decide(tenantOf(c), policy, input.staffNo.trim()), ...(ruleSet ? { ruleSet } : {}) })
+  })
+  // Rule sets for the staff authorization of many APIs. Members edit them as they edit APIs' own rules, except those
+  // that self-service SQL APIs use (see AccessRuleSets.guard).
+  const ruleSetActor = (c: Ctx) => ({ username: c.get('user'), admin: c.get('scope')!.role === 'ADMIN' })
+  app.get('/admin/access-rule-sets', c => admin(c, apis.ruleSets.list(tenantOf(c))))
+  app.get('/admin/access-rule-sets/:id', c => admin(c, apis.ruleSets.get(tenantOf(c), id(c.req.param('id')))))
+  app.post('/admin/access-rule-sets', audited('新建授权规则集', 'rule-set'),
+    async c => admin(c, apis.ruleSets.save(tenantOf(c), undefined, await readJson(c), ruleSetActor(c)), 201))
+  app.put('/admin/access-rule-sets/:id', audited('修改授权规则集', 'rule-set'),
+    async c => admin(c, apis.ruleSets.save(tenantOf(c), id(c.req.param('id')), await readJson(c), ruleSetActor(c))))
+  app.delete('/admin/access-rule-sets/:id', audited('删除授权规则集', 'rule-set'), c => {
+    apis.ruleSets.remove(tenantOf(c), id(c.req.param('id')), ruleSetActor(c))
+    return c.body(null, 204)
   })
 
   // Members choose connections when editing APIs; the list holds no secrets. The full settings are for administrators.

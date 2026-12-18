@@ -115,6 +115,7 @@ test('a tenant sees and reaches only its own resources; other IDs are reported m
     const source = (await admin('POST', '/admin/datasources', datasource)).json
     const connection = (await admin('POST', '/admin/connections', { name: 'platform', kind: 'XINGCHEN', config: { baseUrl: 'https://agent.example.invalid/v1' } })).json
     const project = (await admin('POST', '/admin/projects', { name: 'Contacts' })).json
+    const ruleSet = (await admin('POST', '/admin/access-rule-sets', { name: '运营部', allow: [{ staffNos: ['0001'] }] })).json
     const api = (await admin('POST', '/admin/apis', { ...manual('/open/contacts'), auth: 'API_KEY' })).json
     const key = (await admin('POST', '/admin/keys', { name: 'CRM', apiIds: [api.id] })).json
     assert.equal((await admin('POST', `/admin/apis/${api.id}/rows`, { id: 'secret-row' })).status, 201)
@@ -123,7 +124,7 @@ test('a tenant sees and reaches only its own resources; other IDs are reported m
     assert.equal((await bob('GET', '/admin/apis')).status, 404, 'no header means the default tenant, which bob is not in')
     assert.equal((await bob('GET', '/admin/apis', undefined, 'nonexistent')).status, 404)
     const s = (method: string, path: string, body?: unknown) => bob(method, path, body, 'sales')
-    for (const path of ['/admin/apis', '/admin/datasources', '/admin/connections', '/admin/projects', '/admin/keys']) {
+    for (const path of ['/admin/apis', '/admin/datasources', '/admin/connections', '/admin/projects', '/admin/access-rule-sets', '/admin/keys']) {
       assert.deepEqual((await s('GET', path)).json, [], path)
     }
     const missing = [
@@ -135,6 +136,9 @@ test('a tenant sees and reaches only its own resources; other IDs are reported m
       ['GET', `/admin/connections/${connection.id}`], ['DELETE', `/admin/connections/${connection.id}`],
       ['PUT', `/admin/projects/${project.id}`, { name: 'x', version: project.version }], ['DELETE', `/admin/projects/${project.id}`],
       ['PUT', `/admin/keys/${key.id}`, { name: 'x', apiIds: [], version: key.version }], ['DELETE', `/admin/keys/${key.id}`],
+      ['GET', `/admin/access-rule-sets/${ruleSet.id}`], ['DELETE', `/admin/access-rule-sets/${ruleSet.id}`],
+      ['PUT', `/admin/access-rule-sets/${ruleSet.id}`, { name: 'x', allow: [{ posts: ['x'] }], version: ruleSet.version }],
+      ['POST', '/admin/access/preview', { policy: { enabled: true, ruleSetId: ruleSet.id }, staffNo: '0001' }],
     ] as const
     for (const [method, path, body] of missing) assert.equal((await s(method, path, body)).status, 404, `${method} ${path}`)
 
@@ -164,7 +168,7 @@ test('a tenant sees and reaches only its own resources; other IDs are reported m
     // Operation records name only the acting tenant's resources.
     const salesRecords = (await s('GET', '/admin/audit')).json.items
     assert.ok(salesRecords.length && salesRecords.every((item: { username: string }) => item.username === 'bob'))
-    const foreign = [`接口 #${api.id}`, `数据源 #${source.id}`, `连接 #${connection.id}`, `项目 #${project.id}`, `调用密钥 #${key.id}`]
+    const foreign = [`接口 #${api.id}`, `数据源 #${source.id}`, `连接 #${connection.id}`, `项目 #${project.id}`, `调用密钥 #${key.id}`, `授权规则集 #${ruleSet.id}`]
     const named = salesRecords.filter((item: { target: string | null }) => foreign.some(prefix => item.target?.startsWith(prefix)))
     assert.ok(named.length >= foreign.length)
     assert.ok(named.every((item: { target: string }) => !item.target.includes('「')), 'another tenant\'s names never appear')
@@ -276,6 +280,7 @@ test('a disabled tenant is read-only and unreachable; deleting it removes its da
     const key = (await s('POST', '/admin/keys', { name: 'x', apiIds: [api.id] })).json
     assert.equal((await s('POST', '/admin/datasources', datasource)).status, 201)
     assert.equal((await s('POST', '/admin/projects', { name: 'p' })).status, 201)
+    assert.equal((await s('POST', '/admin/access-rule-sets', { name: 'r', allow: [{ staffNos: ['0001'] }] })).status, 201)
     const kept = (await admin('POST', '/admin/apis', manual('/open/kept'))).json
     assert.equal((await admin('POST', `/admin/apis/${kept.id}/rows`, { id: 'default-row' })).status, 201)
     assert.equal((await f.open('/open/sales/orders', { 'X-API-Key': key.key })).status, 200)
@@ -294,7 +299,7 @@ test('a disabled tenant is read-only and unreachable; deleting it removes its da
     await f.apis.deleteTenant(sales)
     assert.equal((await s('GET', '/admin/apis')).status, 404)
     assert.deepEqual((await admin('GET', '/admin/tenants')).json.map((t: { code: string }) => t.code), ['default'])
-    for (const table of ['api', 'api_key', 'datasource', 'project', 'connection']) {
+    for (const table of ['api', 'api_key', 'datasource', 'project', 'access_rule_set', 'connection']) {
       assert.equal(f.db.prepare(`SELECT count(*) AS n FROM ${table} WHERE tenant_id = ?`).get(sales)!.n, 0, table)
     }
     assert.equal(f.db.prepare('SELECT count(*) AS n FROM api_row WHERE api_id = ?').get(api.id)!.n, 0)

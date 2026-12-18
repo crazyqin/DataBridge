@@ -1,12 +1,17 @@
 import { bad } from './errors.ts'
-import { body, flag, list, text } from './input.ts'
+import { body, flag, integer, list, text } from './input.ts'
 import type { Json, JsonObject } from './json.ts'
 
 export interface DepartmentScope { path: (string | null)[]; descendants: boolean }
 export interface AccessRule {
   staffNos: string[]; departments: DepartmentScope[]; employmentUnified: string[]; employmentLocal: string[]; posts: string[]
 }
-export interface AccessPolicy { enabled: boolean; staffBinding: string; allow: AccessRule[]; deny: AccessRule[] }
+/**
+ * An API's staff authorization. ruleSetId names one of the tenant's shared rule sets (see AccessRuleSets): its rules
+ * decide, as they are when the call is made, and allow and deny stay empty; without it the API has rules of its own.
+ */
+export interface AccessPolicy { enabled: boolean; staffBinding: string; allow: AccessRule[]; deny: AccessRule[]; ruleSetId?: number | null }
+export interface AccessRules { allow: AccessRule[]; deny: AccessRule[] }
 export interface StaffMember {
   staffNo: string; name: string; department: (string | null)[]; employmentUnified: string | null; employmentLocal: string | null; posts: string[]
   /** Every mapped column but the staff number, by parameter name (see staffFields); absent in records synced before 2.5.0. */
@@ -14,6 +19,8 @@ export interface StaffMember {
 }
 export interface AccessDecision {
   allowed: boolean; reason: string; staffNo: string | null; rule: string | null; directoryVersion: number; policyVersion: number | null
+  /** The shared rule set that decided, with the version of its rules then. */
+  ruleSet?: { id: number; name: string; version: number }
 }
 export const disabledPolicy = (): AccessPolicy => ({ enabled: false, staffBinding: '', allow: [], deny: [] })
 
@@ -40,11 +47,8 @@ function strings(input: JsonObject, key: string): string[] {
   }))]
 }
 
-export function validatePolicy(value: Json | undefined): AccessPolicy {
-  if (value === undefined) return disabledPolicy()
-  const input = body(value)
-  const enabled = flag(input, 'enabled', '人员授权', false)
-  const staffBinding = text({ staffBinding: input.staffBinding || '' }, 'staffBinding', '工号映射', { max: 63, optional: true })
+/** Allow and deny rules, of an API's own policy or of a shared rule set. */
+export function validateRules(input: JsonObject): AccessRules {
   const rules = (key: string): AccessRule[] => {
     const values = list(input, key, key)
     if (values.length > 100) throw bad('允许和拒绝规则分别最多 100 组')
@@ -65,7 +69,21 @@ export function validatePolicy(value: Json | undefined): AccessPolicy {
       return result
     })
   }
-  return { enabled, staffBinding, allow: rules('allow'), deny: rules('deny') }
+  return { allow: rules('allow'), deny: rules('deny') }
+}
+
+/**
+ * ruleSets: whether the policy may name a shared rule set, as an API's may; whether the rule set exists is for the
+ * caller to check. A policy that is off names none.
+ */
+export function validatePolicy(value: Json | undefined, options: { ruleSets?: boolean } = {}): AccessPolicy {
+  if (value === undefined) return disabledPolicy()
+  const input = body(value)
+  const enabled = flag(input, 'enabled', '人员授权', false)
+  const staffBinding = text({ staffBinding: input.staffBinding || '' }, 'staffBinding', '工号映射', { max: 63, optional: true })
+  if (!options.ruleSets || input.ruleSetId == null) return { enabled, staffBinding, ...validateRules(input) }
+  const ruleSetId = integer(input, 'ruleSetId', '授权规则集', 1, Number.MAX_SAFE_INTEGER)
+  return enabled ? { enabled, staffBinding, allow: [], deny: [], ruleSetId } : { enabled, staffBinding, allow: [], deny: [] }
 }
 
 export function matchesRule(person: StaffMember, rule: AccessRule): boolean {

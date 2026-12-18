@@ -141,7 +141,9 @@
 | GET | `/admin/directory/members?search=` | 成员 | 授权依据的目录中的人员（页码分页，`pageSize` 默认 50，最大 200） |
 | GET | `/admin/directory/options` | 成员 | 部门、用工方式、岗位选项 |
 | GET | `/admin/directory/parameters` | 成员 | `{directory, parameters}`：当前有效的人员目录（`source` 为 `OWN` / `SHARED`、`name`、`configured`、`snapshotVersion`、`syncedAt`、`count`）及实时查询 SQL 可引用的参数 `[{name, label, column}]`（如 `_staff_post_1`）；`column` 为映射的结果列，使用共享目录时为 `null` |
-| POST | `/admin/access/preview` | 成员 | `{policy, staffNo}`，预览人员授权结果 |
+| POST | `/admin/access/preview` | 成员 | `{policy, staffNo}`，预览人员授权结果；`policy` 可只给 `{enabled: true, ruleSetId}`，结果另含 `ruleSet: {id, name, version}` |
+| GET / POST | `/admin/access-rule-sets` | 成员 | 授权规则集列表（含规则和使用它的接口 `apis: [{id, name, mode, enabled}]`）、新建 `{name, description, allow, deny}`（至少一条允许规则） |
+| GET / PUT / DELETE | `/admin/access-rule-sets/:id` | 成员 | 修改需 `version`；仍有接口使用时删除返回 409；被自助 SQL 接口使用的规则集只有租户管理员可以修改或删除 |
 
 ## 7. 接口、项目与数据
 
@@ -149,7 +151,7 @@
 | --- | --- | --- | --- |
 | GET | `/admin/api-docs` | 成员 | 本租户已启用接口的 OpenAPI 3.0 文档 |
 | GET | `/admin/apis` | 成员 | 接口列表（不含连接配置） |
-| GET / POST / PUT / DELETE | `/admin/apis[/:id]` | 成员 | 接口配置。`auth` 为 `EXTERNAL` 时必须提供 `authConnectionId`，星辰模式必须提供 `xingchenConnectionId`；不再接受内嵌的身份服务或平台地址。`mode: "SQL"`（自助 SQL）只有租户管理员可以新建、修改、删除，需要 `auth: "EXTERNAL"`、开启的 `accessPolicy` 和 `datasourceId`，可选 `searchPath`；`timeoutSeconds` 1～300（默认 60），`maxRows` 1～10000（默认 1000） |
+| GET / POST / PUT / DELETE | `/admin/apis[/:id]` | 成员 | 接口配置。`auth` 为 `EXTERNAL` 时必须提供 `authConnectionId`，星辰模式必须提供 `xingchenConnectionId`；不再接受内嵌的身份服务或平台地址。`accessPolicy.ruleSetId` 指向本租户的授权规则集时，按规则集当前的规则授权，`allow`、`deny` 保存为空；人员授权关闭时不保存 `ruleSetId`。`mode: "SQL"`（自助 SQL）只有租户管理员可以新建、修改、删除，需要 `auth: "EXTERNAL"`、开启的 `accessPolicy` 和 `datasourceId`，可选 `searchPath`；`timeoutSeconds` 1～300（默认 60），`maxRows` 1～10000（默认 1000） |
 | POST | `/admin/apis/:id/enable` / `disable` / `copy` / `sync` | 成员 | 启用、停用、复制（201）、立即同步；自助 SQL 接口需要租户管理员 |
 | POST | `/admin/apis/test` | 成员 | `{api, params}`，测试编辑中的配置；身份凭证放在 `X-DataBridge-Test-Credential`。自助 SQL 接口（租户管理员）的 `params` 为 `{sql, maxRows?}`，返回 `columns`、`rows`、`truncated`、`queuedMs`；SQL 出错时 400 响应带 `error`。实时查询和自助 SQL 的测试结果另含 `rowsJson`：与接口实际返回一致的结果 JSON 文本（`rows` 中浏览器会丢失精度的数字以字符串表示，`rowsJson` 保留原始数字） |
 | GET | `/admin/apis/:id/sync-history` | 成员 | 同步记录（游标分页，`limit` 默认 50，最大 200） |

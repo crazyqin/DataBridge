@@ -534,6 +534,22 @@ const MIGRATIONS: Migration[] = [
   // 2.5.0: tests of SQL APIs in the editor are kept in the call log like calls, with the administrator who ran them.
   // sql_days 0 keeps calls of SQL APIs for good.
   `ALTER TABLE request_log ADD COLUMN test_by TEXT;`,
+  // 2.6.0: allow and deny rules kept once for many APIs (see AccessRuleSets). An API refers to a set by ruleSetId in
+  // its access_policy; a set is not deleted while one does.
+  `CREATE TABLE access_rule_set (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+    name TEXT NOT NULL COLLATE NOCASE,
+    description TEXT NOT NULL DEFAULT '',
+    rules TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT,
+    UNIQUE (tenant_id, name)
+  );
+  CREATE TRIGGER access_rule_set_tenant_fixed BEFORE UPDATE OF tenant_id ON access_rule_set WHEN NEW.tenant_id IS NOT OLD.tenant_id
+  BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;`,
 ]
 
 /**

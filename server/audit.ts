@@ -20,13 +20,14 @@ export interface AuditEntry {
 export interface AuditQuery { username?: string; before?: string; limit?: string }
 
 /** What an audited admin route works on; the name is read from the database so the record stays readable after deletes. */
-export type AuditResource = 'api' | 'datasource' | 'connection' | 'project' | 'key' | 'user' | 'export' | 'tenant' | 'member'
+export type AuditResource = 'api' | 'datasource' | 'connection' | 'project' | 'rule-set' | 'key' | 'user' | 'export' | 'tenant' | 'member'
 
 const NAMED: Partial<Record<AuditResource, { label: string; table: string }>> = {
   api: { label: '接口', table: 'api' },
   datasource: { label: '数据源', table: 'datasource' },
   connection: { label: '连接', table: 'connection' },
   project: { label: '项目', table: 'project' },
+  'rule-set': { label: '授权规则集', table: 'access_rule_set' },
   key: { label: '调用密钥', table: 'api_key' },
   tenant: { label: '租户', table: 'tenant' },
 }

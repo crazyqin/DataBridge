@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
 import { computed, defineAsyncComponent, h, nextTick, onMounted, ref, watch } from 'vue'
-import { confirm, defaultAccessPolicy, STAFF_PARAM_PREFIX, type DirectoryParameters, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, display, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure, testCredentialKey } from '../api'
+import { confirm, decidingRule, defaultAccessPolicy, type AccessRuleSet, STAFF_PARAM_PREFIX, type DirectoryParameters, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, display, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure, testCredentialKey } from '../api'
 import XingchenForm from './XingchenForm.vue'
 import FieldTable from './FieldTable.vue'
 import ConnectionEditor from './ConnectionEditor.vue'
@@ -69,6 +69,8 @@ const testParams = ref('{}')
 const testCredential = ref('')
 const connections = ref<ConnectionSummary[]>([])
 const projects = ref<Project[]>([])
+const ruleSets = ref<AccessRuleSet[]>([])
+const loadRuleSets = () => request<AccessRuleSet[]>('/admin/access-rule-sets').then(items => { ruleSets.value = items })
 const creatingProject = ref(false)
 async function projectSaved(project: Project) {
   projects.value = await request<Project[]>('/admin/projects')
@@ -290,7 +292,7 @@ async function save() {
 }
 
 async function reload() {
-  await Promise.all([loadConnections(), request<Project[]>('/admin/projects').then(items => { projects.value = items })])
+  await Promise.all([loadConnections(), loadRuleSets(), request<Project[]>('/admin/projects').then(items => { projects.value = items })])
   const api = await request<Api>(`/admin/apis/${saved.value!.id}`)
   saved.value = api
   form.value = editable(api)
@@ -375,7 +377,10 @@ const accessSummary = computed((): { text: string; tone: 'normal' | 'warning' | 
   const parts = ['外部身份验证', selectedAuth.value ? connectionLabel(selectedAuth.value) : '未选择身份服务']
   const policy = api.accessPolicy
   if (!policy.enabled) parts.push('未开启人员授权')
-  else if (!policy.allow.length) parts.push('尚未配置允许规则')
+  else if (policy.ruleSetId != null) {
+    const set = ruleSets.value.find(item => item.id === policy.ruleSetId)
+    parts.push('人员授权已开启', set ? `规则集「${set.name}」` : '尚未选择授权规则集')
+  } else if (!policy.allow.length) parts.push('尚未配置允许规则')
   else parts.push('人员授权已开启', `允许 ${policy.allow.length} 条`, ...(policy.deny.length ? [`拒绝 ${policy.deny.length} 条`] : []))
   return { text: parts.join(' · '), tone: accessComplete.value ? 'normal' : 'warning' }
 })
@@ -445,7 +450,7 @@ function publish() {
 onMounted(async () => {
   if (props.tutorial) window.scrollTo({ top: 0 })
   await Promise.all([loadConnections(), request<Datasource[]>('/admin/datasources').then(items => { sources.value = items }),
-    request<Project[]>('/admin/projects').then(items => { projects.value = items })])
+    request<Project[]>('/admin/projects').then(items => { projects.value = items }), loadRuleSets()])
   if (!props.api && authConnections.value.length === 1) form.value.auth = 'EXTERNAL'
   if (props.api?.id) accessOpen.value = !accessComplete.value
   loaded.value = true
@@ -502,7 +507,7 @@ onMounted(async () => {
       </el-form-item>
       <div v-if="form.auth === 'EXTERNAL' && directoryText" class="info-strip directory-strip"><span>人员目录：{{ directoryText }}</span></div>
       </div>
-      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" data-tour="access" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :required="statements" :readonly="readOnly" />
+      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" data-tour="access" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :required="statements" :readonly="readOnly" :rule-sets="ruleSets" @rule-set-created="loadRuleSets" />
       <el-alert v-if="form.auth === 'API_KEY'" title="保存后在「调用密钥」中为 Key 授权此接口，调用方在 X-API-Key 请求头中携带 Key。" type="info" :closable="false" />
       <el-alert v-if="form.auth === 'PUBLIC'" title="启用后，任何能访问此地址的调用方都可以获取数据。" type="warning" :closable="false" />
       </div>
@@ -582,7 +587,7 @@ onMounted(async () => {
         <el-button type="primary" plain :loading="testing" @click="test">{{ forwarding ? '测试星辰转发' : sourced ? '执行 SQL 测试' : statements ? '执行 SQL' : '测试身份与权限' }}</el-button>
         <span v-if="result" class="result-status">{{ result.count === undefined ? '转发完成' : `返回 ${result.count} 行` }}{{ result.truncated ? result.truncatedBy === 'bytes' ? '（超过结果大小上限，已截断）' : '（达到 maxRows，已截断）' : '' }} · {{ result.elapsedMs }} ms{{ result.queuedMs ? ` · 排队 ${result.queuedMs} ms` : '' }}</span>
       </div>
-      <el-alert v-if="authorization" :title="`${authorization.allowed ? '允许' : '拒绝'}：${authorization.reason} · ${authorization.rule ?? '—'} · 目录版本 ${authorization.directoryVersion}`" :type="authorization.allowed ? 'success' : 'warning'" :closable="false" />
+      <el-alert v-if="authorization" :title="`${authorization.allowed ? '允许' : '拒绝'}：${authorization.reason} · ${decidingRule(authorization)} · 目录版本 ${authorization.directoryVersion}`" :type="authorization.allowed ? 'success' : 'warning'" :closable="false" />
       <el-alert v-if="testError" :title="testError" type="error" :closable="false" show-icon>
         <template v-if="sqlFailure"><div class="mono">{{ sqlFailure.sqlstate }}：{{ sqlFailure.message }}</div><div v-if="sqlFailure.detail">DETAIL：{{ sqlFailure.detail }}</div><div v-if="sqlFailure.hint">HINT：{{ sqlFailure.hint }}</div><div v-if="sqlFailure.position">位置：第 {{ sqlFailure.position }} 个字符</div></template>
       </el-alert>

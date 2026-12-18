@@ -1,77 +1,73 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { request, type AccessPolicy, type AccessRule, type AccessDecision, type StaffMember, type ExternalAuthConfig } from '../api'
+import { computed, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { request, type AccessPolicy, type AccessRuleSet, type ExternalAuthConfig } from '../api'
+import AccessRulesEditor from './AccessRulesEditor.vue'
 const policy = defineModel<AccessPolicy>({ required: true })
-const props = defineProps<{ bindings?: ExternalAuthConfig['bindings']; fixedBinding?: string; required?: boolean; readonly?: boolean }>()
-const options = ref<{ departments: (string | null)[][]; employmentUnified: string[]; employmentLocal: string[]; posts: string[] }>({ departments: [], employmentUnified: [], employmentLocal: [], posts: [] })
-const members = ref<StaffMember[]>([])
-const searchBusy = ref(false)
-const previewStaff = ref('')
-const decision = ref<AccessDecision>()
-const previewBusy = ref(false)
-const fields = [{ key: 'employmentUnified', label: '用工方式 · 统一工号' }, { key: 'employmentLocal', label: '用工方式 · 本地' }, { key: 'posts', label: '岗位（任一命中）' }] as const
-const groups = [{ key: 'allow', label: '允许规则' }, { key: 'deny', label: '拒绝规则（优先）' }] as const
-const emptyRule = (): AccessRule => ({ staffNos: [], departments: [], employmentUnified: [], employmentLocal: [], posts: [] })
+// ruleSets: the tenant's shared rule sets, for a policy that may use one instead of rules of its own (an API's); left
+// out where a policy has only its own rules.
+const props = defineProps<{ bindings?: ExternalAuthConfig['bindings']; fixedBinding?: string; required?: boolean; readonly?: boolean; ruleSets?: AccessRuleSet[] }>()
+const emit = defineEmits<{ ruleSetCreated: [set: AccessRuleSet] }>()
 watch(() => props.fixedBinding, value => { if (value !== undefined) policy.value.staffBinding = value }, { immediate: true })
 watch(() => props.required, value => { if (value) policy.value.enabled = true }, { immediate: true })
-watch(policy, () => { decision.value = undefined }, { deep: true })
-watch(previewStaff, () => { decision.value = undefined })
-let sequence = 0
-async function search(query: string) {
-  const current = ++sequence; searchBusy.value = true
-  try { const result = await request<{ items: StaffMember[] }>(`/admin/directory/members?search=${encodeURIComponent(query)}`); if (current === sequence) members.value = result.items }
-  finally { if (current === sequence) searchBusy.value = false }
+const shared = computed(() => policy.value.ruleSetId != null)
+const selected = computed(() => props.ruleSets?.find(set => set.id === policy.value.ruleSetId))
+// The rules of the chosen set as shown, so that what is shown is not the list's own objects.
+const selectedRules = computed(() => selected.value ? JSON.parse(JSON.stringify({ allow: selected.value.allow, deny: selected.value.deny })) : { allow: [], deny: [] })
+// The API's own rules stay in the form while a set is chosen, for switching back before saving; the server keeps only the set.
+// A set is preselected only when there is just one: who may call is not to be decided by list order.
+function useShared(value: boolean) {
+  policy.value.ruleSetId = value ? props.ruleSets?.length === 1 ? props.ruleSets[0].id : 0 : null
 }
-type DepartmentNode = { value: string; label: string; children: DepartmentNode[] }
-const tree = computed(() => {
-  const nodes = new Map<string, DepartmentNode>(), roots: DepartmentNode[] = []
-  for (const path of [...options.value.departments].sort((a, b) => a.length - b.length)) {
-    const key = JSON.stringify(path), node = { value: key, label: path.filter(Boolean).join(' / '), children: [] }
-    nodes.set(key, node)
-    let parent = path.slice(0, -1)
-    while (parent.length && !parent.at(-1)) parent = parent.slice(0, -1)
-    const ancestor = nodes.get(JSON.stringify(parent))
-    if (ancestor) ancestor.children.push(node); else roots.push(node)
-  }
-  return roots
-})
-function setDepartments(rule: AccessRule, values: string[]) {
-  rule.departments = values.map(value => rule.departments.find(scope => JSON.stringify(scope.path) === value) ?? { path: JSON.parse(value), descendants: true })
+function copyRules() {
+  if (!selected.value) return
+  const { allow, deny } = selectedRules.value
+  Object.assign(policy.value, { allow, deny, ruleSetId: null })
+  ElMessage.success(`已复制「${selected.value.name}」的规则，修改只影响当前接口`)
 }
-async function preview() {
-  previewBusy.value = true
-  try { decision.value = await request('/admin/access/preview', { method: 'POST', body: { policy: policy.value, staffNo: previewStaff.value } }) }
-  finally { previewBusy.value = false }
+async function saveAsSet() {
+  const { value: name } = await ElMessageBox.prompt('其他接口可以直接选择这个规则集；以后修改规则集，所有使用它的接口一起生效。', '保存为授权规则集',
+    { inputPlaceholder: '规则集名称，如「运营部全员」', inputValidator: value => !!value?.trim() || '请填写规则集名称', confirmButtonText: '保存并使用', cancelButtonText: '取消' })
+  const set = await request<AccessRuleSet>('/admin/access-rule-sets', { method: 'POST', body: { name: name.trim(), allow: policy.value.allow, deny: policy.value.deny } })
+  emit('ruleSetCreated', set)
+  policy.value.ruleSetId = set.id
+  ElMessage.success(`已保存规则集「${set.name}」，当前接口改为使用它`)
 }
-onMounted(async () => { await Promise.all([request<typeof options.value>('/admin/directory/options').then(value => { options.value = value }), search('')]) })
 </script>
 
 <template>
   <div class="access-policy">
     <el-form-item label="开启人员授权"><el-switch v-model="policy.enabled" :disabled="required" /><span class="field-help">{{ required ? '此类接口必须开启人员授权，只有命中允许规则的人员可以调用' : policy.enabled ? '按调用人工号匹配人员目录，未命中允许规则时拒绝调用' : '未开启：身份验证通过即可调用' }}</span></el-form-item>
     <template v-if="policy.enabled">
-      <p class="muted">每组内所有条件同时满足，组间任一满足。同一条件多选为任一命中；拒绝规则优先。人员必须存在于当前目录。</p>
-      <section v-for="group in groups" :key="group.key" class="policy-group" :data-check="`${group.key}-rules`">
-        <div class="section-heading"><h3>{{ group.label }}</h3><el-button v-if="!readonly" @click="policy[group.key].push(emptyRule())">添加规则</el-button></div>
-        <p v-if="!policy[group.key].length" class="muted">{{ group.key === 'allow' ? '尚无允许规则，开启授权后所有人均无法调用。' : '未配置拒绝规则。' }}</p>
-        <div v-for="(rule, index) in policy[group.key]" :key="index" class="policy-rule">
-          <div class="section-heading"><strong>规则 {{ index + 1 }}</strong><el-button v-if="!readonly" type="danger" text @click="policy[group.key].splice(index, 1)">删除规则</el-button></div>
-          <el-form-item label="指定人员"><el-select v-model="rule.staffNos" multiple filterable remote :remote-method="search" :loading="searchBusy" placeholder="搜索工号或姓名；留空不限人员"><el-option v-for="person in members" :key="person.staffNo" :value="person.staffNo" :label="`${person.name}（${person.staffNo}）`" /></el-select></el-form-item>
-          <el-form-item label="部门"><el-tree-select :model-value="rule.departments.map(scope => JSON.stringify(scope.path))" :data="tree" multiple filterable check-strictly show-checkbox placeholder="选择部门；留空不限部门" @update:model-value="setDepartments(rule, $event)" /></el-form-item>
-          <div v-for="scope in rule.departments" :key="JSON.stringify(scope.path)" class="department-scope"><span>{{ scope.path.filter(Boolean).join(' / ') }}</span><el-checkbox v-model="scope.descendants">包含下级</el-checkbox><el-tag v-if="!options.departments.some(path => JSON.stringify(path) === JSON.stringify(scope.path))" type="warning">目录中已不存在</el-tag></div>
-          <el-form-item v-for="field in fields" :key="field.key" :label="field.label"><el-select v-model="rule[field.key]" multiple filterable placeholder="请选择；留空不限"><el-option v-for="value in [...new Set([...options[field.key], ...rule[field.key]])]" :key="value" :value="value" :label="options[field.key].includes(value) ? value : `${value}（目录中已不存在）`" /></el-select></el-form-item>
-        </div>
-      </section>
+      <el-form-item v-if="ruleSets" label="授权规则">
+        <el-radio-group :model-value="shared" @update:model-value="useShared(!!$event)">
+          <el-radio-button :value="false">接口自定义规则</el-radio-button>
+          <el-radio-button :value="true">使用授权规则集</el-radio-button>
+        </el-radio-group>
+        <span class="field-help">{{ shared ? '多个接口共用一套规则，在「授权规则」页面统一维护，修改后所有使用它的接口立即生效' : '规则只属于当前接口' }}</span>
+      </el-form-item>
+      <template v-if="shared">
+        <el-form-item label="授权规则集" required data-check="rule-set">
+          <el-select :model-value="policy.ruleSetId || undefined" filterable placeholder="选择授权规则集" @update:model-value="policy.ruleSetId = $event">
+            <el-option v-for="set in ruleSets" :key="set.id" :value="set.id" :label="set.name"><span>{{ set.name }}</span><span class="muted option-note">允许 {{ set.allow.length }} 条{{ set.deny.length ? ` · 拒绝 ${set.deny.length} 条` : '' }} · {{ set.apis.length }} 个接口使用</span></el-option>
+          </el-select>
+          <div v-if="!ruleSets?.length" class="field-help">还没有授权规则集：可以在「授权规则」页面新建，或选「接口自定义规则」填写后点「保存为规则集」。</div>
+          <div v-else-if="selected" class="field-help">{{ selected.description || '规则集中的规则如下，这里只能查看' }}{{ selected.apis.length ? ` · ${selected.apis.length} 个接口在用` : '' }}<el-button v-if="!readonly" link type="primary" class="inline-action" @click="copyRules">复制为本接口自定义规则</el-button></div>
+        </el-form-item>
+        <p class="muted">每组内所有条件同时满足，组间任一满足。同一条件多选为任一命中；拒绝规则优先。人员必须存在于当前目录。</p>
+        <AccessRulesEditor v-if="selected" :key="selected.id" :model-value="selectedRules" locked :readonly="readonly" />
+      </template>
+      <template v-else>
+        <p class="muted">每组内所有条件同时满足，组间任一满足。同一条件多选为任一命中；拒绝规则优先。人员必须存在于当前目录。</p>
+        <AccessRulesEditor v-model="policy" :readonly="readonly" />
+        <div v-if="ruleSets && !readonly && policy.allow.length" class="toolbar"><el-button @click="saveAsSet().catch(() => {})">保存为规则集，供其他接口使用</el-button></div>
+      </template>
     </template>
-    <div v-if="!readonly" class="toolbar"><el-select v-model="previewStaff" aria-label="选择人员预览权限" filterable remote :remote-method="search" :loading="searchBusy" placeholder="选择人员预览权限"><el-option v-for="person in members" :key="person.staffNo" :value="person.staffNo" :label="`${person.name}（${person.staffNo}）`" /></el-select><el-button :disabled="!previewStaff" :loading="previewBusy" @click="preview">预览权限</el-button></div>
-    <el-alert v-if="decision" :type="decision.allowed ? 'success' : 'warning'" :title="`${decision.allowed ? '允许' : '拒绝'}：${decision.reason}${decision.rule ? ' · ' + decision.rule : ''} · 目录版本 ${decision.directoryVersion}`" :closable="false" />
   </div>
 </template>
 
 <style scoped>
-.policy-group { margin: 20px 0; }
-.policy-rule { border: 1px solid var(--el-border-color); border-radius: 8px; padding: 16px; margin: 12px 0; }
-.access-policy :deep(.el-select), .access-policy :deep(.el-tree-select) { width: 100%; }
-.department-scope { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 0 0 12px; }
-.toolbar :deep(.el-select) { max-width: 360px; }
+.access-policy :deep(.el-select) { width: 100%; }
+.option-note { margin-left: 12px; font-size: 12px; }
+.inline-action { margin-left: 8px; }
 </style>

@@ -1,7 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite'
 
-/** Undoes the migrations of 2.5.0, leaving the 2.4.1 schema (version 26); user_version is left to the caller. */
+/** Undoes the migrations of 2.6.0, leaving the 2.5.0 schema (version 28); user_version is left to the caller. */
+export function undoV26(db: DatabaseSync) {
+  db.exec('DROP TABLE access_rule_set')
+}
+
+/** Undoes the migrations of 2.5.0 and later, leaving the 2.4.1 schema (version 26); user_version is left to the caller. */
 export function undoV25(db: DatabaseSync) {
+  undoV26(db)
   db.exec(`
     ALTER TABLE request_log DROP COLUMN test_by;
     ALTER TABLE log_setting DROP COLUMN sql_days;

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref, watch } from 'vue'
-import { formatTime, MODE_LABELS, request, type Api, type CallDetails, type CallStage, type LogWindow } from '../api'
+import { decidingRule, formatTime, MODE_LABELS, request, type Api, type CallDetails, type CallStage, type LogWindow } from '../api'
 import ExternalAuthTrace from './ExternalAuthTrace.vue'
 import UiIcon from '../components/UiIcon.vue'
 
@@ -219,7 +219,7 @@ onMounted(async () => {
           </dl>
           <p class="muted">自助 SQL 不记录结果数据，也不记录数据库错误的 DETAIL 和 HINT：它们可能来自权限比日志查看者更大的数据库账号。</p>
         </el-tab-pane>
-        <el-tab-pane label="权限检查" name="authorization"><template v-if="detail.request?.authorization"><el-alert :type="detail.request.authorization.allowed ? 'success' : 'warning'" :title="detail.request.authorization.reason" :closable="false" /><dl class="call-facts"><div><dt>工号</dt><dd>{{ detail.request.authorization.staffNo || '—' }}</dd></div><div><dt>命中规则</dt><dd>{{ detail.request.authorization.rule || '—' }}</dd></div><div><dt>目录版本</dt><dd>{{ detail.request.authorization.directoryVersion }}</dd></div><div><dt>授权配置版本</dt><dd>{{ detail.request.authorization.policyVersion ?? '—' }}</dd></div></dl></template><el-empty v-else description="本次调用没有人员授权详情" /></el-tab-pane>
+        <el-tab-pane label="权限检查" name="authorization"><template v-if="detail.request?.authorization"><el-alert :type="detail.request.authorization.allowed ? 'success' : 'warning'" :title="detail.request.authorization.reason" :closable="false" /><dl class="call-facts"><div><dt>工号</dt><dd>{{ detail.request.authorization.staffNo || '—' }}</dd></div><div><dt>命中规则</dt><dd>{{ decidingRule(detail.request.authorization) }}</dd></div><div><dt>目录版本</dt><dd>{{ detail.request.authorization.directoryVersion }}</dd></div><div><dt>授权配置版本</dt><dd>{{ detail.request.authorization.policyVersion ?? '—' }}</dd></div></dl></template><el-empty v-else description="本次调用没有人员授权详情" /></el-tab-pane>
         <el-tab-pane label="身份验证" name="auth">
           <ExternalAuthTrace v-if="detail.externalAuth" :trace="detail.externalAuth" />
           <el-alert v-else-if="detail.externalAuthError" type="error" :closable="false" show-icon :title="`${detail.externalAuthError}，只影响这一条日志的详情`" />

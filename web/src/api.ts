@@ -14,8 +14,23 @@ export const session = reactive<{ account?: Account; tenant?: TenantRef }>({})
 export const pathPrefix = () => session.tenant && session.tenant.id !== DEFAULT_TENANT ? `/open/${session.tenant.code}/` : '/open/'
 export interface DepartmentScope { path: (string | null)[]; descendants: boolean }
 export interface AccessRule { staffNos: string[]; departments: DepartmentScope[]; employmentUnified: string[]; employmentLocal: string[]; posts: string[] }
-export interface AccessPolicy { enabled: boolean; staffBinding: string; allow: AccessRule[]; deny: AccessRule[] }
-export interface AccessDecision { allowed: boolean; reason: string; staffNo: string | null; rule: string | null; directoryVersion: number; policyVersion: number | null }
+export interface AccessRules { allow: AccessRule[]; deny: AccessRule[] }
+/**
+ * ruleSetId: the shared rule set an API's policy uses instead of rules of its own (allow and deny are then left out);
+ * 0 while the editor has 「使用授权规则集」 chosen but no set yet.
+ */
+export interface AccessPolicy extends AccessRules { enabled: boolean; staffBinding: string; ruleSetId?: number | null }
+export interface AccessRuleSet extends AccessRules {
+  id: number; name: string; description: string; version: number; createdAt: string; updatedAt: string; updatedBy: string | null
+  apis: { id: number; name: string; mode: Mode; enabled: boolean }[]
+}
+export interface AccessDecision {
+  allowed: boolean; reason: string; staffNo: string | null; rule: string | null; directoryVersion: number; policyVersion: number | null
+  ruleSet?: { id: number; name: string; version: number }
+}
+/** The rule that decided, with the shared rule set it belongs to. */
+export const decidingRule = (decision: AccessDecision) =>
+  [decision.ruleSet && `规则集「${decision.ruleSet.name}」v${decision.ruleSet.version}`, decision.rule].filter(Boolean).join(' · ') || '—'
 export interface StaffMember {
   staffNo: string; name: string; department: (string | null)[]; employmentUnified: string | null; employmentLocal: string | null; posts: string[]
   /** Every mapped column by parameter name (realtime SQL uses them as :_staff_<name>); absent before the first sync of 2.5.0. */

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
-import { confirm, MODE_LABELS, request, session, type Api, type Project } from '../api'
+import { confirm, MODE_LABELS, request, session, type AccessRuleSet, type Api, type Project } from '../api'
 import AgentGuide from './AgentGuide.vue'
 import ApiForm from './ApiForm.vue'
 import { tourPublished } from '../tour'
@@ -16,6 +16,7 @@ const readOnly = (api: Api) => api.mode === 'SQL' && session.tenant?.role !== 'A
 const props = defineProps<{ initialCreate?: { tutorial?: boolean; apiId?: number | null } }>()
 const apis = ref<Api[]>([])
 const projects = ref<Project[]>([])
+const ruleSetNames = ref(new Map<number, string>())
 const projectId = ref<number | 'all'>('all')
 const currentProject = computed(() => projects.value.find(project => project.id === projectId.value))
 const ungrouped = computed(() => apis.value.filter(api => !api.projectIds.length).length)
@@ -46,9 +47,11 @@ async function load() {
   const current = ++loadId
   loading.value = true
   try {
-    const [apiList, projectList] = await Promise.all([request<Api[]>('/admin/apis'), request<Project[]>('/admin/projects')])
+    const [apiList, projectList, ruleSets] = await Promise.all([request<Api[]>('/admin/apis'), request<Project[]>('/admin/projects'),
+      request<AccessRuleSet[]>('/admin/access-rule-sets')])
     if (current !== loadId) return
     apis.value = apiList; projects.value = projectList
+    ruleSetNames.value = new Map(ruleSets.map(set => [set.id, set.name]))
     if (projectId.value !== 'all' && projectId.value !== 0 && !currentProject.value) projectId.value = 'all'
     clearSelection()
   } finally { if (current === loadId) loading.value = false }
@@ -186,6 +189,7 @@ async function published(api: Api, sample: string | null) {
         <el-table-column label="使用连接" min-width="170"><template #default="{ row }">
           <div>{{ row.authConnectionName || (row.auth === 'PUBLIC' ? '公开访问' : row.auth === 'API_KEY' ? 'API Key' : '未配置') }}</div>
           <el-tag v-if="row.auth === 'EXTERNAL'" :type="row.accessPolicy.enabled ? 'success' : 'warning'" size="small">{{ row.accessPolicy.enabled ? '人员授权已开启' : '未开启人员授权' }}</el-tag>
+          <div v-if="row.auth === 'EXTERNAL' && row.accessPolicy.enabled && row.accessPolicy.ruleSetId" class="muted">规则集「{{ ruleSetNames.get(row.accessPolicy.ruleSetId) ?? row.accessPolicy.ruleSetId }}」</div>
           <div v-if="row.xingchenConnectionName" class="muted">{{ row.xingchenConnectionName }}</div>
         </template></el-table-column>
         <el-table-column label="启用" width="75"><template #default="{ row }"><el-switch :model-value="row.enabled" :loading="changing === row.id" :disabled="readOnly(row)" :aria-label="`${row.name} 启用状态`" @change="toggle(row)" /></template></el-table-column>

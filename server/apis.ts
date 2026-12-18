@@ -3,6 +3,7 @@ import { Cron } from 'croner'
 import { Connections } from './connections.ts'
 import { Projects } from './projects.ts'
 import { Directory, LEGACY_STAFF_NO } from './directory.ts'
+import { AccessRuleSets } from './access-rules.ts'
 import { Tenants } from './tenants.ts'
 import { STAFF_PARAM_PREFIX, staffFieldsUsed, validatePolicy, type AccessDecision, type AccessPolicy } from './access.ts'
 import { decrypt, encrypt, type Config } from './config.ts'
@@ -193,6 +194,7 @@ function toPg(value: Json): string | null {
 
 export class Apis {
   readonly directory: Directory
+  readonly ruleSets: AccessRuleSets
   readonly connections: Connections
   readonly projects: Projects
   readonly tenants: Tenants
@@ -219,6 +221,7 @@ export class Apis {
     this.projects = new Projects(db)
     this.tenants = new Tenants(db)
     this.directory = new Directory(db, sources, config)
+    this.ruleSets = new AccessRuleSets(db)
     this.store = new RowStore(db, config.dbFile)
   }
 
@@ -330,7 +333,8 @@ export class Apis {
     }
     let staffFields: string[] = []
     if (values.datasourceId !== null) this.sources.get(tenantId, values.datasourceId)
-    const accessPolicy = validatePolicy(input.accessPolicy)
+    const accessPolicy = validatePolicy(input.accessPolicy, { ruleSets: true })
+    if (accessPolicy.ruleSetId != null) this.ruleSets.get(tenantId, accessPolicy.ruleSetId)
     if (values.sql !== null) {
       const { names: used } = parseSql(values.sql)
       const declared = [...values.params, ...(mode === 'REALTIME' ? authBindings : [])].map(param => param.name)
@@ -596,7 +600,7 @@ export class Apis {
       }
       const sources = this.db.prepare('SELECT id FROM datasource WHERE tenant_id = ?').all(tenantId) as { id: number }[]
       transaction(this.db, () => {
-        for (const table of ['api_key', 'connection', 'datasource', 'project', 'staff_member', 'staff_directory', 'directory_sync']) {
+        for (const table of ['api_key', 'connection', 'datasource', 'project', 'access_rule_set', 'staff_member', 'staff_directory', 'directory_sync']) {
           this.db.prepare(`DELETE FROM ${table} WHERE tenant_id = ?`).run(tenantId)
         }
         this.db.prepare('DELETE FROM tenant WHERE id = ?').run(tenantId)
@@ -982,13 +986,16 @@ export class Apis {
   /**
    * The step after identity verification, the same for calls and the editor's tests: staff authorization, and for
    * realtime SQL that uses :_staff_ parameters, the caller's directory fields added to the identity, both from one
-   * lookup of the caller in the tenant's directory. Returns the identity the query uses.
+   * lookup of the caller in the tenant's directory. A policy that uses a shared rule set is decided by the set's rules
+   * as they are now. Returns the identity the query uses.
    */
   caller(api: Pick<Api, 'tenantId' | 'mode' | 'auth' | 'sql' | 'params' | 'accessPolicy'>, identity: QueryIdentity | undefined, version: number | null,
          diagnostic?: (decision: AccessDecision) => void): QueryIdentity | undefined {
     if (api.auth !== 'EXTERNAL') return identity
     const fields = api.mode === 'REALTIME' ? staffFieldsUsed(parseSql(api.sql!).names, api.params) : []
-    const values = this.directory.authorize(api.tenantId, api.accessPolicy, identity, version, diagnostic, fields)
+    const { policy, ruleSet } = this.ruleSets.resolve(api.tenantId, api.accessPolicy)
+    const report = diagnostic && ruleSet ? (decision: AccessDecision) => diagnostic({ ...decision, ruleSet }) : diagnostic
+    const values = this.directory.authorize(api.tenantId, policy, identity, version, report, fields)
     return fields.length ? { ...identity, ...Object.fromEntries(fields.map(field => [STAFF_PARAM_PREFIX + field, values[field]])) } : identity
   }
 
