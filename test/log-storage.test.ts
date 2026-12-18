@@ -124,7 +124,7 @@ test('an upgraded installation keeps its retention; a new one keeps details of s
   const fresh = fixture({ LOG_RETENTION_DAYS: '30' })
   try {
     assert.deepEqual(fresh.settings.get(), { requestDays: 30, successDetailDays: 7, failureDetailDays: 30, authDetailDays: 7, syncDays: 30,
-      auditDays: 365, version: 1, updatedAt: null })
+      auditDays: 365, sqlDays: 3650, version: 1, updatedAt: null })
   } finally { await fresh.close() }
   const dir = mkdtempSync(join(tmpdir(), 'databridge-log-upgrade-'))
   try {
@@ -135,7 +135,7 @@ test('an upgraded installation keeps its retention; a new one keeps details of s
     const settings = new LogSettings(db)
     settings.ensure(config)
     assert.deepEqual(settings.get(), { requestDays: 45, successDetailDays: 45, failureDetailDays: 45, authDetailDays: 45, syncDays: 45,
-      auditDays: 200, version: 1, updatedAt: null })
+      auditDays: 200, sqlDays: 3650, version: 1, updatedAt: null })
     db.close()
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
@@ -177,6 +177,48 @@ test('cleanup removes details past their retention but keeps the calls, which th
     // Recorded in the operation records.
     const audit = (await f.call('/admin/audit?all=true')).body.items.map((item: { action: string }) => item.action)
     assert.ok(audit.includes('立即清理日志') && audit.includes('修改日志与存储设置'))
+  } finally { await f.close() }
+})
+
+test('calls of SQL APIs keep their statement for their own period, whatever the other periods are', async () => {
+  const f = fixture()
+  try {
+    const now = Date.now()
+    const sqlCall = (at: number, ok: boolean): LogEntry => {
+      const call = entry(at, ok, { auth: true, name: '自助 SQL' })
+      return { ...call, mode: 'SQL', requestTrace: { ...call.requestTrace!, sql: { text: 'SELECT 1', staffNo: 'S000001' } as never } }
+    }
+    for (const day of [1, 20, 60, 400]) {
+      f.logs.write(entry(now - day * DAY, true, { auth: true }))
+      f.logs.write(sqlCall(now - day * DAY, true))
+      f.logs.write(sqlCall(now - day * DAY - 1000, false))
+    }
+    const current = f.settings.get()
+    const saved = await f.call('/admin/log-settings', { method: 'PUT', body: JSON.stringify({ ...current, requestDays: 30, successDetailDays: 7,
+      failureDetailDays: 7, authDetailDays: 7, sqlDays: 365 }) })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.body.settings.sqlDays, 365)
+    const preview = (await f.call('/admin/log-settings/preview')).body
+    // Other calls: 60 and 400 days go, the 20-day one loses its details. SQL calls: only the 400-day ones go;
+    // the identity verification details of the others past 7 days still go.
+    assert.deepEqual([preview.requests, preview.sqlRequests, preview.successDetails, preview.failureDetails, preview.authDetails], [2, 2, 1, 0, 5])
+    await f.maintenance.cleanup('MANUAL')
+    const removed = f.maintenance.cleanupStatus().removed
+    assert.deepEqual([removed.requests, removed.sqlRequests, removed.successDetails, removed.failureDetails, removed.authDetails], [2, 2, 1, 0, 5])
+    const left = f.db.prepare(`SELECT l.mode, l.at, d.log_id IS NOT NULL AS detail, a.log_id IS NOT NULL AS auth FROM request_log l
+      LEFT JOIN request_detail_log d ON d.log_id = l.id LEFT JOIN request_auth_log a ON a.log_id = l.id ORDER BY l.id`).all() as
+      { mode: string; at: string; detail: number; auth: number }[]
+    const days = (at: string) => Math.round((now - Date.parse(at)) / DAY)
+    const sqlRows = left.filter(row => row.mode === 'SQL')
+    assert.deepEqual(sqlRows.map(row => days(row.at)).sort((a, b) => a - b), [1, 1, 20, 20, 60, 60])
+    assert.ok(sqlRows.every(row => row.detail === 1))
+    assert.deepEqual(left.filter(row => row.mode !== 'SQL').map(row => [days(row.at), row.detail]).sort(), [[1, 1], [20, 0]])
+    // The statement can still be read from the log.
+    const items = (await f.call('/admin/logs?limit=500')).body.items as { id: number; mode: string; at: string }[]
+    const oldest = items.filter(item => item.mode === 'SQL').sort((a, b) => a.at.localeCompare(b.at))[0]
+    assert.equal((await f.call(`/admin/logs/${oldest.id}/details`)).body.request.sql.text, 'SELECT 1')
+    const bounds = await f.call('/admin/log-settings', { method: 'PUT', body: JSON.stringify({ ...saved.body.settings, sqlDays: 3651 }) })
+    assert.equal(bounds.status, 400)
   } finally { await f.close() }
 })
 

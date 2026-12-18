@@ -528,6 +528,9 @@ const MIGRATIONS: Migration[] = [
     archive_sha256 TEXT,
     error TEXT
   );`,
+  // 2.5.0: calls of SQL APIs are kept, with the statement each ran, for their own period (see LogSettings): an audit
+  // record of what was read, separate from the shorter retention of other calls.
+  `ALTER TABLE log_setting ADD COLUMN sql_days INTEGER NOT NULL DEFAULT 3650;`,
 ]
 
 /**

@@ -18,21 +18,30 @@ export interface LogSettingValues {
   authDetailDays: number
   syncDays: number
   auditDays: number
+  /**
+   * Calls of SQL APIs with their request details (the statement, who ran it and how it ended), an audit record of
+   * what was read; requestDays and the detail periods do not apply to them. Identity verification details of these
+   * calls still go after authDetailDays.
+   */
+  sqlDays: number
 }
 
 interface SettingRow {
   request_days: number; success_detail_days: number; failure_detail_days: number; auth_detail_days: number
-  sync_days: number; audit_days: number; version: number; updated_at: string | null
+  sync_days: number; audit_days: number; sql_days: number; version: number; updated_at: string | null
 }
 
 const DAY = 86_400_000
+/** Calls of SQL APIs are an audit record; kept for ten years unless a platform administrator chooses otherwise. */
+const SQL_DAYS = 3650
 const cutoff = (days: number) => new Date(Date.now() - days * DAY).toISOString()
 
 /**
  * Retention settings of call logs, call details, sync history and operation records, changed by platform
  * administrators. On first start they are filled in from LOG_RETENTION_DAYS and AUDIT_RETENTION_DAYS: an upgraded
  * installation keeps every kind of record as long as before, so nothing is removed earlier than it used to be; a new
- * one keeps details of successful calls and identity verification for 7 days.
+ * one keeps details of successful calls and identity verification for 7 days. Calls of SQL APIs are kept for 3650 days
+ * unless changed.
  */
 export class LogSettings {
   private readonly db: Db
@@ -44,17 +53,19 @@ export class LogSettings {
     const fresh = !this.db.prepare('SELECT 1 FROM admin LIMIT 1').get() && !this.db.prepare('SELECT 1 FROM request_log LIMIT 1').get()
     const values: LogSettingValues = fresh
       ? { requestDays: days, successDetailDays: Math.min(7, days), failureDetailDays: Math.min(30, days), authDetailDays: Math.min(7, days),
-          syncDays: Math.min(30, days), auditDays: config.auditRetentionDays }
-      : { requestDays: days, successDetailDays: days, failureDetailDays: days, authDetailDays: days, syncDays: days, auditDays: config.auditRetentionDays }
-    this.db.prepare(`INSERT INTO log_setting (id, request_days, success_detail_days, failure_detail_days, auth_detail_days, sync_days, audit_days)
-      VALUES (1, ?, ?, ?, ?, ?, ?)`).run(values.requestDays, values.successDetailDays, values.failureDetailDays, values.authDetailDays,
-      values.syncDays, values.auditDays)
+          syncDays: Math.min(30, days), auditDays: config.auditRetentionDays, sqlDays: SQL_DAYS }
+      : { requestDays: days, successDetailDays: days, failureDetailDays: days, authDetailDays: days, syncDays: days, auditDays: config.auditRetentionDays,
+          sqlDays: SQL_DAYS }
+    this.db.prepare(`INSERT INTO log_setting (id, request_days, success_detail_days, failure_detail_days, auth_detail_days, sync_days, audit_days, sql_days)
+      VALUES (1, ?, ?, ?, ?, ?, ?, ?)`).run(values.requestDays, values.successDetailDays, values.failureDetailDays, values.authDetailDays,
+      values.syncDays, values.auditDays, values.sqlDays)
   }
 
   get(): LogSettingValues & { version: number; updatedAt: string | null } {
     const row = this.db.prepare('SELECT * FROM log_setting WHERE id = 1').get() as unknown as SettingRow
     return { requestDays: row.request_days, successDetailDays: row.success_detail_days, failureDetailDays: row.failure_detail_days,
-      authDetailDays: row.auth_detail_days, syncDays: row.sync_days, auditDays: row.audit_days, version: row.version, updatedAt: row.updated_at }
+      authDetailDays: row.auth_detail_days, syncDays: row.sync_days, auditDays: row.audit_days, sqlDays: row.sql_days,
+      version: row.version, updatedAt: row.updated_at }
   }
 
   save(input: JsonObject) {
@@ -66,6 +77,7 @@ export class LogSettings {
       authDetailDays: days('authDetailDays', '身份验证详情保留天数'),
       syncDays: days('syncDays', '同步历史保留天数'),
       auditDays: days('auditDays', '操作审计日志保留天数'),
+      sqlDays: days('sqlDays', '自助 SQL 调用记录保留天数'),
     }
     // Details belong to a call; they go with it at the latest.
     if (Math.max(values.successDetailDays, values.failureDetailDays, values.authDetailDays) > values.requestDays) {
@@ -73,8 +85,8 @@ export class LogSettings {
     }
     const version = integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
     const changed = this.db.prepare(`UPDATE log_setting SET request_days = ?, success_detail_days = ?, failure_detail_days = ?, auth_detail_days = ?,
-      sync_days = ?, audit_days = ?, version = version + 1, updated_at = ? WHERE id = 1 AND version = ?`).run(values.requestDays,
-      values.successDetailDays, values.failureDetailDays, values.authDetailDays, values.syncDays, values.auditDays, now(), version)
+      sync_days = ?, audit_days = ?, sql_days = ?, version = version + 1, updated_at = ? WHERE id = 1 AND version = ?`).run(values.requestDays,
+      values.successDetailDays, values.failureDetailDays, values.authDetailDays, values.syncDays, values.auditDays, values.sqlDays, now(), version)
     if (changed.changes === 0) throw conflict('日志与存储设置已被修改，请刷新后再保存')
     return this.get()
   }
@@ -82,9 +94,13 @@ export class LogSettings {
 
 /** What a cleanup removed (or, for a preview, would remove). */
 export interface CleanupCounts {
-  requests: number; successDetails: number; failureDetails: number; authDetails: number; syncs: number; audits: number
+  /** Calls other than those of SQL APIs, which are counted in sqlRequests. */
+  requests: number; successDetails: number; failureDetails: number; authDetails: number; syncs: number; audits: number; sqlRequests: number
 }
-const noCounts = (): CleanupCounts => ({ requests: 0, successDetails: 0, failureDetails: 0, authDetails: 0, syncs: 0, audits: 0 })
+const noCounts = (): CleanupCounts => ({ requests: 0, successDetails: 0, failureDetails: 0, authDetails: 0, syncs: 0, audits: 0, sqlRequests: 0 })
+
+/** Calls of SQL APIs, kept for sqlDays (see LogSettingValues); with l the request_log row. */
+const SQL_CALL = "l.mode IS 'SQL'"
 
 export interface CleanupState {
   running: boolean; trigger: 'SCHEDULED' | 'MANUAL' | null; stage: string | null
@@ -123,7 +139,11 @@ export class LogMaintenance {
     this.db = db
     this.settings = settings
     const last = this.db.prepare("SELECT result FROM background_job WHERE name = 'cleanup'").get() as { result: string | null } | undefined
-    if (last?.result) Object.assign(this.cleanupState, JSON.parse(last.result), { running: false })
+    if (last?.result) {
+      const result = JSON.parse(last.result) as CleanupState
+      // Counts added since the cleanup ran read as none.
+      Object.assign(this.cleanupState, result, { running: false, removed: { ...noCounts(), ...result.removed } })
+    }
   }
 
   // ---- cleanup ----
@@ -132,13 +152,16 @@ export class LogMaintenance {
   preview(): CleanupCounts {
     const values = this.settings.get()
     const count = (sql: string, ...args: (string | number)[]) => Number((this.db.prepare(sql).get(...args) as { n: number }).n)
-    const requestCutoff = cutoff(values.requestDays)
-    const details = (table: string, flag: string, okClause: string, days: number) => count(`SELECT count(*) AS n FROM request_log l
-      WHERE l.at < ? AND l.at >= ? ${okClause} AND l.${flag} = 0 AND EXISTS (SELECT 1 FROM ${table} d WHERE d.log_id = l.id)`, cutoff(days), requestCutoff)
+    const requestCutoff = cutoff(values.requestDays), sqlCutoff = cutoff(values.sqlDays)
+    // Details go only from calls that stay: other calls up to requestCutoff, those of SQL APIs up to sqlCutoff.
+    const details = (table: string, flag: string, clause: string, days: number) => count(`SELECT count(*) AS n FROM request_log l
+      WHERE l.at < ?1 AND l.at >= CASE WHEN ${SQL_CALL} THEN ?2 ELSE ?3 END ${clause} AND l.${flag} = 0
+      AND EXISTS (SELECT 1 FROM ${table} d WHERE d.log_id = l.id)`, cutoff(days), sqlCutoff, requestCutoff)
     return {
-      requests: count('SELECT count(*) AS n FROM request_log WHERE at < ?', requestCutoff),
-      successDetails: details('request_detail_log', 'request_expired', 'AND l.ok = 1', values.successDetailDays),
-      failureDetails: details('request_detail_log', 'request_expired', 'AND l.ok = 0', values.failureDetailDays),
+      requests: count(`SELECT count(*) AS n FROM request_log l WHERE l.at < ? AND NOT ${SQL_CALL}`, requestCutoff),
+      sqlRequests: count(`SELECT count(*) AS n FROM request_log l WHERE l.at < ? AND ${SQL_CALL}`, sqlCutoff),
+      successDetails: details('request_detail_log', 'request_expired', `AND l.ok = 1 AND NOT ${SQL_CALL}`, values.successDetailDays),
+      failureDetails: details('request_detail_log', 'request_expired', `AND l.ok = 0 AND NOT ${SQL_CALL}`, values.failureDetailDays),
       authDetails: details('request_auth_log', 'auth_expired', '', values.authDetailDays),
       syncs: count("SELECT count(*) AS n FROM sync_log WHERE started_at < ? AND status != 'RUNNING'", cutoff(values.syncDays)),
       audits: count('SELECT count(*) AS n FROM audit_log WHERE at < ?', cutoff(values.auditDays)),
@@ -175,22 +198,31 @@ export class LogMaintenance {
     const values = this.settings.get()
     const removed = this.cleanupState.removed
     const stage = (name: string) => { this.cleanupState.stage = name }
-    // Calls past their retention, oldest first; their details go with them (ON DELETE CASCADE).
-    stage('调用基础日志')
-    const requestCutoff = cutoff(values.requestDays)
-    const oldest = this.db.prepare('DELETE FROM request_log WHERE id IN (SELECT id FROM request_log WHERE at < ? ORDER BY id LIMIT ?)')
-    for (;;) {
-      if (this.stopped) return
-      const changes = Number(oldest.run(requestCutoff, BATCH).changes)
-      removed.requests += changes
-      if (changes < BATCH) break
-      await writePause(this.db)
+    // Calls past their retention, oldest first; their details go with them (ON DELETE CASCADE). Calls of SQL APIs
+    // have their own period, usually far longer.
+    const removeCalls = async (sqlCalls: boolean, before: string) => {
+      const oldest = this.db.prepare(`DELETE FROM request_log WHERE id IN (SELECT id FROM request_log l WHERE l.at < ? AND ${sqlCalls ? '' : 'NOT'} ${SQL_CALL}
+        ORDER BY l.id LIMIT ?)`)
+      for (;;) {
+        if (this.stopped) return
+        const changes = Number(oldest.run(before, BATCH).changes)
+        if (sqlCalls) removed.sqlRequests += changes
+        else removed.requests += changes
+        if (changes < BATCH) break
+        await writePause(this.db)
+      }
     }
+    stage('调用基础日志')
+    await removeCalls(false, cutoff(values.requestDays))
+    stage('自助 SQL 调用记录')
+    await removeCalls(true, cutoff(values.sqlDays))
+    if (this.stopped) return
     // Details of the remaining calls, in call order up to the most recent cutoff.
     stage('调用详情')
     const success = cutoff(values.successDetailDays), failure = cutoff(values.failureDetailDays), auth = cutoff(values.authDetailDays)
     const latest = [success, failure, auth].sort().at(-1)!
-    const next = this.db.prepare('SELECT id, at, ok, request_expired AS requestExpired, auth_expired AS authExpired FROM request_log WHERE id > ? ORDER BY id LIMIT ?')
+    const next = this.db.prepare(`SELECT id, at, ok, request_expired AS requestExpired, auth_expired AS authExpired, ${SQL_CALL} AS sqlCall
+      FROM request_log l WHERE id > ? ORDER BY id LIMIT ?`)
     const expire = (table: string, flag: string, ids: number[]) => {
       if (!ids.length) return 0
       const list = ids.join(',')
@@ -199,13 +231,14 @@ export class LogMaintenance {
     }
     for (let after = 0; ;) {
       if (this.stopped) return
-      const rows = next.all(after, BATCH) as { id: number; at: string; ok: number; requestExpired: number; authExpired: number }[]
+      const rows = next.all(after, BATCH) as { id: number; at: string; ok: number; requestExpired: number; authExpired: number; sqlCall: number }[]
       if (!rows.length) break
       transaction(this.db, () => {
+        // The request details of an SQL API's call hold the statement: they stay as long as the call.
         removed.successDetails += expire('request_detail_log', 'request_expired',
-          rows.filter(row => row.ok === 1 && !row.requestExpired && row.at < success).map(row => row.id))
+          rows.filter(row => row.ok === 1 && !row.sqlCall && !row.requestExpired && row.at < success).map(row => row.id))
         removed.failureDetails += expire('request_detail_log', 'request_expired',
-          rows.filter(row => row.ok === 0 && !row.requestExpired && row.at < failure).map(row => row.id))
+          rows.filter(row => row.ok === 0 && !row.sqlCall && !row.requestExpired && row.at < failure).map(row => row.id))
         removed.authDetails += expire('request_auth_log', 'auth_expired', rows.filter(row => !row.authExpired && row.at < auth).map(row => row.id))
       })
       after = rows.at(-1)!.id

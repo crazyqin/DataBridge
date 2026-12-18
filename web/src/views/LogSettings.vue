@@ -6,9 +6,9 @@ import UiIcon from '../components/UiIcon.vue'
 
 interface Settings {
   requestDays: number; successDetailDays: number; failureDetailDays: number; authDetailDays: number; syncDays: number; auditDays: number
-  version: number; updatedAt: string | null
+  sqlDays: number; version: number; updatedAt: string | null
 }
-interface Counts { requests: number; successDetails: number; failureDetails: number; authDetails: number; syncs: number; audits: number }
+interface Counts { requests: number; successDetails: number; failureDetails: number; authDetails: number; syncs: number; audits: number; sqlRequests: number }
 interface Cleanup { running: boolean; trigger: 'SCHEDULED' | 'MANUAL' | null; stage: string | null; startedAt: string | null; finishedAt: string | null; removed: Counts; error: string | null }
 interface Compression {
   status: 'IDLE' | 'RUNNING' | 'PAUSED' | 'DONE' | 'FAILED'; processed: number; total: number; bytesBefore: number; bytesAfter: number
@@ -30,9 +30,10 @@ const fields: { key: keyof Omit<Settings, 'version' | 'updatedAt'>; label: strin
   { key: 'authDetailDays', label: '身份验证详情', help: '每次调用访问身份服务的请求和响应（已脱敏）。' },
   { key: 'syncDays', label: '同步历史', help: '定时同步和人员目录同步的记录；等待处理的人员目录候选不会删除。' },
   { key: 'auditDays', label: '操作审计日志', help: '登录、配置修改、导出和清理等操作记录。' },
+  { key: 'sqlDays', label: '自助 SQL 调用记录', help: '自助 SQL 接口的每次调用及其请求详情（完整 SQL、调用人工号、执行结果），用于审计，不受上面调用日志和详情期限的影响。默认 3650 天。' },
 ]
 const labels: Record<keyof Counts, string> = { requests: '调用基础日志', successDetails: '成功调用详情', failureDetails: '失败调用详情',
-  authDetails: '身份验证详情', syncs: '同步历史', audits: '操作审计日志' }
+  authDetails: '身份验证详情', syncs: '同步历史', audits: '操作审计日志', sqlRequests: '自助 SQL 调用记录' }
 const statusLabels: Record<Compression['status'], string> = { IDLE: '未开始', RUNNING: '进行中', PAUSED: '已暂停', DONE: '已完成', FAILED: '失败' }
 
 const changed = computed(() => !!state.value && !!form.value && fields.some(field => form.value![field.key] !== state.value!.settings[field.key]))
@@ -104,7 +105,7 @@ onBeforeUnmount(() => clearTimeout(timer))
           <div class="field-help">{{ field.help }}</div>
         </el-form-item>
       </div>
-      <p class="muted">详情的保留期限不能超过调用基础日志。超过期限的详情删除后，调用日志中显示「详情已超过保留期限」，与未记录或无权限查看区分。
+      <p class="muted">详情的保留期限不能超过调用基础日志；自助 SQL 调用记录单独计算，连同详情一起保留到期限为止（身份验证详情仍按上面的期限）。超过期限的详情删除后，调用日志中显示「详情已超过保留期限」，与未记录或无权限查看区分。
         <template v-if="state.settings.updatedAt">上次修改：{{ formatTime(state.settings.updatedAt) }}</template></p>
       <el-button type="primary" :loading="saving" :disabled="!changed" @click="save">保存</el-button>
       <el-button v-if="changed" @click="form = { ...state.settings }">撤销修改</el-button>
