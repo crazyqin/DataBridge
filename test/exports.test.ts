@@ -309,3 +309,31 @@ test('a tenant export holds only the tenant\'s own data, without what others sha
     assert.equal((await f.app.request('/admin/tenant-exports', { headers: { 'X-Requested-With': 'DataBridge', 'X-DataBridge-Tenant': 'sales', cookie: bob } })).status, 403)
   } finally { await f.close() }
 })
+
+test('exports go through when some stored details cannot be read back', async () => {
+  const f = fixture()
+  try {
+    const tenant = f.db.prepare("INSERT INTO tenant (code, name, created_at, updated_at) VALUES ('ops', '运维', 'now', 'now') RETURNING id").get()!.id as number
+    for (const [i, tenantId] of [[1, DEFAULT_TENANT], [2, tenant], [3, tenant]] as const) {
+      f.logs.write({ requestId: `r${i}`, tenantId, at: '2026-12-01T00:00:00.000Z', apiId: null, mode: 'REALTIME', elapsedMs: 1, rowCount: 0, ok: true, error: null,
+        requestTrace: { method: 'GET', path: '/open/x', body: 'x'.repeat(3000) } as never,
+        externalAuthTrace: { at: 'now', elapsedMs: 1, ok: true, error: null, detail: null, request: null, response: null, checks: [], ownerTenantId: tenantId, body: 'y'.repeat(3000) } as never })
+    }
+    // One compressed detail is damaged; one detail from before 2.4.0 is text that is not JSON.
+    f.db.prepare("UPDATE request_detail_log SET detail = x'01ffff0000deadbeef' WHERE log_id = 1").run()
+    f.db.prepare("UPDATE request_auth_log SET detail = x'01ffff0000deadbeef' WHERE log_id = 2").run()
+    f.db.prepare("UPDATE request_detail_log SET detail = '{broken' WHERE log_id = 3").run()
+    const full = await completed(f.exports, (await f.exports.start(null)).id)
+    assert.equal(full.status, 'READY')
+    const requests = unpack(await download(f.exports, full.id)).lines('analysis/requests.jsonl')
+    assert.match(requests.find(row => row.request_id === 'r1').request.unreadable, /解压失败/)
+    assert.match(requests.find(row => row.request_id === 'r3').request.unreadable, /JSON/)
+    assert.equal(requests.find(row => row.request_id === 'r2').request.path, '/open/x')
+    // A tenant export leaves the unreadable identity detail out instead of failing.
+    const owner = { tenantId: tenant, code: 'ops' }
+    const own = await completed(f.exports, (await f.exports.start(owner)).id, owner)
+    assert.equal(own.status, 'READY')
+    const auth = unpack(await download(f.exports, own.id, owner)).lines('tables/request_auth_log.jsonl')
+    assert.deepEqual(auth.map(row => row.log_id), [3])
+  } finally { await f.close() }
+})

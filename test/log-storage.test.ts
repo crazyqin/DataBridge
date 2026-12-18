@@ -8,7 +8,8 @@ import { createApp } from '../server/app.ts'
 import { Auth } from '../server/auth.ts'
 import { loadConfig } from '../server/config.ts'
 import { openDb } from '../server/db.ts'
-import { decodeDetail, DetailError, detailLength, encodeDetail, MIN_COMPRESSED_BYTES } from '../server/log-codec.ts'
+import { deflateRawSync } from 'node:zlib'
+import { decodeDetail, DetailError, detailLength, encodeDetail, MAX_DETAIL_BYTES, MIN_COMPRESSED_BYTES } from '../server/log-codec.ts'
 import { Logs, type LogEntry } from '../server/logs.ts'
 import { LogMaintenance, LogSettings } from '../server/retention.ts'
 import { Sources } from '../server/sources.ts'
@@ -70,6 +71,20 @@ test('details are stored compressed when that pays, and read back exactly', () =
   damaged.fill(7, 10, 40)
   assert.throws(() => decodeDetail(damaged), DetailError)
   assert.throws(() => decodeDetail(Uint8Array.of(9, 1, 2)), /无法识别/)
+  // A value that would decompress to far more than its recorded length is stopped at that length.
+  const bomb = deflateRawSync(Buffer.alloc(64 * 1024 * 1024))
+  const header = Buffer.alloc(5)
+  header[0] = 1
+  header.writeUInt32LE(1000, 1)
+  const before = process.memoryUsage().rss
+  assert.throws(() => decodeDetail(Buffer.concat([header, bomb])), DetailError)
+  assert.ok(process.memoryUsage().rss - before < 32 * 1024 * 1024)
+  // A recorded length beyond the limit is refused before decompressing.
+  header.writeUInt32LE(MAX_DETAIL_BYTES + 1, 1)
+  assert.throws(() => decodeDetail(Buffer.concat([header, bomb])), /长度异常/)
+  // Details too large to read back compressed are stored as text.
+  const huge = JSON.stringify({ text: 'z'.repeat(MAX_DETAIL_BYTES) })
+  assert.equal(typeof encodeDetail(huge), 'string')
 })
 
 test('the log list reads no details; a call whose details cannot be read back shows why, the others are unaffected', async () => {
@@ -92,6 +107,16 @@ test('the log list reads no details; a call whose details cannot be read back sh
     assert.match(broken.body.requestError, /解压失败/)
     assert.equal((await f.call(`/admin/logs/${first.id}/details`)).body.request.api.name, '查询 A')
     assert.equal((await f.call('/admin/logs')).body.items.length, 2)
+    // Text from before 2.4.0 that is not JSON fails the same way, for that call only.
+    f.db.prepare("UPDATE request_detail_log SET detail = '{broken' WHERE log_id = ?").run(second.id)
+    const text = await f.call(`/admin/logs/${second.id}/details`)
+    assert.deepEqual([text.status, text.body.request], [200, null])
+    assert.match(text.body.requestError, /不是有效的 JSON/)
+    f.db.prepare("UPDATE request_auth_log SET detail = x'01ffff0000deadbeef' WHERE log_id = ?").run(first.id)
+    const auth = await f.call(`/admin/logs/${first.id}/details`)
+    assert.deepEqual([auth.status, auth.body.externalAuth, auth.body.request.api.name], [200, null, '查询 A'])
+    assert.match(auth.body.externalAuthError, /解压失败/)
+    assert.equal((await f.call(`/admin/logs/${first.id}/external-auth`)).status, 422)
   } finally { await f.close() }
 })
 

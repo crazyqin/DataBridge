@@ -127,7 +127,14 @@ function keepTenant(file: string, tenantId: number) {
     const update = db.prepare('UPDATE request_auth_log SET detail = ? WHERE log_id = ?')
     for (const row of db.prepare(`SELECT a.log_id AS id, a.detail, ${LEGACY_OWNER} AS legacyOwner FROM request_auth_log a
       JOIN request_log l ON l.id = a.log_id WHERE l.tenant_id = ?`).all(tenantId) as { id: number; detail: string | Uint8Array; legacyOwner: number | null }[]) {
-      const trace = withOwner(row.detail, row.legacyOwner)
+      let trace: ReturnType<typeof withOwner>
+      try {
+        trace = withOwner(row.detail, row.legacyOwner)
+      } catch {
+        // Unreadable, so whose service it was is unknown: it is left out rather than exported unchecked.
+        db.prepare('DELETE FROM request_auth_log WHERE log_id = ?').run(row.id)
+        continue
+      }
       const visible = logTraceFor(trace, { tenantId, role: 'ADMIN', platformAdmin: false })
       if (visible !== trace) update.run(encodeDetail(stringify(visible)), row.id)
     }
@@ -208,9 +215,12 @@ async function main() {
       for (const row of rows(db, `SELECT l.*, a.name AS api_name_current, d.detail AS request, e.detail AS external_auth
         FROM request_log l LEFT JOIN api a ON a.id = l.api_id LEFT JOIN request_detail_log d ON d.log_id = l.id
         LEFT JOIN request_auth_log e ON e.log_id = l.id ORDER BY l.id`)) {
-        const request = detailText(row.request), auth = detailText(row.external_auth)
-        row.request = typeof request === 'string' ? parse(request) : request
-        row.external_auth = typeof auth === 'string' ? parse(auth) : auth
+        const json = (text: unknown) => {
+          if (typeof text !== 'string') return text
+          try { return parse(text) } catch { return { unreadable: '日志详情不是有效的 JSON' } }
+        }
+        row.request = json(detailText(row.request))
+        row.external_auth = json(detailText(row.external_auth))
         yield row
       }
     }

@@ -2,7 +2,7 @@ import { transaction, type Db } from './db.ts'
 import { bad, HttpError, notFound } from './errors.ts'
 import { cursor } from './input.ts'
 import { parse, stringify } from './json.ts'
-import { decodeDetail, DetailError, encodeDetail } from './log-codec.ts'
+import { DetailError, encodeDetail, parseDetail } from './log-codec.ts'
 import type { ExternalAuthTrace } from './auth-diagnostics.ts'
 import type { CallRequestTrace } from './request-diagnostics.ts'
 
@@ -45,7 +45,7 @@ export const LEGACY_OWNER = `(SELECT c.tenant_id FROM api p JOIN connection c ON
  * are marked as withheld rather than shown as a request that was never sent.
  */
 export function withOwner(detail: string | Uint8Array, legacyOwner: number | null): ExternalAuthTrace {
-  const trace = parse(decodeDetail(detail)) as unknown as ExternalAuthTrace
+  const trace = parseDetail(detail, parse) as unknown as ExternalAuthTrace
   if (trace.ownerTenantId !== undefined) return trace
   const reduced = trace.redacted === true && trace.request === null && trace.response === null && !trace.checks.length
   return { ...trace, ...(legacyOwner !== null ? { ownerTenantId: legacyOwner } : {}), ...(reduced ? { detailsHidden: true } : {}) }
@@ -162,7 +162,7 @@ export class Logs {
         throw error
       }
     }
-    const request = read(row.request, value => parse(decodeDetail(value)) as unknown as CallRequestTrace)
+    const request = read(row.request, value => parseDetail(value, parse) as unknown as CallRequestTrace)
     const externalAuth = read(row.externalAuth, value => withOwner(value, row.legacyOwner))
     return { request: request.value, externalAuth: externalAuth.value, requestError: request.error, externalAuthError: externalAuth.error,
       requestExpired: row.requestExpired === 1 && row.request === null, authExpired: row.authExpired === 1 && row.externalAuth === null }
