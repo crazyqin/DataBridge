@@ -124,7 +124,7 @@ test('a tenant sees and reaches only its own resources; other IDs are reported m
     assert.equal((await bob('GET', '/admin/apis')).status, 404, 'no header means the default tenant, which bob is not in')
     assert.equal((await bob('GET', '/admin/apis', undefined, 'nonexistent')).status, 404)
     const s = (method: string, path: string, body?: unknown) => bob(method, path, body, 'sales')
-    for (const path of ['/admin/apis', '/admin/datasources', '/admin/connections', '/admin/projects', '/admin/access-rule-sets', '/admin/keys']) {
+    for (const path of ['/admin/apis', '/admin/datasources', '/admin/connections', '/admin/projects', '/admin/access-rule-sets', '/admin/access-rule-sets/history', '/admin/keys']) {
       assert.deepEqual((await s('GET', path)).json, [], path)
     }
     const missing = [
@@ -139,6 +139,9 @@ test('a tenant sees and reaches only its own resources; other IDs are reported m
       ['GET', `/admin/access-rule-sets/${ruleSet.id}`], ['DELETE', `/admin/access-rule-sets/${ruleSet.id}`],
       ['PUT', `/admin/access-rule-sets/${ruleSet.id}`, { name: 'x', allow: [{ posts: ['x'] }], version: ruleSet.version }],
       ['POST', '/admin/access/preview', { policy: { enabled: true, ruleSetId: ruleSet.id }, staffNo: '0001' }],
+      // The versions of another tenant's set, as kept: neither readable nor restorable.
+      ['GET', `/admin/access-rule-sets/${ruleSet.id}/versions`], ['GET', `/admin/access-rule-sets/${ruleSet.id}/versions/1`],
+      ['POST', `/admin/access-rule-sets/${ruleSet.id}/restore`, { fromVersion: 1, version: 1, impact: '' }],
     ] as const
     for (const [method, path, body] of missing) assert.equal((await s(method, path, body)).status, 404, `${method} ${path}`)
 
@@ -299,7 +302,7 @@ test('a disabled tenant is read-only and unreachable; deleting it removes its da
     await f.apis.deleteTenant(sales)
     assert.equal((await s('GET', '/admin/apis')).status, 404)
     assert.deepEqual((await admin('GET', '/admin/tenants')).json.map((t: { code: string }) => t.code), ['default'])
-    for (const table of ['api', 'api_key', 'datasource', 'project', 'access_rule_set', 'connection']) {
+    for (const table of ['api', 'api_key', 'datasource', 'project', 'access_rule_set', 'access_rule_set_version', 'connection']) {
       assert.equal(f.db.prepare(`SELECT count(*) AS n FROM ${table} WHERE tenant_id = ?`).get(sales)!.n, 0, table)
     }
     assert.equal(f.db.prepare('SELECT count(*) AS n FROM api_row WHERE api_id = ?').get(api.id)!.n, 0)

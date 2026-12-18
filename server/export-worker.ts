@@ -205,6 +205,9 @@ async function main() {
     await writeRows('configuration/connections.jsonl', decoded('connection', ['config'], ['config']))
     await writeRows('configuration/datasources.jsonl', decoded('datasource', [], ['password']))
     await writeRows('configuration/directory.jsonl', decoded('staff_directory', ['config'], ['config']))
+    await writeRows('configuration/access_rule_sets.jsonl', decoded('access_rule_set', ['rules'], []))
+    // Every version of every rule set, deleted sets' included: what decided the logged calls that name a set and version.
+    await writeRows('configuration/access_rule_set_versions.jsonl', decoded('access_rule_set_version', ['rules', 'apis'], []))
     await writeRows('analysis/staff_members.jsonl', decoded('staff_member', ['data'], []))
     await writeRows('analysis/directory_sync.jsonl', decoded('directory_sync', ['summary', 'candidate'], []))
     // Only the rows calls currently read; tables/api_row.jsonl also holds generations a sync was writing or removing.
@@ -253,7 +256,7 @@ async function main() {
     const retentionDays = retention?.days ?? input.logRetentionDays
     await write('README.txt', (tenant
       ? `DataBridge 租户数据导出（格式版本 1）\n租户：${tenant.name}（${tenant.code}）\n快照时间：${snapshotAt}\n\n` +
-        '导出范围\n只包含本租户自己的数据：接口、数据、项目、数据源、连接、调用密钥、人员目录、成员、调用日志和操作记录。\n' +
+        '导出范围\n只包含本租户自己的数据：接口、数据、项目、数据源、连接、调用密钥、人员目录、授权规则集及其全部历史版本、成员、调用日志和操作记录。\n' +
         '其他租户的数据不在其中，包括其他租户共享给本租户的连接和人员目录：引用共享连接的接口只保留连接 ID；使用共享目录时只保留目录来源 ID。\n' +
         '账号只包含本租户成员，不含密码哈希；未匹配任何接口的调用和平台级操作记录不在其中。不包含平台加密密钥，raw/databridge.sqlite 中的加密字段无法解密，解密后的本租户配置见 configuration/。\n\n' +
         '导出内容\n- raw/databridge.sqlite：筛选为本租户数据后的 SQLite 一致性快照。\n'
@@ -262,6 +265,7 @@ async function main() {
         '- raw/secret.key：该快照使用的加密密钥；configuration/ 下已提供解密后的完整连接、数据源和接口配置。\n') +
       '- tables/*.jsonl：所有业务表逐行导出，字段名与原数据库一致；JSON 文本字段保留原始字符串。\n' +
       '- schema.json：各表建表语句、字段类型、主键和外键。\n' +
+      '- configuration/access_rule_sets.jsonl、access_rule_set_versions.jsonl：授权规则集及其全部历史版本（含已删除的规则集），调用日志权限检查中的规则集 ID 和版本号可在后者中找到当时的规则。\n' +
       '- analysis/requests.jsonl：每次调用摘要、请求响应详情和外部身份验证详情，通过日志 ID 关联；详情缺失时为 null。\n' +
       '- analysis/api_rows.jsonl：当前生效的手工和快照业务数据，data 已解析为 JSON 对象；tables/api_row.jsonl 另含同步中或待清理的数据版本（generation）。\n' +
       '- analysis/*.csv：调用摘要、按接口统计、UTC 每日统计、同步历史；UTF-8 BOM、RFC 4180 引号，保留原始单元格值。\n' +

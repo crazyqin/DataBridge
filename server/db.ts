@@ -550,6 +550,38 @@ const MIGRATIONS: Migration[] = [
   );
   CREATE TRIGGER access_rule_set_tenant_fixed BEFORE UPDATE OF tenant_id ON access_rule_set WHEN NEW.tenant_id IS NOT OLD.tenant_id
   BEGIN SELECT RAISE(ABORT, 'cross-tenant reference'); END;`,
+  // 2.6.0: every version of a rule set, kept for good, so that a logged call's rule set and version lead to the rules
+  // that decided it (see AccessRuleSets.version); also after the set changed or was deleted. Rows are never changed and
+  // only a tenant being deleted loses them; retention leaves them alone. The sets that exist get their current version
+  // (BASELINE); earlier versions were not kept and are not made up.
+  `CREATE TABLE access_rule_set_version (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+    rule_set_id INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('CREATE', 'UPDATE', 'RESTORE', 'DELETE', 'BASELINE')),
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    rules TEXT NOT NULL,
+    apis TEXT NOT NULL,
+    restored_from INTEGER,
+    changed_by TEXT,
+    changed_at TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX access_rule_set_version_number ON access_rule_set_version (rule_set_id, version) WHERE action != 'DELETE';
+  CREATE INDEX access_rule_set_version_tenant ON access_rule_set_version (tenant_id, rule_set_id);
+  CREATE TRIGGER access_rule_set_version_fixed BEFORE UPDATE ON access_rule_set_version
+  BEGIN SELECT RAISE(ABORT, 'rule set versions are read-only'); END;
+  CREATE TRIGGER access_rule_set_version_kept BEFORE DELETE ON access_rule_set_version
+  WHEN EXISTS (SELECT 1 FROM tenant WHERE id = OLD.tenant_id AND status != 'DELETING')
+  BEGIN SELECT RAISE(ABORT, 'rule set versions are read-only'); END;
+  INSERT INTO access_rule_set_version (tenant_id, rule_set_id, version, action, name, description, rules, apis, changed_by, changed_at, recorded_at)
+    SELECT s.tenant_id, s.id, s.version, 'BASELINE', s.name, s.description, s.rules,
+      (SELECT json_group_array(json_object('id', a.id, 'name', a.name, 'mode', a.mode, 'enabled', json(CASE a.enabled WHEN 1 THEN 'true' ELSE 'false' END)))
+        FROM api a WHERE a.tenant_id = s.tenant_id AND json_extract(a.access_policy, '$.ruleSetId') = s.id),
+      s.updated_by, s.updated_at, strftime('%Y-%m-%dT%H:%M:%fZ')
+    FROM access_rule_set s ORDER BY s.id;`,
 ]
 
 /**

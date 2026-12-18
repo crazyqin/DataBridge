@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref, watch } from 'vue'
-import { decidingRule, formatTime, MODE_LABELS, request, type Api, type CallDetails, type CallStage, type LogWindow } from '../api'
+import { decidingRule, formatTime, MODE_LABELS, request, RULE_SET_ACTIONS, type RuleSetVersion, type Api, type CallDetails, type CallStage, type LogWindow } from '../api'
 import ExternalAuthTrace from './ExternalAuthTrace.vue'
+import RuleList from './RuleList.vue'
 import UiIcon from '../components/UiIcon.vue'
 
 interface LogItem { id: number; requestId: string; at: string; apiId: number | null; apiName: string | null; mode: string | null; elapsedMs: number; rowCount: number; ok: boolean; error: string | null; hasExternalAuth: boolean; hasRequest: boolean; requestExpired?: boolean; authExpired?: boolean; method: string | null; path: string | null; status: number | null
@@ -15,6 +16,17 @@ const loading = ref(false)
 let sequence = 0
 const nextBefore = ref<number | null>(null)
 const detail = ref<CallDetails>()
+// The rule set version a call was authorized by, as kept then; missing says why there is none, never current rules instead.
+const ruleSetView = ref<{ version?: RuleSetVersion; missing?: string }>()
+const ruleSetBusy = ref(false)
+async function showRuleSet() {
+  ruleSetBusy.value = true
+  try {
+    ruleSetView.value = { version: await request<RuleSetVersion>(`/admin/logs/${detailRow.value!.id}/authorization-rules`, { silent: true }) }
+  } catch (error) {
+    ruleSetView.value = { missing: (error as Error).message }
+  } finally { ruleSetBusy.value = false }
+}
 const detailRow = ref<LogItem>()
 const detailTab = ref('request')
 const showDetail = ref(false)
@@ -219,7 +231,7 @@ onMounted(async () => {
           </dl>
           <p class="muted">自助 SQL 不记录结果数据，也不记录数据库错误的 DETAIL 和 HINT：它们可能来自权限比日志查看者更大的数据库账号。</p>
         </el-tab-pane>
-        <el-tab-pane label="权限检查" name="authorization"><template v-if="detail.request?.authorization"><el-alert :type="detail.request.authorization.allowed ? 'success' : 'warning'" :title="detail.request.authorization.reason" :closable="false" /><dl class="call-facts"><div><dt>工号</dt><dd>{{ detail.request.authorization.staffNo || '—' }}</dd></div><div><dt>命中规则</dt><dd>{{ decidingRule(detail.request.authorization) }}</dd></div><div><dt>目录版本</dt><dd>{{ detail.request.authorization.directoryVersion }}</dd></div><div><dt>授权配置版本</dt><dd>{{ detail.request.authorization.policyVersion ?? '—' }}</dd></div></dl></template><el-empty v-else description="本次调用没有人员授权详情" /></el-tab-pane>
+        <el-tab-pane label="权限检查" name="authorization"><template v-if="detail.request?.authorization"><el-alert :type="detail.request.authorization.allowed ? 'success' : 'warning'" :title="detail.request.authorization.reason" :closable="false" /><dl class="call-facts"><div><dt>工号</dt><dd>{{ detail.request.authorization.staffNo || '—' }}</dd></div><template v-if="detail.request.authorization.ruleSet"><div><dt>授权规则集</dt><dd>「{{ detail.request.authorization.ruleSet.name }}」第 {{ detail.request.authorization.ruleSet.version }} 版 <el-button link type="primary" :loading="ruleSetBusy" @click="showRuleSet">查看当时授权规则</el-button></dd></div><div><dt>命中规则</dt><dd>{{ detail.request.authorization.rule || '—' }}</dd></div></template><div v-else><dt>命中规则</dt><dd>{{ decidingRule(detail.request.authorization) }}</dd></div><div><dt>目录版本</dt><dd>{{ detail.request.authorization.directoryVersion }}</dd></div><div><dt>授权配置版本</dt><dd>{{ detail.request.authorization.policyVersion ?? '—' }}</dd></div></dl></template><el-empty v-else description="本次调用没有人员授权详情" /></el-tab-pane>
         <el-tab-pane label="身份验证" name="auth">
           <ExternalAuthTrace v-if="detail.externalAuth" :trace="detail.externalAuth" />
           <el-alert v-else-if="detail.externalAuthError" type="error" :closable="false" show-icon :title="`${detail.externalAuthError}，只影响这一条日志的详情`" />
@@ -227,6 +239,14 @@ onMounted(async () => {
           <el-empty v-else description="本次调用没有外部身份验证详情" />
         </el-tab-pane>
       </el-tabs>
+    </template>
+  </el-dialog>
+  <el-dialog :model-value="!!ruleSetView" title="调用时的授权规则" width="720px" append-to-body @close="ruleSetView = undefined">
+    <el-alert v-if="ruleSetView?.missing" type="error" :closable="false" show-icon :title="ruleSetView.missing" />
+    <template v-else-if="ruleSetView?.version">
+      <el-alert type="info" :closable="false" class="rule-set-note" :title="`规则集「${ruleSetView.version.name}」第 ${ruleSetView.version.version} 版 · ${RULE_SET_ACTIONS[ruleSetView.version.action]}于 ${formatTime(ruleSetView.version.changedAt)}${ruleSetView.version.changedBy ? ' · ' + ruleSetView.version.changedBy : ''}。这是该次调用实际使用的版本，与规则集当前内容无关。`" />
+      <p v-if="ruleSetView.version.description" class="muted">{{ ruleSetView.version.description }}</p>
+      <RuleList :rules="ruleSetView.version" />
     </template>
   </el-dialog>
 </template>
@@ -252,4 +272,5 @@ onMounted(async () => {
   .call-status { gap: 8px; font-size: 12px; }
   .call-steps > div { min-width: 0; flex: 1 0 40%; }
 }
+.rule-set-note { margin-bottom: 12px; }
 </style>

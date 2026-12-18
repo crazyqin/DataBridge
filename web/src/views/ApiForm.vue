@@ -507,7 +507,7 @@ onMounted(async () => {
       </el-form-item>
       <div v-if="form.auth === 'EXTERNAL' && directoryText" class="info-strip directory-strip"><span>人员目录：{{ directoryText }}</span></div>
       </div>
-      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" data-tour="access" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :required="statements" :readonly="readOnly" :rule-sets="ruleSets" @rule-set-created="loadRuleSets" />
+      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" data-tour="access" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :required="statements" :readonly="readOnly" :rule-sets="ruleSets" @rule-set-created="loadRuleSets" @refresh="loadRuleSets" />
       <el-alert v-if="form.auth === 'API_KEY'" title="保存后在「调用密钥」中为 Key 授权此接口，调用方在 X-API-Key 请求头中携带 Key。" type="info" :closable="false" />
       <el-alert v-if="form.auth === 'PUBLIC'" title="启用后，任何能访问此地址的调用方都可以获取数据。" type="warning" :closable="false" />
       </div>

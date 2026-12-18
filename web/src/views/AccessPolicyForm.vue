@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { request, type AccessPolicy, type AccessRuleSet, type ExternalAuthConfig } from '../api'
+import { copyRules as copyOf } from '../rule-sets.ts'
 import AccessRulesEditor from './AccessRulesEditor.vue'
 const policy = defineModel<AccessPolicy>({ required: true })
 // ruleSets: the tenant's shared rule sets, for a policy that may use one instead of rules of its own (an API's); left
 // out where a policy has only its own rules.
 const props = defineProps<{ bindings?: ExternalAuthConfig['bindings']; fixedBinding?: string; required?: boolean; readonly?: boolean; ruleSets?: AccessRuleSet[] }>()
-const emit = defineEmits<{ ruleSetCreated: [set: AccessRuleSet] }>()
+// refresh asks for the rule sets to be loaded again (they changed elsewhere); only the list is reloaded, never the form.
+const emit = defineEmits<{ ruleSetCreated: [set: AccessRuleSet]; refresh: [] }>()
 watch(() => props.fixedBinding, value => { if (value !== undefined) policy.value.staffBinding = value }, { immediate: true })
 watch(() => props.required, value => { if (value) policy.value.enabled = true }, { immediate: true })
 const shared = computed(() => policy.value.ruleSetId != null)
@@ -19,11 +21,34 @@ const selectedRules = computed(() => selected.value ? JSON.parse(JSON.stringify(
 function useShared(value: boolean) {
   policy.value.ruleSetId = value ? props.ruleSets?.length === 1 ? props.ruleSets[0].id : 0 : null
 }
-function copyRules() {
-  if (!selected.value) return
-  const { allow, deny } = selectedRules.value
-  Object.assign(policy.value, { allow, deny, ruleSetId: null })
-  ElMessage.success(`已复制「${selected.value.name}」的规则，修改只影响当前接口`)
+const copying = ref(false)
+/**
+ * The set's rules become the API's own, as the set is now (not as the page last loaded it) and as a copy of their
+ * own. What the set is called is kept before the form stops naming it; the form changes only once the copy is in hand.
+ */
+async function copyRules() {
+  const set = selected.value
+  if (!set) return
+  const { id, name, version } = set
+  copying.value = true
+  let latest: AccessRuleSet
+  try {
+    latest = await request<AccessRuleSet>(`/admin/access-rule-sets/${id}`, { silent: true })
+  } catch (error) {
+    ElMessage.error(`无法读取规则集「${name}」的最新规则：${(error as Error).message}。当前编辑内容未改动`)
+    emit('refresh')
+    return
+  } finally { copying.value = false }
+  Object.assign(policy.value, { ...copyOf(latest), ruleSetId: null })
+  if (latest.version !== version) emit('refresh')
+  ElMessage.success(`已复制规则集「${latest.name}」第 ${latest.version} 版的规则${latest.version !== version ? `（页面显示的是第 ${version} 版，已按最新版复制）` : ''}，保存接口后生效；之后修改只影响当前接口`)
+}
+/** A preview found the shown set changed or gone: the list is loaded again, and the user told what the preview used. */
+function stale(current: { id: number; name: string; version: number } | null) {
+  const shown = selected.value
+  emit('refresh')
+  if (!current) ElMessage.error(`规则集「${shown?.name ?? ''}」已被删除，请重新选择授权规则`)
+  else ElMessage.warning(`规则集「${current.name}」已被修改为第 ${current.version} 版（页面显示的是第 ${shown?.version} 版），已刷新显示的规则，预览结果按第 ${current.version} 版判断`)
 }
 async function saveAsSet() {
   const { value: name } = await ElMessageBox.prompt('其他接口可以直接选择这个规则集；以后修改规则集，所有使用它的接口一起生效。', '保存为授权规则集',
@@ -52,10 +77,11 @@ async function saveAsSet() {
             <el-option v-for="set in ruleSets" :key="set.id" :value="set.id" :label="set.name"><span>{{ set.name }}</span><span class="muted option-note">允许 {{ set.allow.length }} 条{{ set.deny.length ? ` · 拒绝 ${set.deny.length} 条` : '' }} · {{ set.apis.length }} 个接口使用</span></el-option>
           </el-select>
           <div v-if="!ruleSets?.length" class="field-help">还没有授权规则集：可以在「授权规则」页面新建，或选「接口自定义规则」填写后点「保存为规则集」。</div>
-          <div v-else-if="selected" class="field-help">{{ selected.description || '规则集中的规则如下，这里只能查看' }}{{ selected.apis.length ? ` · ${selected.apis.length} 个接口在用` : '' }}<el-button v-if="!readonly" link type="primary" class="inline-action" @click="copyRules">复制为本接口自定义规则</el-button></div>
+          <div v-else-if="selected" class="field-help">{{ selected.description || '规则集中的规则如下，这里只能查看' }}{{ selected.apis.length ? ` · ${selected.apis.length} 个接口在用` : '' }}<el-button v-if="!readonly" link type="primary" class="inline-action" :loading="copying" @click="copyRules">复制为本接口自定义规则</el-button></div>
+          <div v-else-if="policy.ruleSetId" class="field-help warning-text">原先选择的规则集已不存在，请重新选择</div>
         </el-form-item>
         <p class="muted">每组内所有条件同时满足，组间任一满足。同一条件多选为任一命中；拒绝规则优先。人员必须存在于当前目录。</p>
-        <AccessRulesEditor v-if="selected" :key="selected.id" :model-value="selectedRules" locked :readonly="readonly" />
+        <AccessRulesEditor v-if="selected" :key="selected.id" :model-value="selectedRules" :rule-set="{ id: selected.id, version: selected.version }" locked :readonly="readonly" @stale="stale" />
       </template>
       <template v-else>
         <p class="muted">每组内所有条件同时满足，组间任一满足。同一条件多选为任一命中；拒绝规则优先。人员必须存在于当前目录。</p>
@@ -70,4 +96,5 @@ async function saveAsSet() {
 .access-policy :deep(.el-select) { width: 100%; }
 .option-note { margin-left: 12px; font-size: 12px; }
 .inline-action { margin-left: 8px; }
+.warning-text { color: var(--el-color-warning); }
 </style>

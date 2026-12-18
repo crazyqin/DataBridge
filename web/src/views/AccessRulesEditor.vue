@@ -1,10 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { decidingRule, request, type AccessRule, type AccessDecision, type AccessRules, type StaffMember } from '../api'
+import { ElMessage } from 'element-plus'
+import { decidingRule, request, RequestError, type AccessRule, type AccessDecision, type AccessRules, type StaffMember } from '../api'
+import { previewPolicy } from '../rule-sets.ts'
 // The allow and deny rules of an API's own policy or of a shared rule set. locked shows them without editing (a rule
 // set chosen by an API); readonly also leaves out the preview.
+// ruleSet: the shared set shown (with the version shown). Its preview is decided by the server from the set's rules as
+// they are now, as a call would be; stale reports a newer version (or null: the set is gone) for the shown rules to be
+// refreshed. Without it the preview checks the rules as drafted.
 const rules = defineModel<AccessRules>({ required: true })
-const props = defineProps<{ readonly?: boolean; locked?: boolean }>()
+const props = defineProps<{ readonly?: boolean; locked?: boolean; ruleSet?: { id: number; version: number } }>()
+const emit = defineEmits<{ stale: [current: { id: number; name: string; version: number } | null] }>()
 const options = ref<{ departments: (string | null)[][]; employmentUnified: string[]; employmentLocal: string[]; posts: string[] }>({ departments: [], employmentUnified: [], employmentLocal: [], posts: [] })
 const members = ref<StaffMember[]>([])
 const searchBusy = ref(false)
@@ -17,7 +23,8 @@ const emptyRule = (): AccessRule => ({ staffNos: [], departments: [], employment
 const editable = computed(() => !props.readonly && !props.locked)
 // Undefined rather than false, so that a disabled form around the editor still disables it.
 const disabled = computed(() => props.locked || undefined)
-watch(rules, () => { decision.value = undefined }, { deep: true })
+// A draft's preview is out of date once the draft changes; a shared set's stays, as it came from the server.
+watch(rules, () => { if (!props.ruleSet) decision.value = undefined }, { deep: true })
 watch(previewStaff, () => { decision.value = undefined })
 let sequence = 0
 async function search(query: string) {
@@ -43,9 +50,16 @@ function setDepartments(rule: AccessRule, values: string[]) {
 }
 async function preview() {
   previewBusy.value = true
-  const policy = { enabled: true, staffBinding: '', allow: rules.value.allow, deny: rules.value.deny }
-  try { decision.value = await request('/admin/access/preview', { method: 'POST', body: { policy, staffNo: previewStaff.value } }) }
-  finally { previewBusy.value = false }
+  const shown = props.ruleSet
+  try {
+    const result = await request<AccessDecision>('/admin/access/preview', { method: 'POST',
+      body: { policy: previewPolicy(shown?.id, rules.value), staffNo: previewStaff.value }, silent: !!shown })
+    decision.value = result
+    if (shown && result.ruleSet && result.ruleSet.version !== shown.version) emit('stale', result.ruleSet)
+  } catch (error) {
+    if (shown && error instanceof RequestError && error.code === 40401) emit('stale', null)
+    else if (shown && error instanceof Error) ElMessage.error(error.message)
+  } finally { previewBusy.value = false }
 }
 onMounted(async () => { await Promise.all([request<typeof options.value>('/admin/directory/options').then(value => { options.value = value }), search('')]) })
 </script>

@@ -142,8 +142,13 @@
 | GET | `/admin/directory/options` | 成员 | 部门、用工方式、岗位选项 |
 | GET | `/admin/directory/parameters` | 成员 | `{directory, parameters}`：当前有效的人员目录（`source` 为 `OWN` / `SHARED`、`name`、`configured`、`snapshotVersion`、`syncedAt`、`count`）及实时查询 SQL 可引用的参数 `[{name, label, column}]`（如 `_staff_post_1`）；`column` 为映射的结果列，使用共享目录时为 `null` |
 | POST | `/admin/access/preview` | 成员 | `{policy, staffNo}`，预览人员授权结果；`policy` 可只给 `{enabled: true, ruleSetId}`，结果另含 `ruleSet: {id, name, version}` |
-| GET / POST | `/admin/access-rule-sets` | 成员 | 授权规则集列表（含规则和使用它的接口 `apis: [{id, name, mode, enabled}]`）、新建 `{name, description, allow, deny}`（至少一条允许规则） |
-| GET / PUT / DELETE | `/admin/access-rule-sets/:id` | 成员 | 修改需 `version`；仍有接口使用时删除返回 409；被自助 SQL 接口使用的规则集只有租户管理员可以修改或删除 |
+| GET / POST | `/admin/access-rule-sets` | 成员 | 授权规则集列表（含规则、使用它的接口 `apis: [{id, name, mode, enabled}]` 和影响范围标识 `impact`）、新建 `{name, description, allow, deny}`（至少一条允许规则） |
+| GET / PUT / DELETE | `/admin/access-rule-sets/:id` | 成员 | 修改提交 `{name, description, allow, deny, version, impact}`，`version` 和 `impact` 取自确认前读取的规则集（未被使用时 `impact` 为空串）：版本已变返回 409（`code` 40912），使用它的接口已变返回 409（`code` 40911），需重新确认。仍有接口使用时删除返回 409。被自助 SQL 接口使用的规则集只有租户管理员可以修改、恢复或删除 |
+| GET | `/admin/access-rule-sets/history` | 成员 | 本租户有过历史版本的全部规则集（含已删除的 `deleted: true`）：最新名称、版本、留存版本数、最近一次变更 |
+| GET | `/admin/access-rule-sets/:id/versions` | 成员 | 该规则集的全部历史快照（新的在前），已删除的规则集也可查。每项 `{ruleSetId, version, action, name, description, allow, deny, apis, restoredFrom, changedBy, changedAt}`，`action` 为 `CREATE` / `UPDATE` / `RESTORE` / `DELETE` / `BASELINE`（升级到 2.6.0 时留存的当时版本） |
+| GET | `/admin/access-rule-sets/:id/versions/:version` | 成员 | 某个版本的快照；没有该版本的历史时 404，不以当前规则代替 |
+| POST | `/admin/access-rule-sets/:id/restore` | 成员 | `{fromVersion, version, impact}`，把历史版本的允许和拒绝规则恢复为新的版本（名称和说明不变），409 规则同修改 |
+| POST | `/admin/access-rule-sets/compatibility` | 成员 | `{allow, deny}`，返回其中当前人员目录已不存在的 `staffNos`、`departments`、`employmentUnified`、`employmentLocal`、`posts` 和 `directoryVersion` |
 
 ## 7. 接口、项目与数据
 
@@ -174,6 +179,7 @@
 | GET | `/admin/logs?apiId=&ok=&from=&to=&origin=` | 成员 | 调用日志（游标分页，`limit` 默认 100，最大 500）。`from`/`to` 为带时区的 ISO 8601 时间；`apiName` 为调用时的接口名称；按 `apiId` 筛选时只含该接口创建之后的调用。`origin` 为 `CALL`（正式调用）或 `TEST`（接口编辑页测试自助 SQL 的审计记录）；`testBy` 为测试的管理账号，正式调用为 `null` |
 | GET / PUT | `/admin/log-settings` | 平台管理员 | 保留期限与清理、压缩状态。`sqlDays` 为自助 SQL 审计记录（正式调用和管理页面测试）的保留天数，0 为永久保留；缩短它（含取消永久保留）时须同时提交 `confirmSqlShorten: true`，否则 400 |
 | GET | `/admin/log-settings/preview?sqlDays=` | 平台管理员 | 按已保存的期限（或指定的 `sqlDays`）统计下一次清理会删除的记录数，含 `sqlRequests` |
+| GET | `/admin/logs/:id/authorization-rules` | 成员 | 这次调用权限检查所用规则集版本的快照（按调用记录中的规则集 ID 和版本号）；调用没有使用规则集，或该版本没有历史记录时 404 |
 | GET | `/admin/logs/stats` | 成员 | 近 24 小时 `{from, to, total, failed}`，不含管理页面测试 |
 | GET | `/admin/logs/:id/details`、`/admin/logs/:id/external-auth` | 成员 | 调用详情、身份验证详情。身份验证详情：平台管理员看到完整内容；租户管理员看到本租户自建身份服务的完整内容，其他租户共享的服务只有结果；成员只有结果、耗时和失败原因（`request`、`response` 为 `null`，`checks` 为空，`redacted` 为 `true`）。归属按调用时记录的 `ownerTenantId` 判断；`/admin/apis/test`、`/admin/external-auth/test` 返回给成员的 `externalAuthTrace` 相同。自助 SQL 接口的调用，非租户管理员看不到查询字符串、请求体、`sql.text` 和 `sql.message`（`sql.hidden` 为 `true`），失败响应的预览只保留 `code`、`message`、`request_id` 和 `error` 中的 `sqlstate`、`position`（包括 v2.1.0 记录的日志） |
 

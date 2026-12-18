@@ -74,6 +74,10 @@ test('full export includes every table, raw credentials, exact JSON, diagnostic 
     const project = f.apis.projects.save(DEFAULT_TENANT, undefined, { name: 'Original project' })
     f.apis.projects.changeMembers(DEFAULT_TENANT, project.id, { apiIds: [api.id], operation: 'add' })
     const key = f.auth.createKey(DEFAULT_TENANT, { name: 'Original caller', apiIds: [api.id] })
+    // A deleted rule set's versions are in the export too.
+    const actor = { username: 'admin', admin: true }
+    const rules = f.apis.ruleSets.save(DEFAULT_TENANT, undefined, { name: 'Removed rule set', allow: [{ staffNos: ['00007'] }] }, actor)
+    f.apis.ruleSets.remove(DEFAULT_TENANT, rules.id, actor)
     f.sources.save(DEFAULT_TENANT, undefined, { name: 'External source', host: '127.0.0.1', port: 1, database: 'unused', username: 'internal-user', password: 'synthetic-original-password' })
     f.apis.connections.save(DEFAULT_TENANT, undefined, { kind: 'EXTERNAL_AUTH', name: 'Original identity', config: {
       url: 'https://internal.example.invalid/verify', method: 'POST', inputHeader: 'Authorization', inputPrefix: 'Bearer ', tokenLocation: 'header', tokenName: 'Authorization',
@@ -112,6 +116,9 @@ test('full export includes every table, raw credentials, exact JSON, diagnostic 
     assert.equal(archive.lines('configuration/datasources.jsonl')[0].password, 'synthetic-original-password')
     assert.equal(archive.lines('configuration/connections.jsonl')[0].config.headers['x-service-key'], 'synthetic-original-service-secret')
     assert.deepEqual(archive.lines('tables/api_key_access.jsonl'), [{ key_id: key.id, api_id: api.id }])
+    assert.deepEqual(archive.lines('configuration/access_rule_sets.jsonl'), [])
+    assert.deepEqual(archive.lines('configuration/access_rule_set_versions.jsonl').map(row => [row.name, row.action, row.rules.allow[0].staffNos]),
+      [['Removed rule set', 'CREATE', ['00007']], ['Removed rule set', 'DELETE', ['00007']]])
     assert.match(archive.entries.get('analysis/api_rows.jsonl')!.toString(), /"amount":1\.10/)
     assert.match(archive.entries.get('analysis/api_rows.jsonl')!.toString(), /9007199254740993/)
     const requests = archive.lines('analysis/requests.jsonl')
@@ -262,12 +269,17 @@ test('a tenant export holds only the tenant\'s own data, without what others sha
     f.apis.createRow(DEFAULT_TENANT, hq.id, { id: 'default-row' })
     f.db.prepare("INSERT INTO staff_directory (tenant_id, config, snapshot_version, shared) VALUES (1, 'x', 1, 1)").run()
     f.db.prepare("INSERT INTO staff_member (tenant_id, staff_no, data) VALUES (1, 'HQ0001', '{}')").run()
+    const actor = { username: 'admin', admin: true }
+    const hqRules = f.apis.ruleSets.save(DEFAULT_TENANT, undefined, { name: 'hq-rule-set', allow: [{ staffNos: ['HQ0001'] }] }, actor)
+    f.apis.ruleSets.remove(DEFAULT_TENANT, hqRules.id, actor)
     // Sales has its own data and uses both shared items.
     f.apis.directory.useShared(sales.id, { useShared: true })
     f.sources.save(sales.id, undefined, { name: 'crm', host: '127.0.0.1', port: 1, database: 'crm', username: 'crm', password: 'sales-db-password' })
     const orders = f.apis.save(sales.id, undefined, { name: 'orders', code: 'orders', path: '/open/sales/orders', mode: 'MANUAL', auth: 'EXTERNAL',
       authConnectionId: uap.id, accessPolicy: { enabled: false }, enabled: true, fields: [{ name: 'id', type: 'string' }] })
     f.apis.createRow(sales.id, orders.id, { id: 'sales-row' })
+    const salesRules = f.apis.ruleSets.save(sales.id, undefined, { name: 'sales-rule-set', allow: [{ posts: ['sales-post'] }] }, actor)
+    f.apis.ruleSets.save(sales.id, salesRules.id, { name: 'sales-rule-set', allow: [{ posts: ['sales-post-2'] }], version: 1 }, actor)
     await f.auth.createUser({ username: 'bob', password: 'bob-password-12' })
     f.apis.tenants.addMember(sales.id, { username: 'bob', role: 'ADMIN' })
     for (const [tenantId, path] of [[sales.id, '/open/sales/orders'], [DEFAULT_TENANT, '/open/hq'], [null, '/open/unmatched']] as const) {
@@ -286,10 +298,14 @@ test('a tenant export holds only the tenant\'s own data, without what others sha
     assert.equal(archive.entries.has('raw/secret.key'), false)
     const everything = [...archive.entries.values()].map(entry => entry.toString('latin1')).join('\n')
     const text = [...archive.entries.entries()].filter(([name]) => !name.endsWith('.sqlite')).map(([, entry]) => entry.toString()).join('\n')
-    for (const foreign of ['default-shared-secret', 'default-db-password', 'default-row', 'HQ0001', '/open/hq', '/open/unmatched', 'uap.example']) {
+    for (const foreign of ['default-shared-secret', 'default-db-password', 'default-row', 'HQ0001', '/open/hq', '/open/unmatched', 'uap.example', 'hq-rule-set']) {
       assert.ok(!text.includes(foreign), foreign)
     }
-    assert.ok(!everything.includes('default-row') && !everything.includes('HQ0001'), 'not in the raw snapshot either')
+    assert.ok(!everything.includes('default-row') && !everything.includes('HQ0001') && !everything.includes('hq-rule-set'), 'not in the raw snapshot either')
+    // The tenant's rule sets with every version, readable.
+    assert.deepEqual(archive.lines('configuration/access_rule_sets.jsonl').map(row => [row.name, row.version, row.rules.allow[0].posts]), [['sales-rule-set', 2, ['sales-post-2']]])
+    assert.deepEqual(archive.lines('configuration/access_rule_set_versions.jsonl').map(row => [row.version, row.action, row.rules.allow[0].posts]),
+      [[1, 'CREATE', ['sales-post']], [2, 'UPDATE', ['sales-post-2']]])
     assert.ok(text.includes('sales-row') && text.includes('sales-db-password') && text.includes('/open/sales/orders'))
     assert.equal(archive.json('manifest.json').format, 'databridge-tenant-export')
     assert.deepEqual(archive.lines('tables/tenant.jsonl').map(row => row.code), ['sales'])

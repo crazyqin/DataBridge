@@ -20,10 +20,22 @@ export interface AccessRules { allow: AccessRule[]; deny: AccessRule[] }
  * 0 while the editor has 「使用授权规则集」 chosen but no set yet.
  */
 export interface AccessPolicy extends AccessRules { enabled: boolean; staffBinding: string; ruleSetId?: number | null }
+export interface RuleSetUser { id: number; name: string; mode: Mode; enabled: boolean }
 export interface AccessRuleSet extends AccessRules {
   id: number; name: string; description: string; version: number; createdAt: string; updatedAt: string; updatedBy: string | null
-  apis: { id: number; name: string; mode: Mode; enabled: boolean }[]
+  apis: RuleSetUser[]
+  /** The affected APIs as the server compares them: a change of a set in use sends back the one confirmed. */
+  impact: string
 }
+/** A kept version of a rule set; BASELINE is the version a set had when 2.6.0 began keeping them. */
+export interface RuleSetVersion extends AccessRules {
+  ruleSetId: number; version: number; action: 'CREATE' | 'UPDATE' | 'RESTORE' | 'DELETE' | 'BASELINE'
+  name: string; description: string; apis: RuleSetUser[]; restoredFrom: number | null; changedBy: string | null; changedAt: string
+}
+export const RULE_SET_ACTIONS: Record<RuleSetVersion['action'], string> = { CREATE: '新建', UPDATE: '修改', RESTORE: '恢复', DELETE: '删除', BASELINE: '升级时留存' }
+/** 409 codes of rule set changes: the affected APIs, or the set itself, changed after they were shown. */
+export const IMPACT_CHANGED = 40911
+export const VERSION_CHANGED = 40912
 export interface AccessDecision {
   allowed: boolean; reason: string; staffNo: string | null; rule: string | null; directoryVersion: number; policyVersion: number | null
   ruleSet?: { id: number; name: string; version: number }
@@ -121,6 +133,8 @@ export interface CallDetails {
 }
 
 export class RequestError extends Error {
+  /** The server's code, such as 40911; absent when the response held none. */
+  code?: number
   readonly authorization?: AccessDecision
   readonly externalAuthTrace?: ExternalAuthTrace
   readonly sqlFailure?: SqlFailure
@@ -218,7 +232,9 @@ export async function request<T = unknown>(path: string, options: Options = {}):
     if (!response.ok) {
       const message = result?.message || `请求失败 (${response.status})`
       if (!silent) ElMessage.error(message)
-      throw new RequestError(message, result?.externalAuthTrace, result?.authorization, result?.error)
+      const refused = new RequestError(message, result?.externalAuthTrace, result?.authorization, result?.error)
+      refused.code = typeof result?.code === 'number' ? result.code : undefined
+      throw refused
     }
     if (response.status === 204) return undefined as T
     if (result === undefined) {

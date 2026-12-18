@@ -600,7 +600,7 @@ export class Apis {
       }
       const sources = this.db.prepare('SELECT id FROM datasource WHERE tenant_id = ?').all(tenantId) as { id: number }[]
       transaction(this.db, () => {
-        for (const table of ['api_key', 'connection', 'datasource', 'project', 'access_rule_set', 'staff_member', 'staff_directory', 'directory_sync']) {
+        for (const table of ['api_key', 'connection', 'datasource', 'project', 'access_rule_set', 'access_rule_set_version', 'staff_member', 'staff_directory', 'directory_sync']) {
           this.db.prepare(`DELETE FROM ${table} WHERE tenant_id = ?`).run(tenantId)
         }
         this.db.prepare('DELETE FROM tenant WHERE id = ?').run(tenantId)

@@ -8,7 +8,7 @@ import { runQuery, SourceError } from './query.ts'
 import { parseSql, positional } from './sql.ts'
 import type { Sources } from './sources.ts'
 import type { QueryIdentity } from './external-auth.ts'
-import { matchesRule, STAFF_PARAM_PREFIX, type AccessDecision, type AccessPolicy, type StaffMember } from './access.ts'
+import { matchesRule, STAFF_PARAM_PREFIX, type AccessDecision, type AccessPolicy, type AccessRules, type StaffMember } from './access.ts'
 
 export interface DirectoryConfig {
   datasourceId: number; sql: string; cron: string; timezone: string; scheduled: boolean
@@ -396,6 +396,27 @@ export class Directory {
       person.posts.forEach(post => posts.add(post))
     }
     return { departments: [...departments.values()], employmentUnified: [...unified].sort(), employmentLocal: [...local].sort(), posts: [...posts].sort() }
+  }
+
+  /**
+   * What rules name that the tenant's current directory no longer has: staff numbers, departments, employment types
+   * and posts. Such conditions match nobody until the directory has them again; for restoring an old version.
+   */
+  missing(tenantId: number, rules: AccessRules) {
+    const directory = this.source(tenantId)
+    const options = this.options(tenantId)
+    const departments = new Set(options.departments.map(path => JSON.stringify(path)))
+    const all = [...rules.allow, ...rules.deny]
+    const absent = (values: string[], present: string[]) => [...new Set(values)].filter(value => !present.includes(value))
+    return {
+      directoryVersion: this.state(directory)?.snapshot_version ?? 0,
+      staffNos: [...new Set(all.flatMap(rule => rule.staffNos))].filter(staffNo => !this.person(directory, staffNo)),
+      departments: [...new Map(all.flatMap(rule => rule.departments.map(scope => scope.path))
+        .filter(path => !departments.has(JSON.stringify(path))).map(path => [JSON.stringify(path), path])).values()],
+      employmentUnified: absent(all.flatMap(rule => rule.employmentUnified), options.employmentUnified),
+      employmentLocal: absent(all.flatMap(rule => rule.employmentLocal), options.employmentLocal),
+      posts: absent(all.flatMap(rule => rule.posts), options.posts),
+    }
   }
 
   private person(directory: number, staffNo: string | null): StaffMember | undefined {

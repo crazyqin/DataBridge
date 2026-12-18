@@ -27,7 +27,7 @@ import { DataSkill } from './dataskill.ts'
 import { callDiagnostics, dataPreview, withoutStatement, type CallRequestTrace, type QueryCallTiming } from './request-diagnostics.ts'
 import { pause } from './row-store.ts'
 import type { OpenResult } from './row-worker.ts'
-import { validatePolicy, type AccessDecision } from './access.ts'
+import { validatePolicy, validateRules, type AccessDecision } from './access.ts'
 import { DEFAULT_TENANT, type Scope } from './tenants.ts'
 import { TenantSlots } from './slots.ts'
 import { openApi } from './openapi.ts'
@@ -506,7 +506,15 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   // that self-service SQL APIs use (see AccessRuleSets.guard).
   const ruleSetActor = (c: Ctx) => ({ username: c.get('user'), admin: c.get('scope')!.role === 'ADMIN' })
   app.get('/admin/access-rule-sets', c => admin(c, apis.ruleSets.list(tenantOf(c))))
+  // Versions are read like the sets themselves, deleted sets' included; nobody changes them.
+  app.get('/admin/access-rule-sets/history', c => admin(c, apis.ruleSets.history(tenantOf(c))))
+  // What rules (of an old version, say) name that the current directory no longer has.
+  app.post('/admin/access-rule-sets/compatibility', async c => admin(c, apis.directory.missing(tenantOf(c), validateRules(await readJson(c)))))
   app.get('/admin/access-rule-sets/:id', c => admin(c, apis.ruleSets.get(tenantOf(c), id(c.req.param('id')))))
+  app.get('/admin/access-rule-sets/:id/versions', c => admin(c, apis.ruleSets.versions(tenantOf(c), id(c.req.param('id')))))
+  app.get('/admin/access-rule-sets/:id/versions/:version', c => admin(c, apis.ruleSets.version(tenantOf(c), id(c.req.param('id')), id(c.req.param('version')))))
+  app.post('/admin/access-rule-sets/:id/restore', audited('恢复授权规则集历史版本', 'rule-set'),
+    async c => admin(c, apis.ruleSets.restore(tenantOf(c), id(c.req.param('id')), await readJson(c), ruleSetActor(c))))
   app.post('/admin/access-rule-sets', audited('新建授权规则集', 'rule-set'),
     async c => admin(c, apis.ruleSets.save(tenantOf(c), undefined, await readJson(c), ruleSetActor(c)), 201))
   app.put('/admin/access-rule-sets/:id', audited('修改授权规则集', 'rule-set'),
@@ -733,6 +741,12 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   // tenant administrators, and identity service details for those who may see the service (logTraceFor).
   const logReader = (c: Ctx) => { const scope = c.get('scope')!; return { tenantId: scope.tenantId, role: scope.role, platformAdmin: scope.platformAdmin } }
   app.get('/admin/logs/:id/external-auth', c => admin(c, logTraceFor(logs.externalAuthDetail(logView(c), id(c.req.param('id'))), logReader(c))))
+  // The rule set version a call was authorized by, as it was then; never the set's current rules in its place.
+  app.get('/admin/logs/:id/authorization-rules', c => {
+    const ruleSet = logs.detail(logView(c), id(c.req.param('id'))).request?.authorization?.ruleSet
+    if (!ruleSet) throw notFound('这次调用没有使用授权规则集')
+    return admin(c, apis.ruleSets.version(tenantOf(c), ruleSet.id, ruleSet.version))
+  })
   app.get('/admin/logs/:id/details', c => {
     const detail = logs.detail(logView(c), id(c.req.param('id')))
     const reader = logReader(c)

@@ -1,7 +1,16 @@
 import type { DatabaseSync } from 'node:sqlite'
 
+/**
+ * Undoes migration 30 of 2.6.0 (rule set versions), leaving schema 29: shared rule sets as the first 2.6.0 build had
+ * them; user_version is left to the caller.
+ */
+export function undoRuleSetVersions(db: DatabaseSync) {
+  db.exec('DROP TABLE access_rule_set_version')
+}
+
 /** Undoes the migrations of 2.6.0, leaving the 2.5.0 schema (version 28); user_version is left to the caller. */
 export function undoV26(db: DatabaseSync) {
+  undoRuleSetVersions(db)
   db.exec('DROP TABLE access_rule_set')
 }
 
