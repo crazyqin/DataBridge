@@ -202,3 +202,119 @@ test('a caller that goes away while a shared realtime query runs is logged as 49
       apis.stopSchedules(); await apis.close(); await sources.closeAll(); db.close(); rmSync(dir, { recursive: true, force: true })
     }
   })
+
+test('a call that runs on its own (coalescing off, or the shared call full) is cancelled by its own caller and frees its slot at once',
+  { skip: !PG_URL && 'set TEST_PG_URL to run integration tests' }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'databridge-flights-solo-'))
+    // Two queries at a time per tenant: a slot still held by a call whose caller left would turn the next call away.
+    const config = loadConfig({ DATA_DIR: dir, WEB_DIR: join(dir, 'none'), MAX_CONCURRENT_QUERIES: '2' })
+    const db = openDb(config.dbFile), sources = new Sources(db, config), apis = new Apis(db, sources, config), logs = new Logs(db)
+    const app = createApp({ config, db, auth: new Auth(db, config), sources, apis, logs })
+    const url = new URL(PG_URL!)
+    const pg = (await import('pg')).default
+    const probe = new pg.Client({ host: url.hostname, port: Number(url.port || 5432), database: url.pathname.slice(1),
+      user: decodeURIComponent(url.username), password: decodeURIComponent(url.password) })
+    await probe.connect()
+    const limits = Flights as unknown as { MAX_JOINED: number }
+    const maxJoined = limits.MAX_JOINED
+    try {
+      const source = sources.save(DEFAULT_TENANT, undefined, { name: 'pg', host: url.hostname, port: Number(url.port || 5432), database: url.pathname.slice(1),
+        username: decodeURIComponent(url.username), password: decodeURIComponent(url.password) })
+      const sql = 'SELECT :id AS id, pg_backend_pid() AS pid FROM pg_sleep(1)'
+      const solo = apis.save(DEFAULT_TENANT, undefined, { name: 'solo', code: 'solo', path: '/open/solo', mode: 'REALTIME', auth: 'PUBLIC', enabled: true,
+        datasourceId: source.id, sql, params: [{ name: 'id', type: 'integer' }], coalesce: false })
+      const shared = apis.save(DEFAULT_TENANT, undefined, { name: 'shared', code: 'shared', path: '/open/shared', mode: 'REALTIME', auth: 'PUBLIC', enabled: true,
+        datasourceId: source.id, sql, params: [{ name: 'id', type: 'integer' }], coalesce: true })
+      type Result = { status: number; ms: number; pid: number | null; id: string }
+      const call = async (path: string, abortAfter?: number, delay = 0): Promise<Result> => {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay))
+        const controller = new AbortController()
+        if (abortAfter !== undefined) setTimeout(() => controller.abort(), abortAfter)
+        const started = performance.now()
+        const response = await app.request(path, { signal: controller.signal })
+        const body = response.status === 200 ? await response.json() : null
+        return { status: response.status, ms: performance.now() - started, pid: body?.data[0].pid ?? null, id: response.headers.get('x-request-id') ?? '' }
+      }
+      const scope = { tenantId: DEFAULT_TENANT, unrouted: false }
+      const traceOf = (requestId: string) => {
+        const item = logs.list(scope, {}).items.find(entry => entry.requestId === requestId)
+        return item && { status: item.status, error: item.error, ...logs.detail(scope, item.id).request!.queryTiming! }
+      }
+      const running = async () => Number((await probe.query("SELECT count(*) AS n FROM pg_stat_activity WHERE query LIKE '%pg_sleep(1)%' AND state = 'active' AND pid <> pg_backend_pid()")).rows[0].n)
+      const settled = async (expected: number, within: number) => {
+        const started = performance.now()
+        while (await running() !== expected && performance.now() - started < 2000) await new Promise(resolve => setTimeout(resolve, 10))
+        const ms = performance.now() - started
+        assert.equal(await running(), expected)
+        assert.ok(ms < within, `${ms} ms until ${expected} queries were left running`)
+      }
+
+      // Coalescing off, the first of two identical calls leaves after 50 ms: its query is cancelled and its slot is free
+      // again, so a third call 300 ms in gets one; the second goes on.
+      let [a, b, c] = await Promise.all([call('/open/solo?id=1', 50), call('/open/solo?id=1', undefined, 20), call('/open/solo?id=1', undefined, 300)])
+      assert.deepEqual([a.status, b.status, c.status], [499, 200, 200])
+      assert.ok(a.ms < 300, `the first left after ${a.ms} ms`)
+      assert.notEqual(b.pid, c.pid)
+      assert.deepEqual(traceOf(c.id)!.slots, { active: 1, limit: 2 })
+      assert.deepEqual([traceOf(a.id)!.status, traceOf(a.id)!.error, traceOf(a.id)!.joined], [499, '调用方已断开', null])
+
+      // Coalescing off, the second leaves: the first is not affected, and only the second's query is cancelled.
+      ;[a, b] = await Promise.all([call('/open/solo?id=2'), call('/open/solo?id=2', 50, 20)])
+      assert.deepEqual([a.status, b.status], [200, 499])
+      assert.equal(traceOf(b.id)!.status, 499)
+
+      // Coalescing off, the first leaves while the second still runs: one query is left in the database within moments.
+      const pair = Promise.all([call('/open/solo?id=3', 50), call('/open/solo?id=3', undefined, 20)])
+      await new Promise(resolve => setTimeout(resolve, 40))
+      assert.equal(await running(), 2)
+      await settled(1, 400)
+      ;[a, b] = await pair
+      assert.deepEqual([a.status, b.status], [499, 200])
+
+      // Coalescing on, the first caller leaves: the others still get the result of the one query.
+      ;[a, b, c] = await Promise.all([call('/open/shared?id=1', 50), call('/open/shared?id=1', undefined, 20), call('/open/shared?id=1', undefined, 30)])
+      assert.deepEqual([a.status, b.status, c.status], [499, 200, 200])
+      assert.equal(b.pid, c.pid)
+
+      // Coalescing on, all callers leave: the query is cancelled in the database within moments.
+      const all = Promise.all([call('/open/shared?id=2', 50), call('/open/shared?id=2', 70, 10), call('/open/shared?id=2', 90, 20)])
+      await new Promise(resolve => setTimeout(resolve, 40))
+      assert.equal(await running(), 1)
+      assert.deepEqual((await all).map(result => result.status), [499, 499, 499])
+      await settled(0, 400)
+
+      // The shared call full: an identical call runs on its own and leaves on its own, without the shared one noticing...
+      limits.MAX_JOINED = 0
+      ;[a, b, c] = await Promise.all([call('/open/shared?id=3'), call('/open/shared?id=3', 50, 20), call('/open/shared?id=4', undefined, 300)])
+      assert.deepEqual([a.status, b.status, c.status], [200, 499, 200])
+      assert.equal(traceOf(b.id)!.joined, null)
+      assert.deepEqual(traceOf(c.id)!.slots, { active: 1, limit: 2 })
+      // ...and when the shared call's only caller leaves, its query is cancelled while the one on its own goes on.
+      const overflow = Promise.all([call('/open/shared?id=5', 50), call('/open/shared?id=5', undefined, 20)])
+      await new Promise(resolve => setTimeout(resolve, 40))
+      assert.equal(await running(), 2)
+      await settled(1, 400)
+      ;[a, b] = await overflow
+      assert.deepEqual([a.status, b.status], [499, 200])
+      limits.MAX_JOINED = maxJoined
+
+      // Nothing leaks: no query left, every connection back in the pool and none left in a transaction, both slots free,
+      // nothing in flight, and the counters as the calls were.
+      assert.equal(await running(), 0)
+      const pool = sources.poolStats().find(entry => entry.id === source.id)!
+      assert.deepEqual([pool.total - pool.idle, pool.waiting], [0, 0])
+      assert.equal(Number((await probe.query("SELECT count(*) AS n FROM pg_stat_activity WHERE state LIKE 'idle in transaction%'")).rows[0].n), 0)
+      const [x, y] = await Promise.all([call('/open/solo?id=9'), call('/open/shared?id=9')])
+      assert.deepEqual([x.status, y.status], [200, 200])
+      assert.equal(traceOf(x.id)!.slots!.limit, 2)
+      const inner = apis.flights as unknown as { flights: Map<string, unknown>; running: Map<string, number> }
+      assert.deepEqual([inner.flights.size, inner.running.size], [0, 0])
+      const stats = apis.flights.snapshot()
+      assert.deepEqual({ ...stats.get(solo.id), since: undefined }, { calls: 8, duplicates: 4, joined: 0, peak: 2, since: undefined })
+      assert.deepEqual({ ...stats.get(shared.id), since: undefined }, { calls: 12, duplicates: 6, joined: 4, peak: 3, since: undefined })
+    } finally {
+      limits.MAX_JOINED = maxJoined
+      await probe.end()
+      apis.stopSchedules(); await apis.close(); await sources.closeAll(); db.close(); rmSync(dir, { recursive: true, force: true })
+    }
+  })

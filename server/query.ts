@@ -192,13 +192,14 @@ export async function runStatements(pool: pg.Pool, statements: Statement[], time
     throw failure
   } finally {
     signal?.removeEventListener('abort', onAbort)
-    // The cancel request goes over a connection of its own; the connection is reused only after it arrived, so that it
-    // cannot cancel the next caller's statement.
+    // The cancel request goes over a connection of its own. A connection it was sent to is closed, not reused: the
+    // cancel may reach it after its statement ended and must not cancel the next caller's. Closing it ends the
+    // transaction; the cancel is awaited first, so that it cannot reach another session given the same process ID.
     if (cancelling) await cancelling
-    if (!broken) await bounded(client.query('ROLLBACK')).catch(() => { broken = true })
+    if (!broken && !cancelling) await bounded(client.query('ROLLBACK')).catch(() => { broken = true })
     clearTimeout(timer)
     client.off('error', dropped)
-    client.release(broken)
+    client.release(broken || cancelling !== undefined)
   }
   // Converted after the connection is back in the pool.
   const converted: QueryResult[] = []

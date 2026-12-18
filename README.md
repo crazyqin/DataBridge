@@ -22,16 +22,16 @@ docker compose up -d --build
 在能联网的机器上构建并导出镜像：
 
 ```bash
-docker build --platform linux/amd64 -t databridge:2.4.0 .
+docker build --platform linux/amd64 -t databridge:2.4.1 .
 mkdir -p release
-docker save databridge:2.4.0 | gzip > release/databridge-2.4.0-amd64.tar.gz
+docker save databridge:2.4.1 | gzip > release/databridge-2.4.1-amd64.tar.gz
 ```
 
-在 Portainer 的 **Images → Import** 中上传压缩包；也可以在目标机器执行 `gzip -dc release/databridge-2.4.0-amd64.tar.gz | docker load`。镜像归档保存在本地 `release/`，不会提交到 Git。导入后在 **Containers → Add container** 中填写：
+在 Portainer 的 **Images → Import** 中上传压缩包；也可以在目标机器执行 `gzip -dc release/databridge-2.4.1-amd64.tar.gz | docker load`。镜像归档保存在本地 `release/`，不会提交到 Git。导入后在 **Containers → Add container** 中填写：
 
 | 项目 | 值 |
 | --- | --- |
-| Image | `databridge:2.4.0` |
+| Image | `databridge:2.4.1` |
 | Port | 宿主机 `8080` → 容器 `8080` |
 | Volume | 命名卷（如 `databridge_data`）挂载到 `/data` |
 | Env | `TZ=Asia/Shanghai` |
@@ -520,7 +520,7 @@ curl -H 'X-API-Key: dbk_…' 'http://localhost:8080/open/customer?cust_id=10001&
 
 拖动调整过的顺序和记录备注按唯一键在后续同步中保留，新出现的行排在末尾。**修改唯一键（包括组合键的字段顺序）后**，相同的键值不再代表同一条记录，下次同步成功时按新唯一键重建快照，不再沿用原有的备注和手工排序；在同步成功之前，原快照、备注和排序保持不变，同步失败也不受影响。保存时页面会先提示确认。在「数据维护」页，可按所有记录的字段值查询；拖动记录到相邻页区域可跨页排序，点击位次可直接移动到任意位置。同步正在写入新快照时，记录的备注和顺序暂不能修改，页面会提示稍后再试。
 
-**合并相同的并发请求**（实时查询，默认关闭）：开启后，与正在执行的请求完全相同的请求不再单独查询数据库，而是等待并共用它的结果，也不占用租户并发名额。「完全相同」指租户、接口及其配置版本、数据源及其版本、执行的 SQL 与参数值（包括从身份绑定的值）、分页参数，以及调用人完整的已验证身份都相同，不同人员、不同权限的请求不会共用结果。只合并正在执行的请求，不缓存已完成的结果；每个请求仍各自完成身份验证、授权检查和调用日志，日志中注明共用了哪个请求的结果。每个调用方各自等待：断开的调用方立即返回，日志记录为 499；等待超时（接口超时加 5 秒）返回 504；都不影响其他调用方。第一个请求断开时，只要还有其他调用方在等，查询继续执行；所有调用方都断开后，立即在数据库中取消查询并释放连接和并发名额。未开启合并的实时查询，调用方断开时同样取消数据库查询。只适用于结果只取决于参数和身份、没有副作用的查询；自助 SQL、星辰转发和本地数据不合并。无论是否开启，「运行监控」都统计各接口的重复请求数，便于发现 Agent 重试风暴。
+**合并相同的并发请求**（实时查询，默认关闭）：开启后，与正在执行的请求完全相同的请求不再单独查询数据库，而是等待并共用它的结果，也不占用租户并发名额。「完全相同」指租户、接口及其配置版本、数据源及其版本、执行的 SQL 与参数值（包括从身份绑定的值）、分页参数，以及调用人完整的已验证身份都相同，不同人员、不同权限的请求不会共用结果。只合并正在执行的请求，不缓存已完成的结果；每个请求仍各自完成身份验证、授权检查和调用日志，日志中注明共用了哪个请求的结果。每个调用方各自等待：断开的调用方立即返回，日志记录为 499；等待超时（接口超时加 5 秒）返回 504；都不影响其他调用方。第一个请求断开时，只要还有其他调用方在等，查询继续执行；所有调用方都断开后，立即在数据库中取消查询并释放连接和并发名额。未开启合并的实时查询，以及合并人数已达上限而单独执行的请求，各自执行、各自取消：调用方断开时立即在数据库中取消它自己的查询并释放连接和并发名额，参数相同的其他请求不受影响。只适用于结果只取决于参数和身份、没有副作用的查询；自助 SQL、星辰转发和本地数据不合并。无论是否开启，「运行监控」都统计各接口的重复请求数，便于发现 Agent 重试风暴。
 
 **记录备注**：在「数据维护」页，每条定时同步或手工维护记录都可以添加最多 2000 字的备注；查询也会匹配备注内容。定时同步会按唯一键保留已有记录的备注。备注非空时，开放 API 在对应数据对象中增加 `__databridge_remark` 字段；清空备注后，该字段不再返回。该字段名留给平台备注使用，原数据若有同名字段，保存备注时会提示冲突。实时查询没有本地记录，因此不提供逐条备注。
 
@@ -619,7 +619,7 @@ DOCKER="sudo docker" scripts/backup.sh # docker 需要 sudo 时
 ```bash
 docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}' <容器名>
 docker stop <容器名>
-docker run --rm --user 0 --entrypoint sh -v <数据卷名>:/data -v "$PWD":/backup databridge:2.4.0 \
+docker run --rm --user 0 --entrypoint sh -v <数据卷名>:/data -v "$PWD":/backup databridge:2.4.1 \
   -c 'find /data -mindepth 1 -delete && tar xzf /backup/<归档文件名> -C /data && chown -R 1000:1000 /data'
 docker start <容器名>
 ```
