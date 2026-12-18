@@ -23,7 +23,12 @@ export interface StaffMember {
 }
 export interface DirectoryConfig {
   datasourceId: number; sql: string; cron: string; timezone: string; scheduled: boolean; timeoutSeconds: number; maxRows: number; changeThreshold: number
-  mapping: { staffNo: string; name: string; departments: string[]; employmentUnified: string; employmentLocal: string; posts: string[]; extras?: { name: string; column: string }[] }
+  mapping: { staffNo: string; name: string; departments: string[]; employmentUnified: string; employmentLocal: string; posts: string[]; extras?: { name: string; column: string; label?: string }[] }
+}
+/** The directory the tenant's access is decided by, and the :_staff_ parameters its records give realtime SQL. */
+export interface DirectoryParameters {
+  directory: { source: 'OWN' | 'SHARED'; name: string | null; configured: boolean; snapshotVersion: number; syncedAt: string | null; count: number }
+  parameters: { name: string; label: string; column: string | null }[]
 }
 /** Realtime SQL refers to fields of the caller's directory record as :_staff_<name>. */
 export const STAFF_PARAM_PREFIX = '_staff_'

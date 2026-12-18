@@ -8,7 +8,7 @@ import { runQuery, SourceError } from './query.ts'
 import { parseSql, positional } from './sql.ts'
 import type { Sources } from './sources.ts'
 import type { QueryIdentity } from './external-auth.ts'
-import { matchesRule, type AccessDecision, type AccessPolicy, type StaffMember } from './access.ts'
+import { matchesRule, STAFF_PARAM_PREFIX, type AccessDecision, type AccessPolicy, type StaffMember } from './access.ts'
 
 export interface DirectoryConfig {
   datasourceId: number; sql: string; cron: string; timezone: string; scheduled: boolean
@@ -19,27 +19,35 @@ export interface DirectoryConfig {
     extras?: ExtraField[]
   }
 }
-export interface ExtraField { name: string; column: string }
-
-/**
- * Realtime SQL of an API with staff authorization can use the caller's directory record as :_staff_<name>
- * parameters, such as :_staff_post_1 or an extra field :_staff_post_area_id, so it needs no lookup of its own.
- */
-export const STAFF_PARAM_PREFIX = '_staff_'
+/** label says what the field means (数据权限范围); the column name stands in for it when empty. */
+export interface ExtraField { name: string; column: string; label?: string }
+export interface StaffField { name: string; column: string; label: string }
 const EXTRA_NAME = /^[A-Za-z][A-Za-z0-9_]{0,39}$/
 const RESERVED_NAME = /^(no|name|employment_unified|employment_local|department_\d+|post_\d+)$/i
 const MAX_EXTRAS = 20
 
-/** The fields a directory gives each person, by parameter name without the prefix, with the result column each comes from. */
-export function staffFields(mapping: DirectoryConfig['mapping']): ExtraField[] {
+/**
+ * The fields a directory gives each person as parameters, by name without the prefix, with the result column each
+ * comes from. The staff number is not among them: the record is found by it, and SQL has it from the identity
+ * service (such as :_auth_staff_code).
+ */
+export function staffFields(mapping: DirectoryConfig['mapping']): StaffField[] {
   return [
-    { name: 'no', column: mapping.staffNo }, { name: 'name', column: mapping.name },
-    ...mapping.departments.map((column, i) => ({ name: `department_${i + 1}`, column })),
-    { name: 'employment_unified', column: mapping.employmentUnified }, { name: 'employment_local', column: mapping.employmentLocal },
-    ...mapping.posts.map((column, i) => ({ name: `post_${i + 1}`, column })),
-    ...mapping.extras ?? [],
+    { name: 'name', column: mapping.name, label: '姓名' },
+    ...mapping.departments.map((column, i) => ({ name: `department_${i + 1}`, column, label: `部门第 ${i + 1} 层` })),
+    { name: 'employment_unified', column: mapping.employmentUnified, label: '用工方式（统一）' },
+    { name: 'employment_local', column: mapping.employmentLocal, label: '用工方式（本地）' },
+    ...mapping.posts.map((column, i) => ({ name: `post_${i + 1}`, column, label: `岗位 ${i + 1}` })),
+    ...(mapping.extras ?? []).map(extra => ({ name: extra.name, column: extra.column, label: extra.label || extra.column })),
   ]
 }
+/** Every result column a directory maps. */
+const mappedColumns = (mapping: DirectoryConfig['mapping']) => [mapping.staffNo, ...staffFields(mapping).map(field => field.column)]
+/**
+ * :_staff_no gave the staff number in a 2.5.0 build before its review; SQL saved with it still gets the number, but
+ * new SQL uses the identity service's parameter.
+ */
+export const LEGACY_STAFF_NO = 'no'
 
 function extras(mapping: JsonObject): ExtraField[] {
   const values = list(mapping, 'extras', '扩展字段')
@@ -51,7 +59,8 @@ function extras(mapping: JsonObject): ExtraField[] {
     if (RESERVED_NAME.test(name)) throw bad(`参数名 ${name} 已用于固定字段，请换一个`)
     if (names.has(name.toLowerCase())) throw bad(`扩展字段参数名 ${name} 重复`)
     names.add(name.toLowerCase())
-    return { name, column: text(item, 'column', `扩展字段 ${name} 的结果列`, { max: 100 }) }
+    const label = text(item, 'label', `扩展字段 ${name} 的含义`, { max: 50, optional: true })
+    return { name, column: text(item, 'column', `扩展字段 ${name} 的结果列`, { max: 100 }), ...(label ? { label } : {}) }
   })
 }
 
@@ -139,39 +148,34 @@ export class Directory {
   }
 
   /**
-   * The :_staff_ parameters realtime SQL of this tenant can use: the fields of the directory that decides its access,
-   * as configured (a field added is filled in by the next sync). Columns are shown for the tenant's own directory only.
+   * The directory realtime SQL of this tenant reads :_staff_ parameters from, the one access is decided by (shared or
+   * its own), with the parameters as configured (a field added is filled in by the next sync). Columns are shown for
+   * the tenant's own directory only.
    */
-  parameters(tenantId: number): { name: string; column: string | null }[] {
-    const directory = this.source(tenantId), config = this.settings(directory)
-    if (!config) return []
-    return staffFields(config.mapping).map(field => ({ name: STAFF_PARAM_PREFIX + field.name, column: directory === tenantId ? field.column : null }))
+  parameters(tenantId: number) {
+    const directory = this.source(tenantId), config = this.settings(directory), state = this.state(directory)
+    const name = directory === tenantId ? null
+      : (this.db.prepare('SELECT name FROM tenant WHERE id = ?').get(directory) as { name: string } | undefined)?.name ?? null
+    return {
+      directory: { source: directory === tenantId ? 'OWN' as const : 'SHARED' as const, name, configured: !!config,
+        snapshotVersion: state?.snapshot_version ?? 0, syncedAt: state?.synced_at ?? null, count: this.count(directory) },
+      parameters: config ? staffFields(config.mapping).map(field => ({ name: STAFF_PARAM_PREFIX + field.name, label: field.label,
+        column: directory === tenantId ? field.column : null })) : [],
+    }
   }
 
   /** Refuses a change that would take away a field realtime SQL of these tenants uses; fields are what stays. */
-  private keepUsedFields(tenants: number[], fields: () => ExtraField[]) {
+  private keepUsedFields(tenants: number[], fields: () => StaffField[]) {
     if (!tenants.length) return
     const apis = this.db.prepare(`SELECT name, sql_text AS sql FROM api WHERE mode = 'REALTIME' AND auth = 'EXTERNAL'
       AND instr(sql_text, ':${STAFF_PARAM_PREFIX}') > 0 AND tenant_id IN (${tenants.map(() => '?').join(',')}) ORDER BY id`).all(...tenants) as
       { name: string; sql: string }[]
     if (!apis.length) return
-    const available = new Set(fields().map(field => STAFF_PARAM_PREFIX + field.name))
+    const available = new Set([LEGACY_STAFF_NO, ...fields().map(field => field.name)].map(name => STAFF_PARAM_PREFIX + name))
     for (const api of apis) {
       const missing = parseSql(api.sql).names.find(name => name.startsWith(STAFF_PARAM_PREFIX) && !available.has(name))
       if (missing) throw conflict(`接口「${api.name}」的 SQL 使用了人员目录参数 :${missing}，改动后目录不再提供它。请先修改接口`)
     }
-  }
-
-  /**
-   * The caller's directory record as :_staff_ parameter values (without the prefix), for realtime SQL; the record is
-   * the one authorize found. Empty fields are null. Records synced before 2.5.0 have none.
-   */
-  staffValues(tenantId: number, policy: AccessPolicy, identity: QueryIdentity | undefined): Record<string, string | null> {
-    const value = identity?.[policy.staffBinding]
-    const staffNo = typeof value === 'string' ? value.trim() : ''
-    const row = staffNo ? this.db.prepare('SELECT data FROM staff_member WHERE tenant_id = ? AND staff_no = ?').get(this.source(tenantId), staffNo) : undefined
-    if (!row) throw forbidden('工号不在当前有效人员目录')
-    return (JSON.parse(String(row.data)) as StaffMember).fields ?? {}
   }
 
   /** Platform administrators share one directory at a time; it stays shared while other tenants use it. */
@@ -230,7 +234,7 @@ export class Directory {
         departments: columns('departments', 4), posts: columns('posts', 2), extras: extras(mapping),
       },
     }
-    const mapped = staffFields(result.mapping).map(field => field.column)
+    const mapped = mappedColumns(result.mapping)
     if (new Set(mapped).size !== mapped.length) throw bad('字段映射不能重复')
     if (parseSql(result.sql).names.length) throw bad('人员同步 SQL 不能包含请求或身份参数')
     this.sources.get(tenantId, result.datasourceId)
@@ -291,7 +295,7 @@ export class Directory {
   }
 
   private checkColumns(columns: string[], mapping: DirectoryConfig['mapping']) {
-    const missing = staffFields(mapping).map(field => field.column).find(column => !columns.includes(column))
+    const missing = mappedColumns(mapping).find(column => !columns.includes(column))
     if (missing) throw bad(`同步结果缺少映射列 ${missing}`)
   }
 
@@ -394,26 +398,61 @@ export class Directory {
     return { departments: [...departments.values()], employmentUnified: [...unified].sort(), employmentLocal: [...local].sort(), posts: [...posts].sort() }
   }
 
+  private person(directory: number, staffNo: string | null): StaffMember | undefined {
+    const row = staffNo ? this.db.prepare('SELECT data FROM staff_member WHERE tenant_id = ? AND staff_no = ?').get(directory, staffNo) : undefined
+    return row ? JSON.parse(String(row.data)) as StaffMember : undefined
+  }
+  private judge(policy: AccessPolicy, person: StaffMember, decision: (allowed: boolean, reason: string, rule?: string | null) => AccessDecision) {
+    const deny = policy.deny.findIndex(rule => matchesRule(person, rule))
+    if (deny >= 0) return decision(false, '命中拒绝规则', `deny:${deny + 1}`)
+    const allow = policy.allow.findIndex(rule => matchesRule(person, rule))
+    return allow >= 0 ? decision(true, '命中允许规则', `allow:${allow + 1}`) : decision(false, '未命中允许规则')
+  }
+
+  /** How a policy decides for a staff number, without calling anything; for the editor's preview. */
   decide(tenantId: number, policy: AccessPolicy, staffNo: string | null, policyVersion: number | null = null): AccessDecision {
     const directory = this.source(tenantId)
     const decision = (allowed: boolean, reason: string, rule: string | null = null): AccessDecision =>
       ({ allowed, reason, rule, staffNo, directoryVersion: this.state(directory)?.snapshot_version ?? 0, policyVersion })
     if (!policy.enabled) return decision(true, '未开启人员授权')
     if (!this.state(directory)?.snapshot_version) return decision(false, '人员目录尚未建立')
-    const row = staffNo ? this.db.prepare('SELECT data FROM staff_member WHERE tenant_id = ? AND staff_no = ?').get(directory, staffNo) : undefined
-    if (!row) return decision(false, '工号不在当前有效人员目录')
-    const person = JSON.parse(String(row.data)) as StaffMember
-    const deny = policy.deny.findIndex(rule => matchesRule(person, rule))
-    if (deny >= 0) return decision(false, '命中拒绝规则', `deny:${deny + 1}`)
-    const allow = policy.allow.findIndex(rule => matchesRule(person, rule))
-    return allow >= 0 ? decision(true, '命中允许规则', `allow:${allow + 1}`) : decision(false, '未命中允许规则')
+    const person = this.person(directory, staffNo)
+    return person ? this.judge(policy, person, decision) : decision(false, '工号不在当前有效人员目录')
   }
-  authorize(tenantId: number, policy: AccessPolicy, identity: QueryIdentity | undefined, version: number | null, diagnostic?: (decision: AccessDecision) => void) {
+
+  /**
+   * The step after identity verification. The caller's directory record is looked up once, in the directory the
+   * tenant's access is decided by (its own, or the shared one it chose; never another), when staff authorization is
+   * on or the SQL uses directory fields: the policy is checked against it, and the fields are read from it.
+   * Returns the fields asked for (names without the prefix); an empty field is null.
+   */
+  authorize(tenantId: number, policy: AccessPolicy, identity: QueryIdentity | undefined, version: number | null,
+            diagnostic?: (decision: AccessDecision) => void, fields: string[] = []): Record<string, string | null> {
+    const needed = policy.enabled || fields.length > 0
     const value = identity?.[policy.staffBinding]
-    if (policy.enabled && (typeof value !== 'string' || !value.trim())) throw new HttpError(502, '身份服务未提供有效工号')
-    const decision = this.decide(tenantId, policy, typeof value === 'string' ? value.trim() : null, version)
-    diagnostic?.(decision)
-    if (!decision.allowed) throw forbidden('没有当前接口的调用权限')
-    return decision
+    if (needed && (typeof value !== 'string' || !value.trim())) throw new HttpError(502, '身份服务未提供有效工号')
+    const staffNo = typeof value === 'string' ? value.trim() : null
+    const directory = this.source(tenantId)
+    const snapshot = this.state(directory)?.snapshot_version ?? 0
+    const decision = (allowed: boolean, reason: string, rule: string | null = null): AccessDecision =>
+      ({ allowed, reason, rule, staffNo, directoryVersion: snapshot, policyVersion: version })
+    const report = (result: AccessDecision) => { diagnostic?.(result); return result }
+    if (!needed) {
+      report(decision(true, '未开启人员授权'))
+      return {}
+    }
+    if (!snapshot) {
+      report(decision(false, '人员目录尚未建立'))
+      throw new HttpError(503, '人员目录尚未同步，请先同步人员目录')
+    }
+    const person = this.person(directory, staffNo)
+    const result = report(!person ? decision(false, '工号不在当前有效人员目录')
+      : policy.enabled ? this.judge(policy, person, decision) : decision(true, '未开启人员授权，按工号读取人员目录字段'))
+    if (!result.allowed) throw forbidden('没有当前接口的调用权限')
+    return Object.fromEntries(fields.map(field => {
+      if (field === LEGACY_STAFF_NO) return [field, person!.staffNo]
+      if (!person!.fields || !Object.hasOwn(person!.fields, field)) throw new HttpError(503, `人员目录中还没有字段 ${field}，请重新同步人员目录`)
+      return [field, person!.fields[field]]
+    }))
   }
 }

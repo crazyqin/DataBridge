@@ -9,13 +9,27 @@ export interface AccessRule {
 export interface AccessPolicy { enabled: boolean; staffBinding: string; allow: AccessRule[]; deny: AccessRule[] }
 export interface StaffMember {
   staffNo: string; name: string; department: (string | null)[]; employmentUnified: string | null; employmentLocal: string | null; posts: string[]
-  /** Every mapped column by parameter name (see staffFields), for realtime SQL; absent in records synced before 2.5.0. */
+  /** Every mapped column but the staff number, by parameter name (see staffFields); absent in records synced before 2.5.0. */
   fields?: Record<string, string | null>
 }
 export interface AccessDecision {
   allowed: boolean; reason: string; staffNo: string | null; rule: string | null; directoryVersion: number; policyVersion: number | null
 }
 export const disabledPolicy = (): AccessPolicy => ({ enabled: false, staffBinding: '', allow: [], deny: [] })
+
+/**
+ * Realtime SQL of an API with external identity verification can use the caller's staff directory record as
+ * :_staff_<name> parameters, such as :_staff_post_1 or an extra field :_staff_post_area_id, so it needs no lookup of
+ * its own. The record is found by the staff number the identity service returns (AccessPolicy.staffBinding, the
+ * caller's staff number mapping), whether or not staff authorization is on.
+ */
+export const STAFF_PARAM_PREFIX = '_staff_'
+
+/** The directory fields (names without the prefix) a statement uses; request parameters of the same name excepted. */
+export function staffFieldsUsed(names: string[], params: { name: string }[]): string[] {
+  return names.filter(name => name.startsWith(STAFF_PARAM_PREFIX) && !params.some(param => param.name === name))
+    .map(name => name.slice(STAFF_PARAM_PREFIX.length))
+}
 
 function strings(input: JsonObject, key: string): string[] {
   const values = list(input, key, key)

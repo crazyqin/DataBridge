@@ -133,8 +133,8 @@ function fixture() {
       headers: { 'X-Requested-With': 'DataBridge', 'Content-Type': 'application/json' } })
     assert.equal(login.status, 200)
     const cookie = login.headers.get('set-cookie')!.split(';')[0]
-    return async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
-      const response = await app.request(path, { method, body: body === undefined ? undefined : JSON.stringify(body),
+    return async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}, signal?: AbortSignal) => {
+      const response = await app.request(path, { method, signal, body: body === undefined ? undefined : JSON.stringify(body),
         headers: { 'X-Requested-With': 'DataBridge', cookie, 'Content-Type': 'application/json', ...headers } })
       const text = await response.text()
       return { status: response.status, json: text ? JSON.parse(text) : undefined }
@@ -384,11 +384,54 @@ test('SQL API calls run as the account, read only, with the database\'s own erro
       { 'X-DataBridge-Test-Credential': 'synthetic-token' })
     assert.deepEqual([testFailure.status, testFailure.json.error.sqlstate], [400, '42703'])
 
+    // Tests in the editor run statements too: each is kept in the call log like a call, with the administrator who
+    // ran it, under the audit retention of SQL calls, and the log tells tests from calls.
+    const saved = (await admin('GET', `/admin/apis/${api.id}`)).json
+    const credential = { 'X-DataBridge-Test-Credential': 'synthetic-token' }
+    const timedOut = await admin('POST', '/admin/apis/test', { api: { ...saved, timeoutSeconds: 1 }, params: { sql: 'SELECT pg_sleep(3)' } }, credential)
+    assert.equal(timedOut.status, 504)
+    const stop = new AbortController()
+    setTimeout(() => stop.abort(), 400)
+    await admin('POST', '/admin/apis/test', { api: saved, params: { sql: 'SELECT pg_sleep(2) AS cancelled' } }, credential, stop.signal).catch(() => {})
+    staff = '0003' // not allowed: the statement is kept though it did not run
+    assert.equal((await admin('POST', '/admin/apis/test', { api: saved, params: { sql: 'SELECT 42 AS denied' } }, credential)).status, 403)
+    staff = '0001'
+    const tests = async () => {
+      for (let i = 0; i < 100; i++) {
+        const items = (await admin('GET', '/admin/logs?origin=TEST&limit=100')).json.items as { id: number; status: number; ok: boolean; testBy: string | null;
+          mode: string; rowCount: number; apiId: number | null; apiName: string }[]
+        if (items.some(item => item.status === 499)) return items
+        await new Promise(resolve => setTimeout(resolve, 30))
+      }
+      throw new Error('the cancelled test was not logged')
+    }
+    const logged = await tests()
+    assert.ok(logged.every(item => item.testBy === 'admin' && item.mode === 'SQL' && item.apiId === api.id && item.apiName === 'sql'))
+    const text = async (id: number) => (await admin('GET', `/admin/logs/${id}/details`)).json.request
+    const byStatus = new Map(await Promise.all(logged.map(async item => [item.status, { item, detail: await text(item.id) }] as const)))
+    assert.deepEqual([...byStatus.keys()].sort(), [200, 400, 403, 499, 504])
+    assert.deepEqual([byStatus.get(400)!.detail.sql.text, byStatus.get(400)!.detail.sql.sqlstate, byStatus.get(400)!.detail.sql.staffNo,
+      byStatus.get(400)!.detail.sql.datasourceId], ['SELECT nope', '42703', '0001', source.id])
+    assert.equal(byStatus.get(504)!.detail.sql.text, 'SELECT pg_sleep(3)')
+    // The error in the list is the one calls log, without the database's detail the administrator was shown.
+    assert.ok(logged.every(item => !/：/.test((item as { error?: string | null }).error ?? '')))
+    assert.deepEqual([byStatus.get(499)!.detail.sql.text, byStatus.get(499)!.item.ok], ['SELECT pg_sleep(2) AS cancelled', false])
+    assert.deepEqual([byStatus.get(403)!.detail.sql.text, byStatus.get(403)!.detail.errorStage, byStatus.get(403)!.detail.authorization.staffNo],
+      ['SELECT 42 AS denied', 'authorization', '0003'])
+    const passed = byStatus.get(200)!
+    assert.ok(passed.item.rowCount >= 1 && passed.detail.responseBody === null && Array.isArray(passed.detail.sql.columns))
+    assert.doesNotMatch(JSON.stringify([...byStatus.values()].map(entry => entry.detail)), /synthetic-token|9007199254740993/)
+    const calls = (await admin('GET', '/admin/logs?origin=CALL&limit=500')).json.items as { testBy: string | null }[]
+    assert.ok(calls.length > 0 && calls.every(item => item.testBy === null))
+    // Tests are not calls: they count neither in the overview's failures nor in monitoring.
+    const stats = (await admin('GET', '/admin/logs/stats')).json
+    assert.equal(stats.total, calls.length)
+
     // Tenant members see how SQL calls ran, but not the statements or the database's messages; administrators see both.
     assert.equal((await admin('POST', '/admin/users', { username: 'member', password: 'member-password-1' })).status, 201)
     assert.equal((await admin('POST', '/admin/members', { username: 'member', role: 'MEMBER' })).status, 201)
     const member = await f.session('member', 'member-password-1')
-    const typoEntry = f.logs.list(view, { ok: 'false' }).items.find(item => f.logs.detail(view, item.id).request!.sql?.sqlstate === '42703')!
+    const typoEntry = f.logs.list(view, { ok: 'false', origin: 'CALL' }).items.find(item => f.logs.detail(view, item.id).request!.sql?.sqlstate === '42703')!
     const seenByMember = (await member('GET', `/admin/logs/${typoEntry.id}/details`)).json.request
     assert.deepEqual([seenByMember.body, seenByMember.sql.text, seenByMember.sql.message, seenByMember.sql.hidden, seenByMember.sql.sqlstate], [null, null, null, true, '42703'])
     assert.doesNotMatch(JSON.stringify(seenByMember), /nmae/)

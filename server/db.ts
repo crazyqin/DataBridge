@@ -531,6 +531,9 @@ const MIGRATIONS: Migration[] = [
   // 2.5.0: calls of SQL APIs are kept, with the statement each ran, for their own period (see LogSettings): an audit
   // record of what was read, separate from the shorter retention of other calls.
   `ALTER TABLE log_setting ADD COLUMN sql_days INTEGER NOT NULL DEFAULT 3650;`,
+  // 2.5.0: tests of SQL APIs in the editor are kept in the call log like calls, with the administrator who ran them.
+  // sql_days 0 keeps calls of SQL APIs for good.
+  `ALTER TABLE request_log ADD COLUMN test_by TEXT;`,
 ]
 
 /**

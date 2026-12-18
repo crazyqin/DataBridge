@@ -173,6 +173,11 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .param-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; }
 .param-chips .el-button + .el-button { margin-left: 0; }
 .param-chips .el-button { font-family: var(--el-font-family-mono, monospace); }
+.param-groups { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }
+.param-groups .param-chips { margin-top: 4px; }
+.param-groups .param-chips > .muted { min-width: 84px; }
+.param-chips .chip-name { opacity: .75; }
+.param-groups .field-help code { font-size: 11px; }
 .el-tabs__active-bar { height: 2px; border-radius: 2px; }
 .mode-group + .mode-group { margin-top: 20px; }
 .mode-group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 10px; font-size: 12px; }

@@ -23,10 +23,16 @@ const stamp = (value: string | null | undefined) => value ? new Date(value).toLo
 /** A record's extra fields, as name: value. */
 const extrasOf = (person: StaffMember) => Object.entries(person.fields ?? {}).filter(([name]) => !FIXED_STAFF_FIELD.test(name))
   .map(([name, value]) => `${name}: ${value ?? '空'}`).join('；')
-/** The :_staff_ parameters the settings as edited give realtime SQL (see staffFields on the server). */
-const staffParams = computed(() => ['no', 'name', ...form.value.mapping.departments.map((_, i) => `department_${i + 1}`), 'employment_unified', 'employment_local',
-  ...form.value.mapping.posts.map((_, i) => `post_${i + 1}`), ...(form.value.mapping.extras ?? []).map(extra => extra.name.trim()).filter(Boolean)]
-  .map(name => STAFF_PARAM_PREFIX + name))
+/**
+ * The :_staff_ parameters the settings as edited give realtime SQL (see staffFields on the server). The staff number
+ * is not one: SQL has it from the identity service.
+ */
+const staffParams = computed(() => [{ name: 'name', label: '姓名' },
+  ...form.value.mapping.departments.map((_, i) => ({ name: `department_${i + 1}`, label: `部门第 ${i + 1} 层` })),
+  { name: 'employment_unified', label: '用工方式（统一）' }, { name: 'employment_local', label: '用工方式（本地）' },
+  ...form.value.mapping.posts.map((_, i) => ({ name: `post_${i + 1}`, label: `岗位 ${i + 1}` })),
+  ...(form.value.mapping.extras ?? []).filter(extra => extra.name.trim()).map(extra => ({ name: extra.name.trim(), label: extra.label?.trim() || extra.column }))]
+  .map(param => ({ ...param, name: STAFF_PARAM_PREFIX + param.name })))
 async function loadMembers() {
   const result = await request<{ total: number; items: StaffMember[] }>(`/admin/directory/members?page=${page.value}&pageSize=50&search=${encodeURIComponent(search.value)}`)
   members.value = result.items; total.value = result.total
@@ -132,16 +138,17 @@ onMounted(async () => {
             <div v-for="(extra, index) in form.mapping.extras" :key="index" class="extra-row">
               <el-input v-model="extra.name" placeholder="参数名，如 post_area_id" class="mono"><template #prepend>:{{ STAFF_PARAM_PREFIX }}</template></el-input>
               <el-input v-model="extra.column" placeholder="结果列名" />
+              <el-input v-model="extra.label" placeholder="含义，如 数据权限范围" />
               <el-button text @click="form.mapping.extras!.splice(index, 1)">移除</el-button>
             </div>
             <el-button class="add-extra" :disabled="(form.mapping.extras?.length ?? 0) >= 20" @click="(form.mapping.extras ??= []).push({ name: '', column: '' })">添加扩展字段</el-button>
           </div>
           <div class="field-help">在人员查询 SQL 中多返回几列（如数据权限范围 post_area_id），随目录一起同步，结果需为文本。参数名用字母开头的字母、数字和下划线，最多 20 个。</div>
         </el-form-item>
-        <div class="identity-hint"><strong>在实时查询中引用</strong><p class="muted">开启人员授权的实时查询接口，可以在 SQL 中直接引用调用人在本目录中的字段，不必再按工号关联人员表：</p>
-          <div class="param-list"><code v-for="name in staffParams" :key="name">:{{ name }}</code></div>
+        <div class="identity-hint"><strong>在实时查询中引用</strong><p class="muted">使用外部身份验证的实时查询接口，可以在 SQL 中直接引用调用人在本目录中的字段（按调用人工号匹配，无需开启人员授权），不必再按工号关联人员表；工号本身请用身份参数，如 <code>:_auth_staff_code</code>：</p>
+          <div class="param-list"><span v-for="param in staffParams" :key="param.name"><code>:{{ param.name }}</code> {{ param.label }}</span></div>
           <p class="muted">按映射的结果列取值（岗位按来源列分别取，不去重）。
-          值都是文本，空值为 NULL（与任何值比较都不成立）；与数字列比较时请转换类型，如 <code>WHERE area_id = :{{ STAFF_PARAM_PREFIX }}post_area_id::int</code>。新增的字段在下一次同步成功后才有值；接口正在使用的字段不能移除。</p></div>
+          值都是文本，空值为 NULL；与数字列比较时请转换类型，如 <code>WHERE area_id = :{{ STAFF_PARAM_PREFIX }}post_area_id::numeric</code>，不要用 <code>IS NULL OR</code> 放开全部数据。新增的字段在下一次同步成功后才有值；接口正在使用的字段不能移除。</p></div>
         <el-form-item label="定时同步"><el-switch v-model="form.scheduled" /></el-form-item>
         <div class="form-grid"><el-form-item label="同步 Cron（秒 分 时 日 月 周）"><el-input v-model="form.cron" /><div class="field-help">默认每天 02:00：0 0 2 * * *</div></el-form-item><el-form-item label="时区"><el-input v-model="form.timezone" /></el-form-item><el-form-item label="数量变化保护阈值（%）"><el-input-number v-model="form.changeThreshold" :min="1" :max="100" /></el-form-item><el-form-item label="最大人数"><el-input-number v-model="form.maxRows" :min="1" :max="1000000" /></el-form-item><el-form-item label="查询超时（秒）"><el-input-number v-model="form.timeoutSeconds" :min="1" :max="120" /></el-form-item></div>
         <p class="muted">比较总人数变化、新增人数及移除人数占原目录的比例。超过阈值或返回空目录时保留旧数据，可查看差异后强制覆盖。同步失败继续使用原目录，无有效期限制。立即同步使用已保存的配置。</p>
@@ -164,6 +171,6 @@ onMounted(async () => {
 .muted-strip { opacity: .7; }
 .extras { display: flex; flex-direction: column; gap: 8px; width: 100%; }
 .add-extra { align-self: flex-start; }
-.param-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
-.extra-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; }
+.param-list { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 4px 0; font-size: 12px; color: var(--el-text-color-secondary); }
+.extra-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; }
 </style>

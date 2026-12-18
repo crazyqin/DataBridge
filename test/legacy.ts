@@ -1,7 +1,16 @@
 import type { DatabaseSync } from 'node:sqlite'
 
-/** Undoes the migrations of 2.4.0 (22 onwards), leaving the 2.3.1 schema (version 21); user_version is left to the caller. */
+/** Undoes the migrations of 2.5.0, leaving the 2.4.1 schema (version 26); user_version is left to the caller. */
+export function undoV25(db: DatabaseSync) {
+  db.exec(`
+    ALTER TABLE request_log DROP COLUMN test_by;
+    ALTER TABLE log_setting DROP COLUMN sql_days;
+  `)
+}
+
+/** Undoes the migrations of 2.4.0 (22 onwards) and later, leaving the 2.3.1 schema (version 21); user_version is left to the caller. */
 export function undoV24(db: DatabaseSync) {
+  undoV25(db)
   db.exec(`
     DROP TABLE db_backup;
     ALTER TABLE api DROP COLUMN coalesce_requests;

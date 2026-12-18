@@ -131,7 +131,7 @@
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/admin/directory` | 成员 | 本租户目录状态，含 `usingShared`、`sharedDirectory`、`shared`、`usedByOtherTenants` |
-| PUT | `/admin/directory` | 管理员 | 保存同步配置（含 `version`）；`mapping.extras` 为扩展字段 `[{name, column}]`（最多 20 个）。目录共享期间只有平台管理员可以保存（403）；移除接口正在使用的字段时返回 409 |
+| PUT | `/admin/directory` | 管理员 | 保存同步配置（含 `version`）；`mapping.extras` 为扩展字段 `[{name, column, label?}]`（最多 20 个）。目录共享期间只有平台管理员可以保存（403）；移除接口正在使用的字段时返回 409 |
 | PUT | `/admin/directory/sharing` | 平台管理员 | `{shared}`：把本租户的目录共享给所有租户 |
 | PUT | `/admin/directory/source` | 管理员 | `{useShared}`：人员授权改用共享目录或切回自己的；目标目录缺少本租户接口正在使用的字段时返回 409 |
 | POST | `/admin/directory/preview`、`/admin/directory/sync` | 管理员 | 预览 SQL 和映射、立即同步 |
@@ -140,7 +140,7 @@
 | POST | `/admin/directory/history/:id/force` | 管理员 | 强制覆盖；目录共享期间只有平台管理员可以执行（403） |
 | GET | `/admin/directory/members?search=` | 成员 | 授权依据的目录中的人员（页码分页，`pageSize` 默认 50，最大 200） |
 | GET | `/admin/directory/options` | 成员 | 部门、用工方式、岗位选项 |
-| GET | `/admin/directory/parameters` | 成员 | 实时查询 SQL 可引用的人员目录参数 `[{name, column}]`（如 `_staff_post_1`）；`column` 为映射的结果列，使用共享目录时为 `null` |
+| GET | `/admin/directory/parameters` | 成员 | `{directory, parameters}`：当前有效的人员目录（`source` 为 `OWN` / `SHARED`、`name`、`configured`、`snapshotVersion`、`syncedAt`、`count`）及实时查询 SQL 可引用的参数 `[{name, label, column}]`（如 `_staff_post_1`）；`column` 为映射的结果列，使用共享目录时为 `null` |
 | POST | `/admin/access/preview` | 成员 | `{policy, staffNo}`，预览人员授权结果 |
 
 ## 7. 接口、项目与数据
@@ -169,8 +169,10 @@
 | GET | `/admin/keys` | 管理员 | `[{id, name, prefix, createdAt, lastUsedAt, version, apiIds}]` |
 | POST | `/admin/keys` | 管理员 | `{name, apiIds}`；只有创建响应含明文 `key` |
 | PUT / DELETE | `/admin/keys/:id` | 管理员 | `{name, apiIds, version}`；删除即吊销 |
-| GET | `/admin/logs?apiId=&ok=&from=&to=` | 成员 | 调用日志（游标分页，`limit` 默认 100，最大 500）。`from`/`to` 为带时区的 ISO 8601 时间；`apiName` 为调用时的接口名称；按 `apiId` 筛选时只含该接口创建之后的调用 |
-| GET | `/admin/logs/stats` | 成员 | 近 24 小时 `{from, to, total, failed}` |
+| GET | `/admin/logs?apiId=&ok=&from=&to=&origin=` | 成员 | 调用日志（游标分页，`limit` 默认 100，最大 500）。`from`/`to` 为带时区的 ISO 8601 时间；`apiName` 为调用时的接口名称；按 `apiId` 筛选时只含该接口创建之后的调用。`origin` 为 `CALL`（正式调用）或 `TEST`（接口编辑页测试自助 SQL 的审计记录）；`testBy` 为测试的管理账号，正式调用为 `null` |
+| GET / PUT | `/admin/log-settings` | 平台管理员 | 保留期限与清理、压缩状态。`sqlDays` 为自助 SQL 审计记录（正式调用和管理页面测试）的保留天数，0 为永久保留；缩短它（含取消永久保留）时须同时提交 `confirmSqlShorten: true`，否则 400 |
+| GET | `/admin/log-settings/preview?sqlDays=` | 平台管理员 | 按已保存的期限（或指定的 `sqlDays`）统计下一次清理会删除的记录数，含 `sqlRequests` |
+| GET | `/admin/logs/stats` | 成员 | 近 24 小时 `{from, to, total, failed}`，不含管理页面测试 |
 | GET | `/admin/logs/:id/details`、`/admin/logs/:id/external-auth` | 成员 | 调用详情、身份验证详情。身份验证详情：平台管理员看到完整内容；租户管理员看到本租户自建身份服务的完整内容，其他租户共享的服务只有结果；成员只有结果、耗时和失败原因（`request`、`response` 为 `null`，`checks` 为空，`redacted` 为 `true`）。归属按调用时记录的 `ownerTenantId` 判断；`/admin/apis/test`、`/admin/external-auth/test` 返回给成员的 `externalAuthTrace` 相同。自助 SQL 接口的调用，非租户管理员看不到查询字符串、请求体、`sql.text` 和 `sql.message`（`sql.hidden` 为 `true`），失败响应的预览只保留 `code`、`message`、`request_id` 和 `error` 中的 `sqlstate`、`position`（包括 v2.1.0 记录的日志） |
 
 平台管理员在默认空间中查看日志时，还会看到未匹配任何接口的调用。

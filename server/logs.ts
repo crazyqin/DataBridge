@@ -19,12 +19,15 @@ export interface LogEntry {
   error: string | null
   externalAuthTrace?: ExternalAuthTrace
   requestTrace?: CallRequestTrace
+  /** The administrator whose test in the API editor this was (self-service SQL tests are logged); absent for calls. */
+  testBy?: string
 }
 
 /** Whose calls an administrator sees; unrouted adds the calls that matched no API. */
 export interface LogView { tenantId: number; unrouted: boolean }
 
-export interface LogQuery { apiId?: string; ok?: string; from?: string; to?: string; before?: string; limit?: string }
+/** origin: CALL for calls of open APIs, TEST for tests in the API editor. */
+export interface LogQuery { apiId?: string; ok?: string; from?: string; to?: string; before?: string; limit?: string; origin?: string }
 
 function instant(value: string, label: string): string {
   const time = new Date(value)
@@ -63,22 +66,22 @@ export class Logs {
     return { sql: view.unrouted ? `(${column} = ? OR ${column} IS NULL)` : `${column} = ?`, args: [view.tenantId] }
   }
 
-  /** Aggregate all recorded calls in the last 24 hours, independent of list pagination. */
+  /** Aggregate all recorded calls in the last 24 hours, independent of list pagination; tests in the editor are not calls. */
   stats(view: LogView) {
     const end = Date.now()
     const from = new Date(end - 86_400_000).toISOString(), to = new Date(end).toISOString()
     const scope = this.scope(view)
     const counts = this.db.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failed
-      FROM request_log WHERE ${scope.sql} AND at >= ? AND at <= ?`).get(...scope.args, from, to) as { total: number; failed: number }
+      FROM request_log WHERE ${scope.sql} AND at >= ? AND at <= ? AND test_by IS NULL`).get(...scope.args, from, to) as { total: number; failed: number }
     return { from, to, ...counts }
   }
 
   write(entry: LogEntry) {
     transaction(this.db, () => {
-      const result = this.db.prepare(`INSERT INTO request_log (tenant_id, request_id, at, api_id, mode, elapsed_ms, row_count, ok, error, method, path, status, api_name)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(entry.tenantId, entry.requestId, entry.at, entry.apiId, entry.mode, Math.round(entry.elapsedMs),
+      const result = this.db.prepare(`INSERT INTO request_log (tenant_id, request_id, at, api_id, mode, elapsed_ms, row_count, ok, error, method, path, status, api_name,
+        test_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(entry.tenantId, entry.requestId, entry.at, entry.apiId, entry.mode, Math.round(entry.elapsedMs),
         entry.rowCount, entry.ok ? 1 : 0, entry.error, entry.requestTrace?.method ?? null, entry.requestTrace?.path ?? null, entry.requestTrace?.status ?? null,
-        entry.requestTrace?.api?.name ?? null)
+        entry.requestTrace?.api?.name ?? null, entry.testBy ?? null)
       // Details are compressed in the same transaction (well under a millisecond each), so a call and its details are
       // stored together or not at all, and nothing waits in memory to be written.
       if (entry.externalAuthTrace) this.db.prepare('INSERT INTO request_auth_log (log_id, detail) VALUES (?, ?)')
@@ -99,6 +102,8 @@ export class Logs {
       args.push(Number(query.apiId), Number(query.apiId))
     }
     if (query.ok === 'true' || query.ok === 'false') { where.push('ok = ?'); args.push(query.ok === 'true' ? 1 : 0) }
+    if (query.origin === 'CALL') where.push('test_by IS NULL')
+    if (query.origin === 'TEST') where.push('test_by IS NOT NULL')
     if (query.from) { where.push('at >= ?'); args.push(instant(query.from, '开始时间')) }
     if (query.to) { where.push('at <= ?'); args.push(instant(query.to, '结束时间')) }
     const { before, limit } = cursor(query as Record<string, string | undefined>, 500, 100)
@@ -108,7 +113,7 @@ export class Logs {
     // API name is read from each call's details (about 6 KB), so over a month of calls this would take seconds.
     // Calls logged before 2.4.0 have the API name only in their details, which are then still text.
     const items = this.db.prepare(`SELECT id, request_id AS requestId, at, api_id AS apiId, mode, elapsed_ms AS elapsedMs,
-      row_count AS rowCount, ok = 1 AS ok, error, method, path, status, request_expired AS requestExpired, auth_expired AS authExpired,
+      row_count AS rowCount, ok = 1 AS ok, error, method, path, status, request_expired AS requestExpired, auth_expired AS authExpired, test_by AS testBy,
       coalesce(api_name, (SELECT CASE WHEN typeof(detail) = 'text' THEN json_extract(detail, '$.api.name') END
         FROM request_detail_log WHERE log_id = request_log.id)) AS apiName,
       EXISTS (SELECT 1 FROM request_auth_log WHERE log_id = request_log.id) AS hasExternalAuth,
@@ -118,7 +123,7 @@ export class Logs {
         id: number; ok: number; hasExternalAuth: number; hasRequest: number; method: string | null; path: string | null; status: number | null
         /** The API's name when it was called; null for calls that matched none and for logs that kept no details. */
         apiName: string | null
-        requestExpired: number; authExpired: number
+        requestExpired: number; authExpired: number; testBy: string | null
       })[]
     return {
       items: items.slice(0, limit).map(item => ({ ...item, ok: item.ok === 1, hasExternalAuth: item.hasExternalAuth === 1, hasRequest: item.hasRequest === 1,

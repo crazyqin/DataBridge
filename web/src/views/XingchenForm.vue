@@ -24,11 +24,8 @@ function selectParameter(mapping: XingchenConfig['inputMappings'][number], param
   <el-form-item label="public_key">
     <el-input v-model="config.publicKey" type="textarea" :rows="3" placeholder="04 开头的 130 位十六进制 SM2 公钥" />
   </el-form-item>
-  <el-form-item label="工号身份参数" data-check="staff-code">
-    <el-select v-model="config.staffCodeBinding" placeholder="选择已验证的工号">
-      <el-option v-for="binding in bindings.filter(item => item.type === 'string')" :key="binding.name" :value="binding.name" :label="binding.name" />
-    </el-select>
-    <span class="muted">来自所选身份服务，类型用 string 保留前导零。每次请求自动加密为 Znt-Staff-Code。</span>
+  <el-form-item label="工号身份参数">
+    <span class="muted">使用「谁可以调用」中的调用人工号映射{{ config.staffCodeBinding ? `（${config.staffCodeBinding}）` : '' }}，每次请求自动加密为 Znt-Staff-Code。</span>
   </el-form-item>
   <el-divider content-position="left">智能体入参</el-divider>
   <el-form-item label="变量映射">

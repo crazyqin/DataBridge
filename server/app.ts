@@ -14,7 +14,7 @@ import type { Config } from './config.ts'
 import { now, type Db } from './db.ts'
 import { bad, forbidden, HttpError, notFound, unauthorized } from './errors.ts'
 import { body, cursor, id, integer, paging } from './input.ts'
-import { parse, stringify, stringifyForBrowser, type Json, type JsonObject } from './json.ts'
+import { isObject, parse, stringify, stringifyForBrowser, type Json, type JsonObject } from './json.ts'
 import type { Logs, LogView } from './logs.ts'
 import { emptyTiming, SourceError, SqlError, type SqlResult } from './query.ts'
 import { emptySqlTrace, SqlRunner } from './sql-api.ts'
@@ -24,7 +24,7 @@ import { ExternalAuth, TEST_CREDENTIAL_HEADER, validateExternalAuth } from './ex
 import { logTraceFor, MEMBER_OUTCOME, outcomeOnly, type ExternalAuthTrace } from './auth-diagnostics.ts'
 import { Xingchen } from './xingchen.ts'
 import { DataSkill } from './dataskill.ts'
-import { callDiagnostics, dataPreview, withoutStatement, type QueryCallTiming } from './request-diagnostics.ts'
+import { callDiagnostics, dataPreview, withoutStatement, type CallRequestTrace, type QueryCallTiming } from './request-diagnostics.ts'
 import { pause } from './row-store.ts'
 import type { OpenResult } from './row-worker.ts'
 import { validatePolicy, type AccessDecision } from './access.ts'
@@ -376,7 +376,11 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     logSettings.save(await readJson(c))
     return admin(c, logState())
   })
-  app.get('/admin/log-settings/preview', platformAdmin, c => admin(c, maintenance.preview()))
+  // ?sqlDays= counts what a retention of SQL calls not yet saved would remove, for the page to ask before shortening it.
+  app.get('/admin/log-settings/preview', platformAdmin, c => {
+    const sqlDays = c.req.query('sqlDays')
+    return admin(c, maintenance.preview(sqlDays === undefined ? {} : { sqlDays: integer({ sqlDays: Number(sqlDays) }, 'sqlDays', 'sqlDays', 0, 3650) }))
+  })
   app.post('/admin/log-settings/cleanup', audited('立即清理日志'), platformAdmin, c => {
     void maintenance.cleanup('MANUAL').catch(() => {})
     return admin(c, logState(), 202)
@@ -566,19 +570,35 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       params: api.mode === 'REALTIME' || api.mode === 'XINGCHEN' ? api.params : [],
     })
     const started = performance.now()
-    const identity = draft.auth === 'EXTERNAL' ? await externalAuth.verify(apis.identityConfig(draft), c.req.header(TEST_CREDENTIAL_HEADER),
+    const sqlTest = draft.mode === 'SQL' ? sqlTestLog(c, tenantId, draft, api, input.params ?? null) : undefined
+    try {
+      return await runTest(c, tenantId, draft, input, local, started, sqlTest)
+    } catch (error) {
+      sqlTest?.finish(error)
+      throw error
+    }
+  })
+  const runTest = async (c: Ctx, tenantId: number, draft: ReturnType<typeof apis.validate>, input: JsonObject, local: boolean, started: number,
+                         sqlTest: ReturnType<typeof sqlTestLog> | undefined) => {
+    const verified = draft.auth === 'EXTERNAL' ? await externalAuth.verify(apis.identityConfig(draft), c.req.header(TEST_CREDENTIAL_HEADER),
       trace => c.set('externalAuthTrace', visibleAuthTrace(c, trace, draft.authConnectionId === null ? tenantId : apis.connections.owner(draft.authConnectionId))),
       { tenantId }).catch(error => {
       // A bad test token does not mean the administrator's own session has expired.
       if (error instanceof HttpError && error.status === 401) throw bad(error.message)
       throw error
     }) : undefined
-    if (draft.auth === 'EXTERNAL') apis.directory.authorize(tenantId, draft.accessPolicy, identity, null, value => c.set('authorization', value))
+    // As for calls: staff authorization and the caller's directory fields, from one lookup.
+    const identity = apis.caller({ ...draft, tenantId }, verified, null, value => c.set('authorization', value))
     if (local) return admin(c, { elapsedMs: Math.round(performance.now() - started), authorization: c.get('authorization'), externalAuthTrace: c.get('externalAuthTrace') })
     if (draft.mode === 'SQL') {
       // The statement to test comes as the call's parameters: {sql, maxRows}.
       const result = await sql.run({ ...draft, tenantId }, body(input.params ?? {}), { tenantCode: c.get('scope')!.code, staffNo: staffOf(draft, identity) },
-        emptySqlTrace(), c.req.raw.signal).catch(withDetail)
+        sqlTest!.trace, c.req.raw.signal).catch(error => {
+        // Logged before the database's detail is added for the administrator: tenant members read the log's error.
+        sqlTest!.finish(error)
+        return withDetail(error)
+      })
+      sqlTest!.finish(null, result.rows.length)
       return admin(c, { elapsedMs: Math.round(performance.now() - started), queuedMs: result.queuedMs, count: result.rows.length,
         columns: result.columns, rows: result.rows, rowsJson: stringify(result.rows), truncated: result.truncated, truncatedBy: result.truncatedBy,
         authorization: c.get('authorization'), ...(c.get('externalAuthTrace') ? { externalAuthTrace: c.get('externalAuthTrace') } : {}) })
@@ -592,7 +612,46 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     // rowsJson is the result as the API returns it: the admin JSON sends numbers a browser would round as strings.
     return admin(c, { elapsedMs: Math.round(performance.now() - started), count: rows.length, rows, rowsJson: stringify(rows),
       authorization: c.get('authorization'), ...(c.get('externalAuthTrace') ? { externalAuthTrace: c.get('externalAuthTrace') } : {}) })
-  })
+  }
+  /**
+   * An administrator's test of a self-service SQL API runs a statement as a call does, so it is kept in the call log
+   * like one, under the audit retention of SQL calls, with the administrator's name. Kept: the whole statement, the
+   * caller's staff number, data source, timing, rows, outcome and the database's message; not the result, the test
+   * credential or the request headers.
+   */
+  const sqlTestLog = (c: Ctx, tenantId: number, draft: ReturnType<typeof apis.validate>, submitted: JsonObject, params: Json) => {
+    const at = now(), started = performance.now()
+    const trace = emptySqlTrace()
+    // The statement is kept even when the test stops before running it (identity or authorization failed).
+    if (isObject(params) && typeof params.sql === 'string') trace.text = params.sql
+    let apiId: number | null = null, version = 0
+    if (typeof submitted.id === 'number' && Number.isSafeInteger(submitted.id)) {
+      try { ({ id: apiId, version } = apis.get(tenantId, submitted.id)) } catch { apiId = null }
+    }
+    const named = (key: string, fallback: string) => typeof submitted[key] === 'string' && submitted[key].trim() ? submitted[key].trim().slice(0, 300) : fallback
+    let logged = false
+    return {
+      trace,
+      /** error null: the statement ran. Logged once, however the test ends. */
+      finish(error: unknown, rows = 0) {
+        if (logged) return
+        logged = true
+        const status = error === null ? 200 : c.req.raw.signal.aborted ? 499 : error instanceof HttpError ? error.status : 500
+        const message = error === null ? null : c.req.raw.signal.aborted ? '调用方已断开' : (error as Error).message?.slice(0, 2000) || '测试失败'
+        const requestTrace: CallRequestTrace = {
+          method: 'POST', path: c.req.path, url: new URL(c.req.url).origin + c.req.path, urlTruncated: false, status, responseType: 'application/json',
+          headers: '', headersTruncated: false, query: '', queryTruncated: false, body: null, bodyTruncated: false, bodyNote: '管理页面测试：SQL 原文见「SQL」，测试凭证和请求头不记录', clientAddress: clientAddress(c).slice(0, 200),
+          api: { id: apiId ?? 0, name: named('name', '未保存的接口'), code: named('code', ''), path: named('path', ''), method: 'POST', mode: 'SQL',
+            auth: draft.auth, version, datasourceId: draft.datasourceId, authConnectionId: draft.authConnectionId, authConnectionName: null,
+            xingchenConnectionId: null, xingchenConnectionName: null, timeoutSeconds: draft.timeoutSeconds, maxRows: draft.maxRows, syncAt: null },
+          authorization: c.get('authorization'), errorStage: error === null ? null : trace.queuedMs === null ? 'authorization' : 'query',
+          responseBody: null, responseBodyTruncated: false, responseBodyNote: '自助 SQL 不记录结果数据，列名和行数见「SQL」', sql: trace,
+        }
+        logs.write({ tenantId, requestId: c.get('requestId'), at, apiId, mode: 'SQL', elapsedMs: performance.now() - started, rowCount: rows,
+          ok: error === null, error: message, requestTrace, testBy: c.get('user') })
+      },
+    }
+  }
   app.get('/admin/apis/:id', c => admin(c, apiView(c, apis.get(tenantOf(c), id(c.req.param('id'))))))
   app.put('/admin/apis/:id', audited('修改接口', 'api'), async c => {
     const input = await readJson(c)
@@ -743,13 +802,13 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       // The service's owner at the time of the call is stored with the details, which readers then see by logTraceFor.
       // Every secret is redacted before the details are stored, whoever owns the service (as in tests).
       const owner = api.authConnectionId === null ? api.tenantId : apis.connections.owner(api.authConnectionId) ?? api.tenantId
-      const identity = api.auth === 'EXTERNAL'
+      let identity = api.auth === 'EXTERNAL'
         ? await externalAuth.verify(apis.identityConfig(api), api.externalAuth ? c.req.header(api.externalAuth.inputHeader) : undefined,
           trace => { externalAuthTrace = { ...trace, ownerTenantId: owner, ...(api.authConnectionId === null ? {} : { connectionId: api.authConnectionId }) } },
           { tenantId: api.tenantId }) : undefined
       if (api.auth === 'EXTERNAL') {
         diagnostic.stage('authorization')
-        apis.directory.authorize(api.tenantId, api.accessPolicy, identity, api.version, value => { diagnostic.trace.authorization = value })
+        identity = apis.caller(api, identity, api.version, value => { diagnostic.trace.authorization = value })
       }
       diagnostic.stage(api.mode === 'XINGCHEN' ? 'forward' : 'query')
       const input: JsonObject = api.method === 'GET' ? c.req.query() : await readJson(c)

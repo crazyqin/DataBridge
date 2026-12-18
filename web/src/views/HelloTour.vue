@@ -5,6 +5,7 @@ import { confirm, request, type Api, type ConnectionSummary, type Datasource, ty
 import TourSpotlight from '../components/TourSpotlight.vue'
 import { pauseTour, rememberDraft, setStep, tour } from '../tour'
 import { freeHello, HELLO_STEPS, helloSql, onlyPerson } from '../tour-logic.ts'
+import { preferredStaffBinding } from '../access-check.ts'
 
 /**
  * Steps 2 to 8 of the Hello tour, on the API form itself: one field or section at a time is lit, the user fills it in
@@ -22,9 +23,10 @@ const emit = defineEmits<{ test: []; publish: []; 'open-access': [] }>()
 
 const usable = computed(() => props.authConnections.filter(item => item.bindings.some(binding => binding.type === 'string')))
 const identity = computed(() => usable.value.find(item => item.id === form.value.authConnectionId))
+// The caller's staff number mapping chosen in the form, else the one that is clearly the staff number.
 const binding = computed(() => {
   const strings = identity.value?.bindings.filter(item => item.type === 'string') ?? []
-  return strings.find(item => item.name === form.value.accessPolicy.staffBinding)?.name ?? strings[0]?.name ?? '_auth_staff_code'
+  return strings.find(item => item.name === form.value.accessPolicy.staffBinding)?.name || preferredStaffBinding(strings) || '_auth_staff_code'
 })
 const enabledSources = computed(() => props.sources.filter(source => source.enabled))
 const person = computed(() => onlyPerson(form.value.accessPolicy))
@@ -59,6 +61,7 @@ async function fillName() {
 function useIdentity() {
   form.value.auth = 'EXTERNAL'
   form.value.authConnectionId = usable.value[0]?.id ?? null
+  if (!form.value.accessPolicy.staffBinding) form.value.accessPolicy.staffBinding = preferredStaffBinding(usable.value[0]?.bindings ?? [])
 }
 function confirmMe() {
   const policy = form.value.accessPolicy
@@ -91,9 +94,9 @@ const steps = computed((): Step[] => {
   return [
     { title: HELLO_STEPS[1], targets: ['basic'], done: !!api.name.trim() && api.path !== props.prefix,
       text: '名称方便你在列表中查找，路径供 Agent 调用。先用示例名称和路径。', action: '填入示例', run: fillName },
-    { title: HELLO_STEPS[2], targets: ['auth'], done: api.auth === 'EXTERNAL' && !!identity.value,
-      text: usable.value.length > 1 ? '选择身份服务。调用时，数桥会从身份验证结果中获取调用者的工号。'
-        : `选择${usable.value[0]?.name ?? ''}身份服务。调用时，数桥会从身份验证结果中获取调用者的工号。`,
+    { title: HELLO_STEPS[2], targets: ['auth'], done: api.auth === 'EXTERNAL' && !!identity.value
+        && !!identity.value.bindings.some(item => item.name === api.accessPolicy.staffBinding && item.type === 'string'),
+      text: `${usable.value.length > 1 ? '选择身份服务' : `选择${usable.value[0]?.name ?? ''}身份服务`}，并确认「调用人工号映射」。调用时，数桥按这个工号识别调用者。`,
       action: usable.value.length === 1 ? `使用 ${usable.value[0].name}` : '请选择身份服务', disabled: usable.value.length !== 1, run: useIdentity },
     { title: HELLO_STEPS[3], targets: ['access'], done: api.auth === 'EXTERNAL' && props.accessReady && !!person.value,
       text: '按工号查找自己，核对姓名后加入允许规则。其他人将无法调用这个接口。', action: '确认所选人员', disabled: !me.value, run: confirmMe },

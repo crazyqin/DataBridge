@@ -48,9 +48,8 @@ onMounted(async () => { await Promise.all([request<typeof options.value>('/admin
 
 <template>
   <div class="access-policy">
-    <el-form-item label="开启人员授权"><el-switch v-model="policy.enabled" :disabled="required" /><span class="field-help">{{ required ? '此类接口必须开启人员授权，只有命中允许规则的人员可以调用' : policy.enabled ? '未命中允许规则时拒绝调用' : '未开启：身份验证通过即可调用' }}</span></el-form-item>
+    <el-form-item label="开启人员授权"><el-switch v-model="policy.enabled" :disabled="required" /><span class="field-help">{{ required ? '此类接口必须开启人员授权，只有命中允许规则的人员可以调用' : policy.enabled ? '按调用人工号匹配人员目录，未命中允许规则时拒绝调用' : '未开启：身份验证通过即可调用' }}</span></el-form-item>
     <template v-if="policy.enabled">
-      <el-form-item v-if="fixedBinding === undefined" label="授权使用的工号映射" required data-check="staff-binding"><el-select v-model="policy.staffBinding" placeholder="选择身份服务返回的工号"><el-option v-for="binding in (bindings ?? []).filter(item => item.type === 'string')" :key="binding.name" :value="binding.name" :label="`${binding.name} ← ${binding.path}`" /></el-select></el-form-item>
       <p class="muted">每组内所有条件同时满足，组间任一满足。同一条件多选为任一命中；拒绝规则优先。人员必须存在于当前目录。</p>
       <section v-for="group in groups" :key="group.key" class="policy-group" :data-check="`${group.key}-rules`">
         <div class="section-heading"><h3>{{ group.label }}</h3><el-button v-if="!readonly" @click="policy[group.key].push(emptyRule())">添加规则</el-button></div>

@@ -1,3 +1,4 @@
+import { STAFF_PARAM_PREFIX } from './access.ts'
 import { createHash } from 'node:crypto'
 import { decrypt, encrypt, type Config } from './config.ts'
 import { now, transaction, type Db } from './db.ts'
@@ -182,7 +183,8 @@ export class Connections {
       const names = api.mode === 'REALTIME' ? parseSql(api.sql_text!).names
         : api.mode === 'XINGCHEN' && api.xingchen ? [(parse(decrypt(this.config.secretKey, api.xingchen)) as JsonObject).staffCodeBinding] : []
       const policy = JSON.parse(api.access_policy)
-      if (policy.enabled) names.push(policy.staffBinding)
+      // The caller's staff number mapping is used by authorization and to read directory fields.
+      if (policy.enabled || names.some(name => typeof name === 'string' && name.startsWith(STAFF_PARAM_PREFIX))) names.push(policy.staffBinding)
       for (const binding of previous.bindings.filter(binding => names.includes(binding.name))) {
         if (!next.bindings.some(item => item.name === binding.name && item.type === binding.type)) {
           throw conflict(`身份字段 ${binding.name} 正被 API 使用，不能删除或修改类型；请先调整关联 API`)

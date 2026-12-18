@@ -21,7 +21,7 @@ async function load() {
       request<Api[]>('/admin/apis').then(value => { apis.value = value }),
       request<ConnectionSummary[]>('/admin/connections').then(value => { connections.value = value }),
       request<Datasource[]>('/admin/datasources').then(value => { sources.value = value }),
-      request<{ items: typeof logs.value }>('/admin/logs?limit=8').then(value => { logs.value = value.items }),
+      request<{ items: typeof logs.value }>('/admin/logs?limit=8&origin=CALL').then(value => { logs.value = value.items }),
       request<LogStats>('/admin/logs/stats').then(value => { stats.value = value }).catch(() => { stats.value = undefined }),
     ])
   } finally { loading.value = false }

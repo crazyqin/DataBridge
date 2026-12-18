@@ -95,7 +95,7 @@ export class Monitor {
   latencies() {
     if (this.latency && Date.now() - this.latency.at < LATENCY_CACHE_MS) return this.latency.value
     const since = new Date(Date.now() - 86_400_000).toISOString()
-    const rows = this.db.prepare(`SELECT api_id AS apiId, mode, elapsed_ms AS ms, ok FROM request_log WHERE at >= ?`).all(since) as
+    const rows = this.db.prepare(`SELECT api_id AS apiId, mode, elapsed_ms AS ms, ok FROM request_log WHERE at >= ? AND test_by IS NULL`).all(since) as
       { apiId: number | null; mode: string | null; ms: number; ok: number }[]
     const byApi = new Map<number | null, { mode: string | null; times: number[]; failed: number }>()
     for (const row of rows) {

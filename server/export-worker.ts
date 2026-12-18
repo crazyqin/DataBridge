@@ -225,7 +225,7 @@ async function main() {
       }
     }
     await writeRows('analysis/requests.jsonl', requests())
-    const requestColumns = ['id', 'request_id', 'at', 'api_id', 'api_name_current', 'mode', 'method', 'path', 'status', 'elapsed_ms', 'row_count', 'ok', 'error', 'has_request_detail', 'has_auth_detail']
+    const requestColumns = ['id', 'request_id', 'at', 'api_id', 'api_name_current', 'mode', 'method', 'path', 'status', 'elapsed_ms', 'row_count', 'ok', 'error', 'test_by', 'has_request_detail', 'has_auth_detail']
     await writeRows('analysis/requests.csv', rows(db, `SELECT l.*, a.name AS api_name_current,
       EXISTS(SELECT 1 FROM request_detail_log d WHERE d.log_id = l.id) AS has_request_detail,
       EXISTS(SELECT 1 FROM request_auth_log e WHERE e.log_id = l.id) AS has_auth_detail

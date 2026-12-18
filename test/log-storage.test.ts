@@ -13,6 +13,7 @@ import { decodeDetail, DetailError, detailLength, encodeDetail, MAX_DETAIL_BYTES
 import { Logs, type LogEntry } from '../server/logs.ts'
 import { LogMaintenance, LogSettings } from '../server/retention.ts'
 import { Sources } from '../server/sources.ts'
+import { undoV25 } from './legacy.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
 
 const DAY = 86_400_000
@@ -195,7 +196,7 @@ test('calls of SQL APIs keep their statement for their own period, whatever the 
     }
     const current = f.settings.get()
     const saved = await f.call('/admin/log-settings', { method: 'PUT', body: JSON.stringify({ ...current, requestDays: 30, successDetailDays: 7,
-      failureDetailDays: 7, authDetailDays: 7, sqlDays: 365 }) })
+      failureDetailDays: 7, authDetailDays: 7, sqlDays: 365, confirmSqlShorten: true }) })
     assert.equal(saved.status, 200)
     assert.equal(saved.body.settings.sqlDays, 365)
     const preview = (await f.call('/admin/log-settings/preview')).body
@@ -220,6 +221,73 @@ test('calls of SQL APIs keep their statement for their own period, whatever the 
     const bounds = await f.call('/admin/log-settings', { method: 'PUT', body: JSON.stringify({ ...saved.body.settings, sqlDays: 3651 }) })
     assert.equal(bounds.status, 400)
   } finally { await f.close() }
+})
+
+test('SQL calls can be kept for good; shortening their retention needs a confirmation and says what goes', async () => {
+  const f = fixture()
+  try {
+    const now = Date.now()
+    const sqlCall = (at: number, testBy?: string): LogEntry => {
+      const call = entry(at, true, { name: '自助 SQL' })
+      return { ...call, mode: 'SQL', testBy, requestTrace: { ...call.requestTrace!, sql: { text: 'SELECT 1', staffNo: 'S000001' } as never } }
+    }
+    for (const days of [10, 400, 4000]) {
+      f.logs.write(sqlCall(now - days * DAY))
+      f.logs.write(sqlCall(now - days * DAY - 1000, 'admin'))
+      f.logs.write(entry(now - days * DAY, true))
+    }
+    const current = f.settings.get()
+    // For good: nothing of SQL calls goes, scheduled or manual, whatever the other periods are.
+    const forever = await f.call('/admin/log-settings', { method: 'PUT', body: JSON.stringify({ ...current, requestDays: 1, successDetailDays: 1,
+      failureDetailDays: 1, authDetailDays: 1, sqlDays: 0 }) })
+    assert.deepEqual([forever.status, forever.body.settings.sqlDays], [200, 0])
+    assert.equal((await f.call('/admin/log-settings/preview')).body.sqlRequests, 0)
+    await f.maintenance.cleanup('SCHEDULED')
+    assert.equal((await f.call('/admin/log-settings/cleanup', { method: 'POST' })).status, 202)
+    await f.maintenance.cleanup('SCHEDULED') // waits for the manual one
+    const kept = () => f.db.prepare("SELECT count(*) AS n FROM request_log l JOIN request_detail_log d ON d.log_id = l.id WHERE l.mode = 'SQL'").get()!.n
+    assert.equal(kept(), 6)
+    assert.equal(Number(f.db.prepare("SELECT count(*) AS n FROM request_log WHERE mode IS NOT 'SQL'").get()!.n), 0)
+    // Shortening: the page asks with the count it would remove, and the server needs the confirmation.
+    const settings = (await f.call('/admin/log-settings')).body.settings
+    assert.equal((await f.call('/admin/log-settings/preview?sqlDays=365')).body.sqlRequests, 4)
+    const refused = await f.call('/admin/log-settings', { method: 'PUT', body: JSON.stringify({ ...settings, sqlDays: 365 }) })
+    assert.deepEqual([refused.status, /请确认/.test(refused.body.message)], [400, true])
+    assert.equal((await f.call('/admin/log-settings', { method: 'PUT', body: JSON.stringify({ ...settings, sqlDays: 365, confirmSqlShorten: true }) })).status, 200)
+    // Lengthening, or keeping for good again, needs none.
+    const shorter = (await f.call('/admin/log-settings')).body.settings
+    assert.equal((await f.call('/admin/log-settings', { method: 'PUT', body: JSON.stringify({ ...shorter, sqlDays: 0 }) })).status, 200)
+    assert.equal((await f.call('/admin/log-settings', { method: 'PUT', body: JSON.stringify({ ...shorter, sqlDays: 3650, version: shorter.version + 1 }) })).status, 400)
+    await f.maintenance.cleanup('MANUAL')
+    assert.equal(kept(), 6)
+  } finally { await f.close() }
+})
+
+test('an installation upgraded from 2.4.1 keeps its SQL calls and settings, and starts keeping SQL calls for 3650 days', async () => {
+  const f = fixture({ LOG_RETENTION_DAYS: '30' })
+  const now = Date.now()
+  try {
+    const old = { ...entry(now - 20 * DAY, true), mode: 'SQL' }
+    f.logs.write(old)
+    f.logs.write(entry(now - 20 * DAY, true))
+    f.db.exec("UPDATE log_setting SET request_days = 45, success_detail_days = 10")
+    undoV25(f.db)
+    f.db.exec('PRAGMA user_version = 26')
+    f.db.close()
+    const db = openDb(f.config.dbFile)
+    try {
+      const settings = new LogSettings(db)
+      settings.ensure(f.config)
+      assert.deepEqual([settings.get().requestDays, settings.get().successDetailDays, settings.get().sqlDays], [45, 10, 3650])
+      const rows = db.prepare('SELECT mode, test_by AS testBy FROM request_log ORDER BY id').all()
+      assert.deepEqual(rows.map(row => [row.mode, row.testBy]), [['SQL', null], ['REALTIME', null]])
+      const maintenance = new LogMaintenance(db, settings)
+      await maintenance.cleanup('SCHEDULED')
+      // The SQL call keeps its statement past the 10 days other successful calls keep theirs.
+      assert.deepEqual(db.prepare('SELECT l.mode FROM request_log l JOIN request_detail_log d ON d.log_id = l.id').all().map(row => row.mode), ['SQL'])
+      await maintenance.close()
+    } finally { db.close() }
+  } finally { await f.close().catch(() => {}) }
 })
 
 test('details from before 2.4.0 are compressed in the background, can be paused and resumed, and read back the same', async () => {

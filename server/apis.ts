@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { Cron } from 'croner'
 import { Connections } from './connections.ts'
 import { Projects } from './projects.ts'
-import { Directory, STAFF_PARAM_PREFIX } from './directory.ts'
+import { Directory, LEGACY_STAFF_NO } from './directory.ts'
 import { Tenants } from './tenants.ts'
-import { validatePolicy, type AccessPolicy } from './access.ts'
+import { STAFF_PARAM_PREFIX, staffFieldsUsed, validatePolicy, type AccessDecision, type AccessPolicy } from './access.ts'
 import { decrypt, encrypt, type Config } from './config.ts'
 import { writePause } from './checkpoint.ts'
 import { now, transaction, type Db } from './db.ts'
@@ -328,19 +328,25 @@ export class Apis {
     if (values.auth === 'EXTERNAL' && values.params.some(param => param.name.startsWith(STAFF_PARAM_PREFIX))) {
       throw bad(`${STAFF_PARAM_PREFIX} 开头的参数由人员目录提供，不能声明为请求参数`)
     }
+    let staffFields: string[] = []
     if (values.datasourceId !== null) this.sources.get(tenantId, values.datasourceId)
     const accessPolicy = validatePolicy(input.accessPolicy)
     if (values.sql !== null) {
       const { names: used } = parseSql(values.sql)
       const declared = [...values.params, ...(mode === 'REALTIME' ? authBindings : [])].map(param => param.name)
-      // Fields of the caller's directory record, found by staff authorization.
+      // Fields of the caller's directory record, found by the staff number the identity service returns.
       const staff = used.filter(name => name.startsWith(STAFF_PARAM_PREFIX) && !declared.includes(name))
       if (staff.length && mode === 'REALTIME') {
-        if (values.auth !== 'EXTERNAL' || !accessPolicy.enabled) throw bad(`人员目录参数 :${staff[0]} 需要使用外部身份验证并开启人员授权，以便按工号找到调用人`)
-        const available = this.directory.parameters(tenantId).map(param => param.name)
-        const missing = staff.find(name => !available.includes(name))
-        if (missing) throw bad(available.length ? `人员目录没有参数 :${missing}，请先在「人员目录 → 同步配置」中添加扩展字段` : '请先配置人员目录，再使用人员目录参数')
+        if (values.auth !== 'EXTERNAL') throw bad(`人员目录参数 :${staff[0]} 需要外部身份验证：按身份服务返回的工号在人员目录中找到调用人`)
+        if (staff.includes(STAFF_PARAM_PREFIX + LEGACY_STAFF_NO)) {
+          throw bad(`工号请直接使用身份服务提供的参数（如 :${accessPolicy.staffBinding || '_auth_staff_code'}），人员目录不再提供 :${STAFF_PARAM_PREFIX}${LEGACY_STAFF_NO}`)
+        }
+        const { directory, parameters } = this.directory.parameters(tenantId)
+        if (!directory.configured) throw bad('请先配置人员目录，再使用人员目录参数')
+        const missing = staff.find(name => !parameters.some(param => param.name === name))
+        if (missing) throw bad(`人员目录没有参数 :${missing}，请先在「人员目录 → 同步配置」中添加扩展字段`)
         declared.push(...staff)
+        staffFields = staff
       }
       const undeclared = used.find(name => !declared.includes(name))
       if (undeclared) throw bad(mode === 'SNAPSHOT' ? '定时同步的 SQL 不能包含参数' : `SQL 使用了未定义的参数 :${undeclared}`)
@@ -368,8 +374,12 @@ export class Apis {
     }
     if (values.auth !== 'EXTERNAL' && accessPolicy.enabled) throw bad('人员授权仅适用于外部身份验证')
     if (statements && !accessPolicy.enabled) throw bad('自助 SQL 接口必须开启人员授权，指定哪些人可以调用')
+    // The caller's staff number mapping is kept with the policy; it is needed for authorization and directory fields.
+    const staffBound = authBindings.some(binding => binding.name === accessPolicy.staffBinding && binding.type === 'string')
+    if (staffFields.length && !staffBound) throw bad('使用人员目录参数需要选择调用人工号映射（身份服务返回的 string 类型工号）')
+    if (!accessPolicy.enabled && !staffFields.length && !staffBound) accessPolicy.staffBinding = ''
     if (accessPolicy.enabled) {
-      if (!authBindings.some(binding => binding.name === accessPolicy.staffBinding && binding.type === 'string')) throw bad('人员授权必须选择 string 类型的工号映射')
+      if (!staffBound) throw bad('人员授权必须选择 string 类型的调用人工号映射')
       if (xingchen && xingchen.staffCodeBinding !== accessPolicy.staffBinding) throw bad('星辰转发与人员授权必须使用同一个工号映射')
       if (values.enabled && !this.directory.effectiveVersion(tenantId)) throw bad('请先成功同步人员目录，再启用人员授权接口')
     }
@@ -969,12 +979,26 @@ export class Apis {
     this.db.prepare('UPDATE api_row SET sort = NULL WHERE api_id = ? AND generation = ?').run(id, this.store.generation(id))
   }
 
+  /**
+   * The step after identity verification, the same for calls and the editor's tests: staff authorization, and for
+   * realtime SQL that uses :_staff_ parameters, the caller's directory fields added to the identity, both from one
+   * lookup of the caller in the tenant's directory. Returns the identity the query uses.
+   */
+  caller(api: Pick<Api, 'tenantId' | 'mode' | 'auth' | 'sql' | 'params' | 'accessPolicy'>, identity: QueryIdentity | undefined, version: number | null,
+         diagnostic?: (decision: AccessDecision) => void): QueryIdentity | undefined {
+    if (api.auth !== 'EXTERNAL') return identity
+    const fields = api.mode === 'REALTIME' ? staffFieldsUsed(parseSql(api.sql!).names, api.params) : []
+    const values = this.directory.authorize(api.tenantId, api.accessPolicy, identity, version, diagnostic, fields)
+    return fields.length ? { ...identity, ...Object.fromEntries(fields.map(field => [STAFF_PARAM_PREFIX + field, values[field]])) } : identity
+  }
+
   /** A shared identity service can expose many fields; each API requires only what it uses. */
   identityConfig(api: Pick<Api, 'mode' | 'sql' | 'xingchen' | 'externalAuth'> & { accessPolicy?: AccessPolicy }): ExternalAuthConfig | null {
     if (!api.externalAuth) return null
     const names = api.mode === 'REALTIME' ? parseSql(api.sql!).names
       : api.mode === 'XINGCHEN' ? [api.xingchen?.staffCodeBinding] : []
-    if (api.accessPolicy?.enabled) names.push(api.accessPolicy.staffBinding)
+    // The staff number is needed to find the caller in the directory, even when the SQL itself does not use it.
+    if (api.accessPolicy?.enabled || names.some(name => name?.startsWith(STAFF_PARAM_PREFIX))) names.push(api.accessPolicy?.staffBinding)
     return { ...api.externalAuth, bindings: api.externalAuth.bindings.filter(binding => names.includes(binding.name)) }
   }
 
@@ -1007,8 +1031,7 @@ export class Apis {
   }
 
   /** Runs the API's SQL with request parameters; used by open calls and by the editor's test button. */
-  async realtime(api: Pick<Api, 'tenantId' | 'auth' | 'externalAuth' | 'accessPolicy' | 'datasourceId' | 'sql' | 'params' | 'timeoutSeconds' | 'maxRows'>
-                   & Partial<Pick<Api, 'id' | 'version' | 'coalesce'>>,
+  async realtime(api: Pick<Api, 'auth' | 'externalAuth' | 'datasourceId' | 'sql' | 'params' | 'timeoutSeconds' | 'maxRows'> & Partial<Pick<Api, 'id' | 'tenantId' | 'version' | 'coalesce'>>,
                  input: JsonObject, options: { truncate?: boolean; identity?: QueryIdentity; call?: CallOptions } = {}): Promise<Row[]> {
     const call = options.call ?? {}
     const { sql, values, pool, source } = this.realtimeStatement(api, input, options.identity)
@@ -1036,28 +1059,26 @@ export class Apis {
     return this.flights.run(api.id, key, call.requestId, api.coalesce === true, ((api.timeoutSeconds ?? 10) + 5) * 1000, run, call.joined, call.signal)
   }
 
-  private realtimeStatement(api: Pick<Api, 'tenantId' | 'auth' | 'externalAuth' | 'accessPolicy' | 'datasourceId' | 'sql' | 'params'>, input: JsonObject,
-                            identity?: QueryIdentity) {
+  private realtimeStatement(api: Pick<Api, 'auth' | 'externalAuth' | 'datasourceId' | 'sql' | 'params'>, input: JsonObject, identity?: QueryIdentity) {
     const authBindings = api.auth === 'EXTERNAL' ? api.externalAuth?.bindings ?? [] : []
     if (api.auth === 'EXTERNAL') {
       if (!identity) throw forbidden('缺少已验证的身份')
       if (Object.keys(input).some(name => name.startsWith(AUTH_PARAM_PREFIX))) throw bad('身份参数由外部验证提供，不能通过请求传入')
+      if (Object.keys(input).some(name => name.startsWith(STAFF_PARAM_PREFIX))) throw bad('人员目录参数由人员目录提供，不能通过请求传入')
     }
     const unknown = Object.keys(input).find(key => !api.params.some(param => param.name === key))
     if (unknown) throw bad(`未定义的参数 ${unknown}`)
     const parsed = parseSql(api.sql!)
     const staffParam = (name: string) => api.auth === 'EXTERNAL' && name.startsWith(STAFF_PARAM_PREFIX) && !api.params.some(param => param.name === name)
-    // The caller's directory record; an empty field is passed as null, which matches nothing in a comparison.
-    const staff = parsed.names.some(staffParam) ? this.directory.staffValues(api.tenantId, api.accessPolicy, identity) : {}
     const values = parsed.names.map(name => {
       if (authBindings.some(binding => binding.name === name)) {
         if (!identity || !Object.hasOwn(identity, name) || identity[name] === null) throw forbidden('缺少必要身份参数')
         return toPg(identity[name])
       }
+      // Added by caller(); an empty field is passed as null, which matches nothing in a comparison.
       if (staffParam(name)) {
-        const field = name.slice(STAFF_PARAM_PREFIX.length)
-        if (!Object.hasOwn(staff, field)) throw new HttpError(503, `人员目录中还没有字段 ${field}，请同步人员目录后再试`)
-        return staff[field]
+        if (!identity || !Object.hasOwn(identity, name)) throw new HttpError(503, `缺少人员目录参数 :${name}`)
+        return identity[name] as string | null
       }
       const param = api.params.find(p => p.name === name)!
       const value = convertOptional(own(input, name), param)

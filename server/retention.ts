@@ -19,9 +19,9 @@ export interface LogSettingValues {
   syncDays: number
   auditDays: number
   /**
-   * Calls of SQL APIs with their request details (the statement, who ran it and how it ended), an audit record of
-   * what was read; requestDays and the detail periods do not apply to them. Identity verification details of these
-   * calls still go after authDetailDays.
+   * Calls of SQL APIs, and tests of them in the editor, with their request details (the statement, who ran it and how
+   * it ended): an audit record of what was read; requestDays and the detail periods do not apply to them. 0 keeps
+   * them for good. Identity verification details of these calls still go after authDetailDays.
    */
   sqlDays: number
 }
@@ -35,13 +35,15 @@ const DAY = 86_400_000
 /** Calls of SQL APIs are an audit record; kept for ten years unless a platform administrator chooses otherwise. */
 const SQL_DAYS = 3650
 const cutoff = (days: number) => new Date(Date.now() - days * DAY).toISOString()
+/** Whether a retention of next days (0: for good) keeps less than one of current days. */
+const shorter = (next: number, current: number) => next !== 0 && (current === 0 || next < current)
 
 /**
  * Retention settings of call logs, call details, sync history and operation records, changed by platform
  * administrators. On first start they are filled in from LOG_RETENTION_DAYS and AUDIT_RETENTION_DAYS: an upgraded
  * installation keeps every kind of record as long as before, so nothing is removed earlier than it used to be; a new
  * one keeps details of successful calls and identity verification for 7 days. Calls of SQL APIs are kept for 3650 days
- * unless changed.
+ * unless changed, or for good.
  */
 export class LogSettings {
   private readonly db: Db
@@ -68,6 +70,10 @@ export class LogSettings {
       version: row.version, updatedAt: row.updated_at }
   }
 
+  /**
+   * Saves the settings. Shortening how long SQL calls are kept (or ending keeping them for good) removes audit
+   * records at the next cleanup, so it needs confirmSqlShorten: true, which the page sends after asking.
+   */
   save(input: JsonObject) {
     const days = (key: string, label: string) => integer(input, key, label, 1, 3650)
     const values: LogSettingValues = {
@@ -77,11 +83,14 @@ export class LogSettings {
       authDetailDays: days('authDetailDays', '身份验证详情保留天数'),
       syncDays: days('syncDays', '同步历史保留天数'),
       auditDays: days('auditDays', '操作审计日志保留天数'),
-      sqlDays: days('sqlDays', '自助 SQL 调用记录保留天数'),
+      sqlDays: integer(input, 'sqlDays', '自助 SQL 审计记录保留天数（0 为永久保留）', 0, 3650),
     }
     // Details belong to a call; they go with it at the latest.
     if (Math.max(values.successDetailDays, values.failureDetailDays, values.authDetailDays) > values.requestDays) {
       throw bad('详情的保留天数不能超过调用基础日志的保留天数')
+    }
+    if (shorter(values.sqlDays, this.get().sqlDays) && input.confirmSqlShorten !== true) {
+      throw bad('缩短自助 SQL 审计记录的保留期限后，超出期限的记录会在下一次清理时删除且无法恢复，请确认后再保存')
     }
     const version = integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
     const changed = this.db.prepare(`UPDATE log_setting SET request_days = ?, success_detail_days = ?, failure_detail_days = ?, auth_detail_days = ?,
@@ -99,7 +108,7 @@ export interface CleanupCounts {
 }
 const noCounts = (): CleanupCounts => ({ requests: 0, successDetails: 0, failureDetails: 0, authDetails: 0, syncs: 0, audits: 0, sqlRequests: 0 })
 
-/** Calls of SQL APIs, kept for sqlDays (see LogSettingValues); with l the request_log row. */
+/** Calls of SQL APIs and tests of them, kept for sqlDays (see LogSettingValues); with l the request_log row. */
 const SQL_CALL = "l.mode IS 'SQL'"
 
 export interface CleanupState {
@@ -149,10 +158,11 @@ export class LogMaintenance {
   // ---- cleanup ----
 
   /** How many records a cleanup would remove now; counted through the time indexes, not by reading details. */
-  preview(): CleanupCounts {
-    const values = this.settings.get()
+  preview(overrides: Partial<LogSettingValues> = {}): CleanupCounts {
+    const values = { ...this.settings.get(), ...overrides }
     const count = (sql: string, ...args: (string | number)[]) => Number((this.db.prepare(sql).get(...args) as { n: number }).n)
-    const requestCutoff = cutoff(values.requestDays), sqlCutoff = cutoff(values.sqlDays)
+    // Kept for good: a cutoff before any record.
+    const requestCutoff = cutoff(values.requestDays), sqlCutoff = values.sqlDays === 0 ? '' : cutoff(values.sqlDays)
     // Details go only from calls that stay: other calls up to requestCutoff, those of SQL APIs up to sqlCutoff.
     const details = (table: string, flag: string, clause: string, days: number) => count(`SELECT count(*) AS n FROM request_log l
       WHERE l.at < ?1 AND l.at >= CASE WHEN ${SQL_CALL} THEN ?2 ELSE ?3 END ${clause} AND l.${flag} = 0
@@ -214,8 +224,8 @@ export class LogMaintenance {
     }
     stage('调用基础日志')
     await removeCalls(false, cutoff(values.requestDays))
-    stage('自助 SQL 调用记录')
-    await removeCalls(true, cutoff(values.sqlDays))
+    stage('自助 SQL 审计记录')
+    if (values.sqlDays !== 0) await removeCalls(true, cutoff(values.sqlDays))
     if (this.stopped) return
     // Details of the remaining calls, in call order up to the most recent cutoff.
     stage('调用详情')

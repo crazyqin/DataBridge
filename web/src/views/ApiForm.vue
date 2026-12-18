@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
 import { computed, defineAsyncComponent, h, nextTick, onMounted, ref, watch } from 'vue'
-import { confirm, defaultAccessPolicy, STAFF_PARAM_PREFIX, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, display, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure, testCredentialKey } from '../api'
+import { confirm, defaultAccessPolicy, STAFF_PARAM_PREFIX, type DirectoryParameters, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, display, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure, testCredentialKey } from '../api'
 import XingchenForm from './XingchenForm.vue'
 import FieldTable from './FieldTable.vue'
 import ConnectionEditor from './ConnectionEditor.vue'
@@ -20,7 +20,7 @@ import HelloTour from './HelloTour.vue'
 import { tour } from '../tour'
 import { onlyPerson, testSignature } from '../tour-logic.ts'
 import type { Project, AccessDecision } from '../api'
-import { accessProblem as accessProblemOf, type Blocker } from '../access-check.ts'
+import { accessProblem as accessProblemOf, preferredStaffBinding, type Blocker } from '../access-check.ts'
 const authorization = ref<AccessDecision>()
 
 // tutorial: the form of the Hello product tour, which ends by showing how to call the API from an agent.
@@ -44,7 +44,9 @@ const blank: Api = {
 
 // Deep copy through JSON: the prop is a reactive proxy, which structuredClone rejects.
 const clone = (api: Api): Api => JSON.parse(JSON.stringify(api))
-const editable = (api: Api): Api => clone({ ...api, cronTimezone: api.cronTimezone || blank.cronTimezone, xingchen: api.xingchen ?? defaultXingchen() })
+// A Xingchen API's staff number mapping is shown as the caller's; before 2.5.0 it was kept with the forwarding only.
+const editable = (api: Api): Api => clone({ ...api, cronTimezone: api.cronTimezone || blank.cronTimezone, xingchen: api.xingchen ?? defaultXingchen(),
+  accessPolicy: { ...api.accessPolicy, staffBinding: api.accessPolicy.staffBinding || (api.mode === 'XINGCHEN' && api.xingchen?.staffCodeBinding) || '' } })
 
 const saved = ref<Api | null>(props.api)
 const form = ref<Api>(editable({ ...blank, ...props.api }))
@@ -97,13 +99,16 @@ async function connectionSaved(connection: { id: number; kind: ConnectionKind })
   if (connection.kind === 'EXTERNAL_AUTH') form.value.authConnectionId = connection.id
   else form.value.xingchenConnectionId = connection.id
 }
+// The caller's staff number mapping: kept while the identity service has it, else preselected only when it is clearly
+// the staff number (see preferredStaffBinding), for the user to choose otherwise.
+const staffBindings = computed(() => selectedAuth.value?.bindings.filter(binding => binding.type === 'string') ?? [])
+watch(() => form.value.accessPolicy.staffBinding, value => { if (forwarding.value && form.value.xingchen) form.value.xingchen.staffCodeBinding = value })
+// A saved API keeps what it has until another identity service is chosen.
 watch(selectedAuth, connection => {
-  if (!form.value.accessPolicy.staffBinding && connection) form.value.accessPolicy.staffBinding = connection.bindings.find(b => b.type === 'string')?.name ?? ''
-  const app = form.value.xingchen
-  if (app && connection && !connection.bindings.some(binding => binding.name === app.staffCodeBinding && binding.type === 'string')) {
-    app.staffCodeBinding = connection.bindings.find(binding => binding.type === 'string')?.name ?? ''
-  }
-})
+  const policy = form.value.accessPolicy
+  if (!connection || saved.value?.id && saved.value.authConnectionId === connection.id) return
+  if (!staffBindings.value.some(binding => binding.name === policy.staffBinding)) policy.staffBinding = preferredStaffBinding(connection.bindings)
+}, { immediate: true })
 const result = ref<{ elapsedMs: number; count?: number; rows?: unknown[]; response?: unknown; externalAuthTrace?: AuthTrace; authorization?: AccessDecision
   columns?: { name: string; type: string }[]; rowsJson?: string; truncated?: boolean; truncatedBy?: 'rows' | 'bytes' | null; queuedMs?: number }>()
 const sqlFailure = ref<SqlFailure>()
@@ -121,15 +126,22 @@ const statements = computed(() => form.value.mode === 'SQL')
 const autoParams = new Set<string>()
 const identityParams = computed(() => form.value.auth === 'EXTERNAL' ? selectedAuth.value?.bindings.map(binding => binding.name) ?? [] : [])
 const sqlNames = computed(() => form.value.mode === 'REALTIME' ? sqlParams(form.value.sql ?? '') : [])
-// Fields of the caller's directory record, for realtime SQL of APIs with staff authorization.
-const directoryParams = ref<{ name: string; column: string | null }[]>([])
-const staffParams = computed(() => form.value.mode === 'REALTIME' && form.value.auth === 'EXTERNAL' && form.value.accessPolicy.enabled ? directoryParams.value : [])
+// The staff directory the tenant's access is decided by, and the fields of the caller's record realtime SQL can use
+// (with external identity verification, whether or not staff authorization is on).
+const directory = ref<DirectoryParameters>()
+const staffParams = computed(() => form.value.mode === 'REALTIME' && form.value.auth === 'EXTERNAL' ? directory.value?.parameters ?? [] : [])
+const usesDirectory = computed(() => sqlNames.value.some(name => name.startsWith(STAFF_PARAM_PREFIX) && !form.value.params.some(param => param.name === name)))
+const directoryText = computed(() => {
+  const info = directory.value?.directory
+  if (!info) return ''
+  const source = info.source === 'OWN' ? '本租户目录' : `「${info.name}」共享的目录`
+  return !info.configured ? `${source}（尚未配置）` : !info.snapshotVersion ? `${source}（尚未同步）` : `${source} · ${info.count} 人 · 版本 ${info.snapshotVersion}`
+})
 let directoryLoaded = false
-watch(() => form.value.mode === 'REALTIME' && form.value.auth === 'EXTERNAL', needed => {
+watch(() => form.value.auth === 'EXTERNAL', needed => {
   if (!needed || directoryLoaded) return
   directoryLoaded = true
-  request<{ name: string; column: string | null }[]>('/admin/directory/parameters', { silent: true })
-    .then(value => { directoryParams.value = value }, () => { directoryLoaded = false })
+  request<DirectoryParameters>('/admin/directory/parameters', { silent: true }).then(value => { directory.value = value }, () => { directoryLoaded = false })
 }, { immediate: true })
 const unusedParams = computed(() => form.value.mode === 'REALTIME' ? form.value.params.map(param => param.name).filter(name => name && !sqlNames.value.includes(name)) : [])
 function syncParams() {
@@ -211,7 +223,8 @@ function payload(): Api {
     accessPolicy: api.auth === 'EXTERNAL' ? api.accessPolicy : defaultAccessPolicy(false),
     authConnectionId: api.auth === 'EXTERNAL' ? api.authConnectionId : null,
     xingchenConnectionId: forwarding.value ? api.xingchenConnectionId : null,
-    xingchen: forwarding.value && api.xingchen ? { ...api.xingchen, baseUrl: '' } : null,
+    // Xingchen forwards the caller's staff number: the mapping chosen in 「谁可以调用」.
+    xingchen: forwarding.value && api.xingchen ? { ...api.xingchen, staffCodeBinding: api.accessPolicy.staffBinding, baseUrl: '' } : null,
     userAgents: split(lists.value.userAgents, /\n/),
     keyFields: api.mode === 'SNAPSHOT' ? split(lists.value.keyFields, /[,，]/) : [],
     filters: parameterized.value || statements.value ? [] : split(lists.value.filters, /[,，]/),
@@ -349,7 +362,7 @@ async function runTest() {
 // ---- who may call, and what a test needs ----
 
 function accessProblem(): Blocker | null {
-  return accessProblemOf(form.value, selectedAuth.value?.bindings, forwarding.value ? form.value.xingchen?.staffCodeBinding ?? '' : undefined)
+  return accessProblemOf(form.value, selectedAuth.value?.bindings, forwarding.value ? 'forwarding' : usesDirectory.value ? 'directory' : undefined)
 }
 const accessComplete = computed(() => accessProblem() === null)
 // Open for a new API and while something is missing; an API that is ready opens with them folded away.
@@ -481,8 +494,15 @@ onMounted(async () => {
         </div>
         <div v-if="selectedAuth" class="field-help">调用者通过 {{ selectedAuth.inputHeader }} 提供凭证 · 可使用 {{ selectedAuth.bindings.length }} 个身份字段</div>
       </el-form-item>
+      <el-form-item v-if="form.auth === 'EXTERNAL' && selectedAuth" label="调用人工号映射" :required="form.accessPolicy.enabled || forwarding || usesDirectory" data-check="staff-binding">
+        <el-select v-model="form.accessPolicy.staffBinding" placeholder="选择身份服务返回的工号字段">
+          <el-option v-for="binding in staffBindings" :key="binding.name" :value="binding.name" :label="`${binding.name} ← ${binding.path}`" />
+        </el-select>
+        <div class="field-help">按这个工号在人员目录中找到调用人，用于人员授权和 :_staff_ 参数{{ forwarding ? '，并加密转发给星辰' : '' }}</div>
+      </el-form-item>
+      <div v-if="form.auth === 'EXTERNAL' && directoryText" class="info-strip directory-strip"><span>人员目录：{{ directoryText }}</span></div>
       </div>
-      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" data-tour="access" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :fixed-binding="forwarding ? form.xingchen?.staffCodeBinding : undefined" :required="statements" :readonly="readOnly" />
+      <AccessPolicyForm v-if="form.auth === 'EXTERNAL'" data-tour="access" v-model="form.accessPolicy" :bindings="selectedAuth?.bindings" :required="statements" :readonly="readOnly" />
       <el-alert v-if="form.auth === 'API_KEY'" title="保存后在「调用密钥」中为 Key 授权此接口，调用方在 X-API-Key 请求头中携带 Key。" type="info" :closable="false" />
       <el-alert v-if="form.auth === 'PUBLIC'" title="启用后，任何能访问此地址的调用方都可以获取数据。" type="warning" :closable="false" />
       </div>
@@ -501,15 +521,25 @@ onMounted(async () => {
         <el-form-item label="数据源" required data-check="datasource" data-tour="datasource"><el-select v-model="form.datasourceId" placeholder="选择 PostgreSQL 数据源" style="width: 100%"><el-option v-for="source in sources" :key="source.id" :label="source.enabled ? source.name : `${source.name}（已停用）`" :value="source.id" /></el-select><div v-if="!sources.length" class="field-help">还没有数据源，请先在「连接 → 数据库」中添加。</div></el-form-item>
         <el-form-item label="SELECT SQL" required data-check="sql" data-tour="sql">
           <SqlEditor ref="sqlEditor" v-model="form.sql" :readonly="readOnly" run-label="执行测试" :placeholder="form.mode === 'REALTIME' ? 'SELECT id, name FROM customer WHERE id = :id' : 'SELECT id, name FROM product ORDER BY id'" @blur="syncParams" @run="test" />
-          <div v-if="form.mode === 'REALTIME' && !readOnly && (form.params.some(param => param.name) || identityParams.length || staffParams.length)" class="param-chips">
-            <span class="muted">插入参数</span>
-            <el-button v-for="param in form.params.filter(param => param.name)" :key="param.name" size="small" @click="insertParam(param.name)">:{{ param.name }}</el-button>
-            <el-tooltip v-for="name in identityParams" :key="name" content="身份参数：由身份服务提供，调用者不能覆盖" placement="top">
-              <el-button size="small" type="primary" plain @click="insertParam(name)">:{{ name }}</el-button>
-            </el-tooltip>
-            <el-tooltip v-for="param in staffParams" :key="param.name" :content="`人员目录参数：调用人在人员目录中的${param.column ? `「${param.column}」列` : '字段'}，文本类型，空值为 NULL；与数字列比较时请转换类型，如 :${param.name}::int`" placement="top">
-              <el-button size="small" type="success" plain @click="insertParam(param.name)">:{{ param.name }}</el-button>
-            </el-tooltip>
+          <div v-if="form.mode === 'REALTIME' && !readOnly && (form.params.some(param => param.name) || identityParams.length || staffParams.length)" class="param-groups">
+            <div v-if="form.params.some(param => param.name)" class="param-chips">
+              <span class="muted">请求参数</span>
+              <el-button v-for="param in form.params.filter(param => param.name)" :key="param.name" size="small" @click="insertParam(param.name)">:{{ param.name }}</el-button>
+            </div>
+            <div v-if="identityParams.length" class="param-chips">
+              <span class="muted">身份验证参数</span>
+              <el-tooltip v-for="name in identityParams" :key="name" content="由身份服务提供，调用方不能传入或覆盖" placement="top">
+                <el-button size="small" type="primary" plain @click="insertParam(name)">:{{ name }}</el-button>
+              </el-tooltip>
+            </div>
+            <div v-if="staffParams.length" class="param-chips">
+              <span class="muted">人员目录参数</span>
+              <el-tooltip v-for="param in staffParams" :key="param.name" placement="top"
+                          :content="`${param.label} · 来自${directory?.directory.source === 'OWN' ? '本租户' : '共享的'}人员目录${param.column ? `「${param.column}」列` : ''} · 文本类型，空值为 NULL`">
+                <el-button size="small" type="success" plain @click="insertParam(param.name)">{{ param.label }}&nbsp;<span class="chip-name">:{{ param.name }}</span></el-button>
+              </el-tooltip>
+            </div>
+            <p v-if="staffParams.length" class="field-help">按工号匹配调用人，无需开启人员授权。权限字段可能为空（NULL），请写成 <code>WHERE area_id = :_staff_post_area_id::numeric</code>，不要用 <code>IS NULL OR</code> 放开全部数据。</p>
           </div>
         </el-form-item>
       </template>

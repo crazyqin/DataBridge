@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { formatBytes, formatTime, request } from '../api'
+import { confirm, formatBytes, formatTime, request } from '../api'
 import UiIcon from '../components/UiIcon.vue'
 
 interface Settings {
@@ -23,20 +23,27 @@ const saving = ref(false)
 const busy = ref('')
 let timer = 0
 
-const fields: { key: keyof Omit<Settings, 'version' | 'updatedAt'>; label: string; help: string }[] = [
+const fields: { key: keyof Omit<Settings, 'version' | 'updatedAt' | 'sqlDays'>; label: string; help: string }[] = [
   { key: 'requestDays', label: '调用基础日志', help: '时间、接口、结果、耗时、行数和错误摘要；删除后调用日志和统计中不再出现。' },
   { key: 'successDetailDays', label: '成功调用的请求及响应详情', help: '参数、Header、响应预览和各阶段耗时。超过期限只删除详情，调用记录保留。' },
   { key: 'failureDetailDays', label: '失败调用的请求及响应详情', help: '排查问题时最常用，建议比成功调用保留更久。' },
   { key: 'authDetailDays', label: '身份验证详情', help: '每次调用访问身份服务的请求和响应（已脱敏）。' },
   { key: 'syncDays', label: '同步历史', help: '定时同步和人员目录同步的记录；等待处理的人员目录候选不会删除。' },
   { key: 'auditDays', label: '操作审计日志', help: '登录、配置修改、导出和清理等操作记录。' },
-  { key: 'sqlDays', label: '自助 SQL 调用记录', help: '自助 SQL 接口的每次调用及其请求详情（完整 SQL、调用人工号、执行结果），用于审计，不受上面调用日志和详情期限的影响。默认 3650 天。' },
 ]
+/** sqlDays 0 keeps SQL calls for good. */
+const forever = computed({
+  get: () => form.value?.sqlDays === 0,
+  set: (value: boolean) => { if (form.value) form.value.sqlDays = value ? 0 : state.value?.settings.sqlDays || 3650 },
+})
+/** Whether a retention of next days (0: for good) keeps less than one of current days, as the server decides. */
+const shorter = (next: number, current: number) => next !== 0 && (current === 0 || next < current)
 const labels: Record<keyof Counts, string> = { requests: '调用基础日志', successDetails: '成功调用详情', failureDetails: '失败调用详情',
-  authDetails: '身份验证详情', syncs: '同步历史', audits: '操作审计日志', sqlRequests: '自助 SQL 调用记录' }
+  authDetails: '身份验证详情', syncs: '同步历史', audits: '操作审计日志', sqlRequests: '自助 SQL 审计记录' }
 const statusLabels: Record<Compression['status'], string> = { IDLE: '未开始', RUNNING: '进行中', PAUSED: '已暂停', DONE: '已完成', FAILED: '失败' }
 
-const changed = computed(() => !!state.value && !!form.value && fields.some(field => form.value![field.key] !== state.value!.settings[field.key]))
+const changed = computed(() => !!state.value && !!form.value && ([...fields.map(field => field.key), 'sqlDays'] as const)
+  .some(key => form.value![key] !== state.value!.settings[key]))
 const saved = computed(() => {
   const job = state.value?.compression
   return job && job.bytesBefore ? Math.round((1 - job.bytesAfter / job.bytesBefore) * 100) : null
@@ -55,9 +62,18 @@ async function load(quiet = false) {
 
 async function save() {
   if (!form.value) return
+  // Shortening the audit retention of SQL calls removes records for good: say how many, and ask.
+  let confirmSqlShorten = false
+  if (state.value && shorter(form.value.sqlDays, state.value.settings.sqlDays)) {
+    const counts = await request<Counts>(`/admin/log-settings/preview?sqlDays=${form.value.sqlDays}`)
+    const from = state.value.settings.sqlDays === 0 ? '永久保留' : `${state.value.settings.sqlDays} 天`
+    if (!await confirm(`自助 SQL 审计记录的保留期限将从${from}缩短为 ${form.value.sqlDays} 天。下一次清理（每小时一次）会删除超出期限的 ${counts.sqlRequests} 条记录及其完整 SQL，删除后无法恢复。`,
+      '缩短审计记录保留期限')) return
+    confirmSqlShorten = true
+  }
   saving.value = true
   try {
-    state.value = await request<State>('/admin/log-settings', { method: 'PUT', body: form.value })
+    state.value = await request<State>('/admin/log-settings', { method: 'PUT', body: { ...form.value, confirmSqlShorten } })
     form.value = { ...state.value.settings }
     ElMessage.success('已保存，下一次清理（每小时一次）起生效')
   } finally { saving.value = false }
@@ -105,7 +121,11 @@ onBeforeUnmount(() => clearTimeout(timer))
           <div class="field-help">{{ field.help }}</div>
         </el-form-item>
       </div>
-      <p class="muted">详情的保留期限不能超过调用基础日志；自助 SQL 调用记录单独计算，连同详情一起保留到期限为止（身份验证详情仍按上面的期限）。超过期限的详情删除后，调用日志中显示「详情已超过保留期限」，与未记录或无权限查看区分。
+      <el-form-item label="自助 SQL 审计记录" class="audit-retention">
+        <div class="audit-controls"><el-switch v-model="forever" active-text="永久保留" /><el-input-number v-if="!forever" v-model="form.sqlDays" :min="1" :max="3650" /></div>
+        <div class="field-help">自助 SQL 接口的正式调用和管理页面测试：完整 SQL、调用人工号、操作账号、执行结果和错误，不含查询结果。单独计算，不受上面期限影响（身份验证详情除外）；永久保留时任何清理都不会删除。默认 3650 天。</div>
+      </el-form-item>
+      <p class="muted">详情的保留期限不能超过调用基础日志。超过期限的详情删除后，调用日志中显示「详情已超过保留期限」，与未记录或无权限查看区分。
         <template v-if="state.settings.updatedAt">上次修改：{{ formatTime(state.settings.updatedAt) }}</template></p>
       <el-button type="primary" :loading="saving" :disabled="!changed" @click="save">保存</el-button>
       <el-button v-if="changed" @click="form = { ...state.settings }">撤销修改</el-button>
@@ -155,6 +175,7 @@ onBeforeUnmount(() => clearTimeout(timer))
 </template>
 
 <style scoped>
+.audit-controls { display: flex; align-items: center; gap: 16px; }
 .section { margin-top: 16px; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 </style>

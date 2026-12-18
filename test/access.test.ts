@@ -57,7 +57,7 @@ test('directory normalization retains hierarchy gaps and leading zeros; merges e
   // Every mapped column is also kept by position under its parameter name, posts too, for realtime SQL.
   const [kept] = normalizeStaff([{ ...rows[0], p1: null, p2: '营业员', area: ' 0301 ' }], { ...mapping, extras: [{ name: 'post_area_id', column: 'area' }] })
   assert.deepEqual(kept.posts, ['营业员'])
-  assert.deepEqual(kept.fields, { no: '0001', name: '测试甲', department_1: '甲公司', department_2: '运营部', department_3: null, department_4: '服务组',
+  assert.deepEqual(kept.fields, { name: '测试甲', department_1: '甲公司', department_2: '运营部', department_3: null, department_4: '服务组',
     employment_unified: '合同制', employment_local: '主业', post_1: null, post_2: '营业员', post_area_id: '0301' })
   assert.throws(() => normalizeStaff(rows, { ...mapping, extras: [{ name: 'post_area_id', column: 'area' }] }), /缺少映射列 area/)
 })
@@ -181,77 +181,187 @@ test('a controlled API can be enabled only once the staff directory exists', asy
   } finally { await f.close() }
 })
 
-test('realtime SQL reads fields of the caller\'s directory record as :_staff_ parameters', { skip: !process.env.TEST_PG_URL }, async t => {
+/** A directory query over fixed rows: code, name, d1–d4, e1, e2, p1, p2 and the extra column area. */
+const people2 = (...rows: string[]) => `SELECT * FROM (VALUES ${rows.join(', ')}) AS t(code, name, d1, d2, d3, d4, e1, e2, p1, p2, area)`
+const areaField = [{ name: 'post_area_id', column: 'area', label: '数据权限范围' }]
+
+test('without staff authorization, identity and directory parameters work, from one lookup, as in the editor\'s test', { skip: !process.env.TEST_PG_URL }, async t => {
+  const f = fixture()
+  let staff = '0001', verifications = 0
+  t.mock.method(globalThis, 'fetch', async () => { verifications++; return Response.json({ active: true, staff, name: '不应读取' }) })
+  const directory = (query: string, extras = areaField) => f.apis.directory.save(DEFAULT_TENANT,
+    { ...settings(f.source.id, query), mapping: { ...mapping, extras }, version: f.apis.directory.get(DEFAULT_TENANT).version })
+  const call = async (path: string, init: RequestInit = {}) => {
+    const response = await f.app.request(path, { ...init, headers: { Authorization: 'synthetic-token', ...init.headers } })
+    return { status: response.status, body: await response.json() as { data: Record<string, unknown>[]; message: string } }
+  }
+  try {
+    const connection = f.apis.connections.save(DEFAULT_TENANT, undefined, { name: 'identity', kind: 'EXTERNAL_AUTH',
+      config: { ...verifier, bindings: [...verifier.bindings, { name: '_auth_name', path: 'name', type: 'string' }] } })
+    const base = { name: 'scoped', code: 'scoped', path: '/open/scoped', mode: 'REALTIME', auth: 'EXTERNAL', authConnectionId: connection.id,
+      datasourceId: f.source.id, enabled: true, accessPolicy: { enabled: false, staffBinding: '_auth_staff', allow: [], deny: [] },
+      sql: `SELECT :_staff_post_1 AS post_1, :_staff_post_2 AS post_2, :_staff_department_3 IS NULL AS no_level_3, :_staff_post_area_id AS area, n
+        FROM generate_series(1, 3) n WHERE n = :_staff_post_area_id::numeric % 10` }
+    // Saving needs a directory that has the fields and a caller's staff number mapping; not staff authorization.
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, base), /请先配置人员目录/)
+    directory(people2(`('0001', '测试甲', '甲公司', '运营部', NULL, '服务组', '合同制', '主业', '营业员', '支局长兼片长', '0302')`,
+      `('0002', '测试乙', '乙公司', '运营部', NULL, NULL, '外包制', '外包', NULL, '营业员', NULL)`))
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, accessPolicy: { enabled: false } }), /调用人工号映射/)
+    const { accessPolicy: _policy, ...keyed } = base
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...keyed, auth: 'API_KEY' }), /外部身份验证/)
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, sql: 'SELECT :_staff_region' }), /人员目录没有参数 :_staff_region/)
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, sql: 'SELECT :_staff_no' }), /:_auth_staff/)
+    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, sql: 'SELECT :_staff_x', params: [{ name: '_staff_x', type: 'string' }] }), /人员目录提供/)
+    const api = f.apis.save(DEFAULT_TENANT, undefined, base)
+    assert.equal(api.accessPolicy.enabled, false)
+    // Only the staff number is taken from the identity service, though the SQL does not use it.
+    assert.deepEqual(f.apis.identityConfig(api)!.bindings.map(binding => binding.name), ['_auth_staff'])
+
+    // Not synced yet: no directory, 503.
+    assert.equal((await call(api.path)).status, 503)
+    assert.equal((await f.apis.directory.sync(DEFAULT_TENANT)).status, 'SUCCESS')
+    const first = await call(api.path)
+    assert.equal(first.status, 200, first.body.message)
+    assert.deepEqual(first.body.data, [{ post_1: '营业员', post_2: '支局长兼片长', no_level_3: true, area: '0302', n: 2 }])
+    // An empty field is NULL and so matches nothing: no rows, not every row.
+    staff = '0002'
+    const empty = await call(api.path)
+    assert.deepEqual([empty.status, empty.body.data], [200, []])
+    // Not in the directory: refused, also without staff authorization; no staff number at all: 502.
+    staff = '9999'
+    assert.equal((await call(api.path)).status, 403)
+    staff = ''
+    assert.equal((await call(api.path)).status, 502)
+    staff = '0001'
+    // Callers cannot pass trusted parameters.
+    const override = await call(api.path + '?_staff_post_area_id=0309')
+    assert.deepEqual([override.status, override.body.message], [400, '人员目录参数由人员目录提供，不能通过请求传入'])
+    assert.equal((await call(api.path + '?_auth_staff=0002')).status, 400)
+    // The call log records the lookup, and as parameters only what the caller sent.
+    const view = { tenantId: DEFAULT_TENANT, unrouted: true }
+    const logged = f.logs.list(view, { ok: 'true' }).items.map(item => f.logs.detail(view, item.id))
+      .find(detail => detail.request!.authorization?.staffNo === '0001')!
+    assert.deepEqual([logged.request!.authorization!.allowed, logged.request!.authorization!.reason], [true, '未开启人员授权，按工号读取人员目录字段'])
+    assert.equal(logged.request!.parameters, '{}')
+
+    // Identity parameters work with staff authorization off, alone or together with directory fields.
+    const identityOnly = f.apis.save(DEFAULT_TENANT, undefined, { ...base, name: 'me', code: 'me', path: '/open/me', sql: 'SELECT :_auth_staff AS staff',
+      accessPolicy: { enabled: false } })
+    assert.deepEqual((await call(identityOnly.path)).body.data, [{ staff: '0001' }])
+    const both = f.apis.save(DEFAULT_TENANT, undefined, { ...base, name: 'both', code: 'both', path: '/open/both',
+      sql: 'SELECT :_auth_staff AS staff, :_staff_name AS name' })
+    assert.deepEqual((await call(both.path)).body.data, [{ staff: '0001', name: '测试甲' }])
+    // With staff authorization on, the same lookup decides access and gives the fields.
+    const controlled = f.apis.save(DEFAULT_TENANT, undefined, { ...base, name: 'controlled', code: 'controlled', path: '/open/controlled',
+      sql: 'SELECT :_staff_post_area_id AS area', accessPolicy: policy([rule({ employmentLocal: ['主业'] })]) })
+    assert.deepEqual((await call(controlled.path)).body.data, [{ area: '0302' }])
+    staff = '0002'
+    assert.equal((await call(controlled.path)).status, 403)
+    staff = '0001'
+
+    // The editor's test runs the same steps.
+    await f.auth.bootstrap()
+    const session = await f.auth.login('admin', 'synthetic-admin-password', 'test')
+    const headers = { Cookie: `databridge_session=${session}`, 'X-Requested-With': 'DataBridge', 'X-DataBridge-Test-Credential': 'synthetic-token', 'Content-Type': 'application/json' }
+    const tested = await f.app.request('/admin/apis/test', { method: 'POST', headers, body: JSON.stringify({ api: base, params: {} }) })
+    const result = await tested.json() as { rows: unknown[]; authorization: { reason: string } }
+    assert.deepEqual([tested.status, result.rows, result.authorization.reason], [200, [{ post_1: '营业员', post_2: '支局长兼片长', no_level_3: true, area: '0302', n: 2 }],
+      '未开启人员授权，按工号读取人员目录字段'])
+    const overridden = await f.app.request('/admin/apis/test', { method: 'POST', headers, body: JSON.stringify({ api: base, params: { _staff_post_area_id: '0303' } }) })
+    assert.equal(overridden.status, 400)
+
+    // A field added later has no value until the next sync; removing a used field or the mapping is refused.
+    directory(people2(`('0001', '测试甲', '甲公司', '运营部', NULL, '服务组', '合同制', '主业', '营业员', '支局长兼片长', '0302')`)
+      .replace('SELECT *', "SELECT *, '华东' AS region"), [...areaField, { name: 'region', column: 'region', label: '' }])
+    const regional = f.apis.save(DEFAULT_TENANT, undefined, { ...base, name: 'regional', code: 'regional', path: '/open/regional', sql: 'SELECT :_staff_region AS region' })
+    const stale = await call(regional.path)
+    assert.deepEqual([stale.status, stale.body.message], [503, '人员目录中还没有字段 region，请重新同步人员目录'])
+    const synced = await f.apis.directory.sync(DEFAULT_TENANT)
+    if (synced.status === 'PENDING') f.apis.directory.force(DEFAULT_TENANT, synced.id)
+    assert.deepEqual((await call(regional.path)).body.data, [{ region: '华东' }])
+    assert.throws(() => directory(people2(`('0001', '测试甲', '甲公司', '运营部', NULL, '服务组', '合同制', '主业', '营业员', '支局长兼片长', '0302')`)),
+      /接口「regional」.*:_staff_region/)
+    assert.throws(() => f.apis.connections.save(DEFAULT_TENANT, connection.id, { name: 'identity', kind: 'EXTERNAL_AUTH', version: f.apis.connections.get(DEFAULT_TENANT, connection.id).version,
+      config: { ...verifier, bindings: [] } }), /_auth_staff 正被 API 使用/)
+
+    // :_staff_no from the 2.5.0 build before its review still gives the staff number to SQL saved with it.
+    // (That build required staff authorization for them, so such an API has the staff number mapping.)
+    f.db.prepare("UPDATE api SET sql_text = 'SELECT :_staff_no AS staff' WHERE id = ?").run(controlled.id)
+    const legacy = await call(controlled.path)
+    assert.deepEqual([legacy.status, legacy.body.message, legacy.body.data], [200, 'success', [{ staff: '0001' }]])
+    assert.ok(verifications > 0)
+  } finally { await f.close() }
+})
+
+test('each tenant reads the directory it chose, never another; equal staff numbers in two tenants stay apart', { skip: !process.env.TEST_PG_URL }, async t => {
   const f = fixture()
   let staff = '0001'
   t.mock.method(globalThis, 'fetch', async () => Response.json({ active: true, staff }))
-  const directory = (extras: { name: string; column: string }[], query = `SELECT * FROM (VALUES
-      ('0001', '测试甲', '甲公司', '运营部', NULL, '服务组', '合同制', '主业', '营业员', '支局长兼片长', '0301'),
-      ('0002', '测试乙', '乙公司', '运营部', NULL, NULL, '外包制', '外包', NULL, '营业员', NULL))
-      AS t(code, name, d1, d2, d3, d4, e1, e2, p1, p2, area)`) =>
-    f.apis.directory.save(DEFAULT_TENANT, { ...settings(f.source.id, query), mapping: { ...mapping, extras }, version: f.apis.directory.get(DEFAULT_TENANT).version })
   const call = async (path: string) => {
     const response = await f.app.request(path, { headers: { Authorization: 'synthetic-token' } })
     return { status: response.status, body: await response.json() as { data: Record<string, unknown>[]; message: string } }
   }
   try {
-    // Records synced before 2.5.0 have no fields: such a directory gives no values until it is synced again.
-    f.seed()
-    const connection = f.apis.connections.save(DEFAULT_TENANT, undefined, { name: 'identity', kind: 'EXTERNAL_AUTH', config: verifier })
-    const base = { name: 'scoped', code: 'scoped', path: '/open/scoped', mode: 'REALTIME', auth: 'EXTERNAL', authConnectionId: connection.id,
-      datasourceId: f.source.id, enabled: true, accessPolicy: policy([rule({ employmentLocal: ['主业', '外包'] })]),
-      sql: `SELECT :_staff_no AS no, :_staff_post_1 AS post_1, :_staff_post_2 AS post_2, :_staff_department_3 IS NULL AS no_level_3,
-        :_staff_post_area_id AS area, :_staff_post_area_id::int + 1 AS next_area, n FROM generate_series(1, 3) n
-        WHERE :_staff_post_area_id IS NULL OR n <= :_staff_post_area_id::int % 10` }
-    // A field the directory does not have, an API without staff authorization, and a request parameter in the namespace.
-    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, base), /人员目录没有参数 :_staff_post_area_id/)
-    directory([{ name: 'post_area_id', column: 'area' }])
-    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, accessPolicy: { enabled: false } }), /开启人员授权/)
-    const { accessPolicy: _policy, ...unauthorized } = base
-    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...unauthorized, auth: 'API_KEY' }), /外部身份验证/)
-    assert.throws(() => f.apis.save(DEFAULT_TENANT, undefined, { ...base, sql: 'SELECT :_staff_x', params: [{ name: '_staff_x', type: 'string' }] }), /人员目录提供/)
-    assert.throws(() => f.apis.directory.save(DEFAULT_TENANT, { ...settings(f.source.id), mapping: { ...mapping, extras: [{ name: 'post_1', column: 'area' }] }, version: 1 }), /固定字段/)
-    const api = f.apis.save(DEFAULT_TENANT, undefined, base)
-    const stale = await call(api.path)
-    assert.equal(stale.status, 503)
-    assert.match(stale.body.message, /请同步人员目录/)
-
-    // The first sync after the upgrade adds the fields without reporting everyone as changed.
-    assert.equal((await f.apis.directory.sync(DEFAULT_TENANT)).status, 'SUCCESS')
-    assert.deepEqual(f.apis.directory.history(DEFAULT_TENANT).items[0].summary.updated, 0)
-    const first = await call(api.path)
-    assert.equal(first.status, 200)
-    assert.deepEqual(first.body.data, [{ no: '0001', post_1: '营业员', post_2: '支局长兼片长', no_level_3: true, area: '0301', next_area: 302, n: 1 }])
-    assert.equal((await call(api.path + '?page=1&pageSize=10')).body.data.length, 1)
-    // A caller may not pass them, and each caller gets their own; an empty field is NULL.
-    assert.equal((await call(api.path + '?_staff_post_area_id=0309')).status, 400)
-    staff = '0002'
-    const second = await call(api.path)
-    assert.equal(second.status, 200)
-    assert.deepEqual(second.body.data.map(row => [row.post_1, row.post_2, row.area, row.n]), [[null, '营业员', null, 1], [null, '营业员', null, 2], [null, '营业员', null, 3]])
-    staff = '9999'
-    assert.equal((await call(api.path)).status, 403)
-
-    // The editor lists them; a field an API uses cannot be taken away, by the settings or by switching directories.
-    const parameters = f.apis.directory.parameters(DEFAULT_TENANT)
-    assert.deepEqual(parameters.at(-1), { name: '_staff_post_area_id', column: 'area' })
-    assert.equal(parameters.length, 11)
-    assert.throws(() => directory([]), /接口「scoped」.*:_staff_post_area_id/)
-    assert.throws(() => f.apis.directory.save(DEFAULT_TENANT, { ...settings(f.source.id), mapping: { ...mapping, posts: ['p1'], extras: [{ name: 'post_area_id', column: 'area' }] },
-      version: f.apis.directory.get(DEFAULT_TENANT).version }), /:_staff_post_2/)
-    const other = f.apis.tenants.create({ code: 'other', name: '其他' })
-    f.db.prepare("INSERT INTO staff_directory (tenant_id, config, snapshot_version, shared) VALUES (?, ?, 1, 1)").run(other.id,
-      encrypt(f.config.secretKey, JSON.stringify({ ...settings(f.source.id), mapping })))
-    assert.throws(() => f.apis.directory.useShared(DEFAULT_TENANT, { useShared: true }), /:_staff_post_area_id/)
-    // A field added to the settings has no value until the next sync.
-    directory([{ name: 'post_area_id', column: 'area' }, { name: 'region', column: 'd1x' }], `SELECT *, d1 AS d1x FROM (VALUES
-      ('0001', '测试甲', '甲公司', '运营部', NULL, '服务组', '合同制', '主业', NULL, '营业员', '0301')) AS t(code, name, d1, d2, d3, d4, e1, e2, p1, p2, area)`)
-    const regional = f.apis.save(DEFAULT_TENANT, undefined, { ...base, name: 'regional', code: 'regional', path: '/open/regional', sql: 'SELECT :_staff_region AS region' })
+    const sales = f.apis.tenants.create({ code: 'sales', name: '销售部' })
+    const url = new URL(process.env.TEST_PG_URL!)
+    const salesSource = f.sources.save(sales.id, undefined, { name: 'synthetic', host: url.hostname, port: Number(url.port || 5432), database: url.pathname.slice(1),
+      username: decodeURIComponent(url.username), password: decodeURIComponent(url.password) })
+    // The default tenant's directory says 0001 sees area 1; the sales tenant's own says 0001 sees area 2.
+    for (const [tenant, source, rows] of [[DEFAULT_TENANT, f.source.id, `('0001', '总部甲', 'HQ', NULL, NULL, NULL, '合同制', '主业', '营业员', NULL, '1'), ('0003', '总部丙', 'HQ', NULL, NULL, NULL, '合同制', '主业', '营业员', NULL, '3')`],
+      [sales.id, salesSource.id, `('0001', '销售甲', 'Sales', NULL, NULL, NULL, '合同制', '主业', '销售', NULL, '2')`]] as const) {
+      f.apis.directory.save(tenant, { ...settings(source, people2(rows)), mapping: { ...mapping, extras: areaField }, version: 0 })
+      assert.equal((await f.apis.directory.sync(tenant)).status, 'SUCCESS')
+    }
+    const api = (tenant: number, source: number, path: string) => {
+      const connection = f.apis.connections.save(tenant, undefined, { name: 'identity', kind: 'EXTERNAL_AUTH', config: verifier })
+      return f.apis.save(tenant, undefined, { name: 'area', code: `area_${tenant}`, path, mode: 'REALTIME', auth: 'EXTERNAL', authConnectionId: connection.id,
+        datasourceId: source, enabled: true, coalesce: true, accessPolicy: { enabled: false, staffBinding: '_auth_staff', allow: [], deny: [] },
+        sql: 'SELECT :_staff_post_area_id AS area, :_staff_name AS name FROM pg_sleep(0.3)' })
+    }
+    const hq = api(DEFAULT_TENANT, f.source.id, '/open/area'), own = api(sales.id, salesSource.id, '/open/sales/area')
+    // At the same time, with identical calls merged: each tenant gets its own directory's values.
+    const [a, b] = await Promise.all([call(hq.path), call(own.path)])
+    assert.deepEqual([a.body.data, b.body.data], [[{ area: '1', name: '总部甲' }], [{ area: '2', name: '销售甲' }]])
+    // 0003 is only in the default tenant's directory: the sales tenant refuses, it does not look elsewhere.
+    staff = '0003'
+    assert.equal((await call(own.path)).status, 403)
+    assert.deepEqual((await call(hq.path)).body.data, [{ area: '3', name: '总部丙' }])
+    // Once the sales tenant chooses the shared directory, it reads that one.
+    f.apis.directory.setShared(DEFAULT_TENANT, { shared: true })
+    f.apis.directory.useShared(sales.id, { useShared: true })
+    assert.deepEqual((await call(own.path)).body.data, [{ area: '3', name: '总部丙' }])
     staff = '0001'
-    assert.equal((await call(regional.path)).status, 503)
-    const synced = await f.apis.directory.sync(DEFAULT_TENANT)
-    f.apis.directory.force(DEFAULT_TENANT, synced.id)
-    assert.deepEqual((await call(regional.path)).body.data, [{ region: '甲公司' }])
+    assert.deepEqual((await call(own.path)).body.data, [{ area: '1', name: '总部甲' }])
+    // Switching back is checked against the fields its APIs use; the sales tenant's own directory has them.
+    f.apis.directory.useShared(sales.id, { useShared: false })
+    assert.deepEqual((await call(own.path)).body.data, [{ area: '2', name: '销售甲' }])
+    // A shared directory without the field cannot be chosen; nor can a field in use be taken from the shared one.
+    f.apis.directory.save(sales.id, { ...settings(salesSource.id, people2(`('0001', '销售甲', 'Sales', NULL, NULL, NULL, '合同制', '主业', '销售', NULL, '2')`)),
+      mapping: { ...mapping, extras: areaField }, version: f.apis.directory.get(sales.id).version })
+    f.apis.directory.useShared(sales.id, { useShared: true })
+    assert.throws(() => f.apis.directory.save(DEFAULT_TENANT, { ...settings(f.source.id, people2(`('0001', '总部甲', 'HQ', NULL, NULL, NULL, '合同制', '主业', '营业员', NULL, '1')`)),
+      version: f.apis.directory.get(DEFAULT_TENANT).version }, { platformAdmin: true }), /接口「area」.*:_staff_post_area_id/)
+    // The parameters offered in the editor follow the directory in use, without another tenant's columns.
+    const offered = f.apis.directory.parameters(sales.id)
+    assert.deepEqual([offered.directory.source, offered.directory.name, offered.parameters.at(-1)], ['SHARED', '默认空间', { name: '_staff_post_area_id', label: '数据权限范围', column: null }])
+  } finally { await f.close() }
+})
+
+test('a directory that is not synced gives 503, also with staff authorization on', { skip: !process.env.TEST_PG_URL }, async t => {
+  const f = fixture()
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ active: true, staff: '0001' }))
+  try {
+    f.apis.directory.save(DEFAULT_TENANT, { ...settings(f.source.id), mapping: { ...mapping, extras: areaField }, version: 0 })
+    const connection = f.apis.connections.save(DEFAULT_TENANT, undefined, { name: 'identity', kind: 'EXTERNAL_AUTH', config: verifier })
+    const api = f.apis.save(DEFAULT_TENANT, undefined, { name: 'x', code: 'x', path: '/open/x', mode: 'REALTIME', auth: 'EXTERNAL', authConnectionId: connection.id,
+      datasourceId: f.source.id, sql: 'SELECT :_staff_post_area_id AS area', accessPolicy: { enabled: false, staffBinding: '_auth_staff', allow: [], deny: [] } })
+    assert.equal(api.enabled, false)
+    const response = await f.app.request(api.path, { headers: { Authorization: 'synthetic-token' } })
+    assert.equal(response.status, 404) // not enabled
+    assert.throws(() => f.apis.directory.authorize(DEFAULT_TENANT, policy([rule({ staffNos: ['0001'] })]), { _auth_staff: '0001' }, 1),
+      (error: Error & { status?: number }) => error.status === 503 && /尚未同步/.test(error.message))
+    assert.throws(() => f.apis.caller({ ...api, tenantId: DEFAULT_TENANT }, { _auth_staff: '0001' }, 1),
+      (error: Error & { status?: number }) => error.status === 503)
   } finally { await f.close() }
 })
 

@@ -4,7 +4,9 @@ import { formatTime, MODE_LABELS, request, type Api, type CallDetails, type Call
 import ExternalAuthTrace from './ExternalAuthTrace.vue'
 import UiIcon from '../components/UiIcon.vue'
 
-interface LogItem { id: number; requestId: string; at: string; apiId: number | null; apiName: string | null; mode: string | null; elapsedMs: number; rowCount: number; ok: boolean; error: string | null; hasExternalAuth: boolean; hasRequest: boolean; requestExpired?: boolean; authExpired?: boolean; method: string | null; path: string | null; status: number | null }
+interface LogItem { id: number; requestId: string; at: string; apiId: number | null; apiName: string | null; mode: string | null; elapsedMs: number; rowCount: number; ok: boolean; error: string | null; hasExternalAuth: boolean; hasRequest: boolean; requestExpired?: boolean; authExpired?: boolean; method: string | null; path: string | null; status: number | null
+  /** The administrator whose test in the API editor this was (self-service SQL tests are kept like calls). */
+  testBy?: string | null }
 
 const props = defineProps<{ failedWindow?: LogWindow }>()
 const apis = ref<Api[]>([])
@@ -22,10 +24,13 @@ const stages: Record<CallStage, string> = { request: '读取请求', routing: '�
 const authLabels = { PUBLIC: '公开访问', API_KEY: 'API Key', EXTERNAL: '外部身份验证' }
 const bytes = (value: number) => value < 1024 ? `${value} B` : value < 1024 * 1024 ? `${(value / 1024).toFixed(1)} KiB` : `${(value / 1024 / 1024).toFixed(1)} MiB`
 const filter = reactive({ apiId: undefined as number | undefined, ok: props.failedWindow ? false : undefined as boolean | undefined,
+  // The overview's failure count is of calls only.
+  origin: props.failedWindow ? 'CALL' : undefined as 'CALL' | 'TEST' | undefined,
   range: props.failedWindow ? [new Date(props.failedWindow.from), new Date(props.failedWindow.to)] as [Date, Date] : null })
 
 watch(() => props.failedWindow, value => {
   filter.apiId = undefined
+  filter.origin = value ? 'CALL' : undefined
   filter.ok = value ? false : undefined
   filter.range = value ? [new Date(value.from), new Date(value.to)] : null
   load()
@@ -38,6 +43,7 @@ async function load(more = false) {
     const params = new URLSearchParams()
     if (filter.apiId) params.set('apiId', String(filter.apiId))
     if (filter.ok !== undefined) params.set('ok', String(filter.ok))
+    if (filter.origin) params.set('origin', filter.origin)
     if (filter.range) {
       params.set('from', filter.range[0].toISOString())
       params.set('to', filter.range[1].toISOString())
@@ -81,13 +87,16 @@ onMounted(async () => {
     <el-select v-model="filter.ok" clearable placeholder="全部结果" style="width: 130px">
       <el-option label="成功" :value="true" /><el-option label="失败" :value="false" />
     </el-select>
+    <el-select v-model="filter.origin" clearable placeholder="全部来源" style="width: 150px">
+      <el-option label="正式调用" value="CALL" /><el-option label="管理页面测试" value="TEST" />
+    </el-select>
     <el-date-picker v-model="filter.range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
-    <el-button type="primary" :loading="loading" @click="load()"><UiIcon v-if="!loading" name="search" />查询</el-button><el-button @click="filter.apiId = undefined; filter.ok = undefined; filter.range = null; load()"><UiIcon name="refresh" />重置</el-button>
+    <el-button type="primary" :loading="loading" @click="load()"><UiIcon v-if="!loading" name="search" />查询</el-button><el-button @click="filter.apiId = undefined; filter.ok = undefined; filter.origin = undefined; filter.range = null; load()"><UiIcon name="refresh" />重置</el-button>
   </div>
   <el-card shadow="never" v-loading="loading">
     <el-table :data="items" empty-text="当前条件下没有调用记录">
       <el-table-column label="时间" min-width="165"><template #default="{ row }">{{ formatTime(row.at) }}</template></el-table-column>
-      <el-table-column label="API" min-width="130"><template #default="{ row }">{{ row.apiName || apiName(row.apiId) }}</template></el-table-column>
+      <el-table-column label="API" min-width="130"><template #default="{ row }">{{ row.apiName || apiName(row.apiId) }}<div v-if="row.testBy" class="muted"><el-tag size="small" type="warning">管理页面测试</el-tag> {{ row.testBy }}</div></template></el-table-column>
       <el-table-column label="请求" width="90"><template #default="{ row }"><span v-if="row.method" class="method-badge">{{ row.method }}</span><span v-else class="muted" title="旧日志未记录请求方法">—</span></template></el-table-column>
       <el-table-column label="模式" width="145"><template #default="{ row }">{{ MODE_LABELS[row.mode as Api['mode']] || row.mode }}</template></el-table-column>
       <el-table-column prop="elapsedMs" label="耗时 (ms)" width="100" />
@@ -117,6 +126,7 @@ onMounted(async () => {
       <dl class="call-facts">
         <div><dt>接口名称</dt><dd>{{ detail.request?.api?.name || apiName(detailRow.apiId) }}<span v-if="detail.request?.api?.id || detailRow.apiId"> · #{{ detail.request?.api?.id || detailRow.apiId }}</span></dd></div>
         <div><dt>调用时间</dt><dd>{{ formatTime(detailRow.at) }}</dd></div>
+        <div v-if="detailRow.testBy"><dt>来源</dt><dd>管理页面测试 · 操作账号 {{ detailRow.testBy }}</dd></div>
         <div v-if="detail.request?.api"><dt>接口编码 / 版本</dt><dd>{{ detail.request.api.code }} · v{{ detail.request.api.version }}</dd></div>
         <div><dt>数据模式</dt><dd>{{ MODE_LABELS[detailRow.mode as Api['mode']] || detailRow.mode || '未匹配接口' }}</dd></div>
         <div><dt>来源 IP</dt><dd>{{ detail.request?.clientAddress && detail.request.clientAddress !== 'unknown' ? detail.request.clientAddress : '未记录' }}</dd></div>
