@@ -162,6 +162,8 @@ export class Backups {
         return
       }
       await rename(join(directory, filename), join(this.root, filename))
+      // Cleaned up before the backup shows as READY.
+      await rm(directory, { recursive: true, force: true })
       this.db.prepare(`UPDATE db_backup SET status = 'READY', stage = NULL, finished_at = ?, snapshot_at = ?, schema_version = ?, app_version = ?,
         check_result = ?, check_ok = ?, db_bytes = ?, db_sha256 = ?, archive_bytes = ?, archive_sha256 = ? WHERE id = ?`).run(...details, id)
       await this.prune()
