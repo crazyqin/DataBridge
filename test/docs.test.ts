@@ -61,19 +61,29 @@ test("API documentation describes a tenant's enabled APIs to signed-in members o
     assert.deepEqual(customers.responses[200].content['application/json'].schema.properties.data.items.properties.since.format, 'date')
 
     // The prompt handed to an agent: the request with placeholders, what each value looks like, where the credential
-    // comes from and its prefix; paging is left out, and none of the settings appear.
+    // comes from and its prefix; paging has a line of its own, and none of the settings appear.
     assert.equal(doc.components.securitySchemes[scheme]['x-databridge-prefix'], 'Bearer ')
     assert.equal(customers['x-databridge-mode'], 'MANUAL')
     const forAgent = agentPrompt(doc, findEntry(doc, '/open/sales/customers', 'post')!, 'X_TELE_TOKEN')
     assert.equal(forAgent, [
       '使用 POST 请求访问以下接口，请求体为 JSON（Content-Type: application/json）：', 'http://databridge.example/open/sales/customers',
-      '- name 为文本（可选，不需要时省略）。', '- 请求头中设置 X-Token，其值为「Bearer 」加上环境变量 X_TELE_TOKEN 的值。', '执行请求后，整理并展示返回的数据。',
+      '- name 为文本（可选，不需要时省略）。',
+      '- page / pageSize 为整数（可选，不需要时省略）：数据较多时用于分页，page 为页码，从 1 开始；pageSize 为每页条数，默认 100，最大 10000。分页返回的 meta.has_more 为 true 时还有下一页。',
+      '- 请求头中设置 X-Token，其值为「Bearer 」加上环境变量 X_TELE_TOKEN 的值。', '执行请求后，整理并展示返回的数据。',
     ].join('\n'))
     assert.match(curlExample(doc, findEntry(doc, '/open/sales/customers', 'POST')!), /-H 'X-Token: Bearer <身份凭证>'/)
     const keyed = agentPrompt(doc, findEntry(doc, '/open/sales/orders', 'GET')!, 'ORDERS_KEY')
     assert.equal(keyed, ['使用 GET 请求访问以下接口：', 'http://databridge.example/open/sales/orders?id={id}', '- id 为整数（必填）。',
+      '- page / pageSize 为整数（可选，需要时追加到查询字符串）：数据较多时用于分页，page 为页码，从 1 开始；pageSize 为每页条数，默认 100，最大 10000。分页返回的 meta.has_more 为 true 时还有下一页。',
       '- 请求头中设置 X-API-Key，其值从环境变量 ORDERS_KEY 读取。', '执行请求后，整理并展示返回的数据。'].join('\n'))
     assert.match(curlExample(doc, findEntry(doc, '/open/sales/orders', 'GET')!), /curl -H 'X-API-Key: dbk_…' 'http:\/\/databridge\.example\/open\/sales\/orders\?id=1'/)
+
+    // Self-service SQL: the row limit is the API's own, also when it is lower than the usual default.
+    const sqlPrompt = (maximum: number) => agentPrompt(doc, { path: '/open/sales/sql', method: 'POST', operation: { ...customers, 'x-databridge-mode': 'SQL',
+      requestBody: { content: { 'application/json': { schema: { required: ['sql'], properties: { sql: { type: 'string' }, maxRows: { type: 'integer', maximum } } } } } } } }, 'T')
+    assert.match(sqlPrompt(1000), /- maxRows 为最多返回的行数，默认 200，最大 1000（可选，不需要时省略）。/)
+    assert.match(sqlPrompt(50), /默认 50，最大 50/)
+    assert.ok(!sqlPrompt(50).includes('分页'))
   } finally {
     apis.stopSchedules(); await apis.close(); await sources.closeAll(); db.close(); rmSync(dir, { recursive: true, force: true })
   }

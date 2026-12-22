@@ -107,7 +107,8 @@
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/admin/members` | 管理员 | `[{username, role, createdAt}]` |
-| POST | `/admin/members` | 管理员 | `{username, role: "ADMIN" \| "MEMBER"}`，账号须已存在 |
+| GET | `/admin/members/candidates` | 管理员 | 尚未加入本租户的账号：`[{username}]` |
+| POST | `/admin/members` | 管理员 | `{username, role: "ADMIN" \| "MEMBER", password?}`。不带 `password` 时账号须已存在；带 `password` 时新建账号（不能是平台管理员）并加入租户，用户名已存在返回 409 |
 | PUT | `/admin/members/:username` | 管理员 | `{role}`；租户至少保留一名管理员 |
 | DELETE | `/admin/members/:username` | 管理员 | 204 |
 | GET | `/admin/audit` | 管理员 | 本租户操作记录（游标分页，`limit` 默认 100，最大 500；可加 `username`） |

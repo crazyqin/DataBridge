@@ -216,6 +216,40 @@ test('open paths are unique across tenants and a tenant\'s paths carry its code'
   } finally { await f.close() }
 })
 
+test('tenant administrators see the accounts they can add and create accounts of their own tenant', async () => {
+  const f = fixture()
+  try {
+    const { admin, bob } = await twoTenants(f)
+    assert.equal((await admin('POST', '/admin/users', { username: '10001', password: 'synthetic-pass-1' })).status, 201)
+    const b = (method: string, path: string, body?: unknown) => bob(method, path, body, 'sales')
+    // Names only, without those who are members already.
+    assert.deepEqual((await b('GET', '/admin/members/candidates')).json, [{ username: '10001' }, { username: 'admin' }])
+
+    const created = await b('POST', '/admin/members', { username: '10002', password: 'synthetic-pass-2', role: 'MEMBER', platformAdmin: true })
+    assert.deepEqual([created.status, created.json.username, created.json.role], [201, '10002', 'MEMBER'])
+    const member = await f.session('10002', 'synthetic-pass-2')
+    const account = (await member('GET', '/auth/session')).json
+    assert.equal(account.platformAdmin, false, 'never a platform administrator')
+    assert.deepEqual(account.tenants.map((t: { code: string }) => t.code), ['sales'])
+    const record = f.audit.list(null, { username: 'bob' }).items.find(item => item.target === '成员 10002')!
+    assert.equal(record.action, '新增用户并添加成员')
+
+    // An existing account keeps its password, and a refused request leaves no account behind.
+    assert.equal((await b('POST', '/admin/members', { username: '10001', password: 'another-pass-123', role: 'MEMBER' })).status, 409)
+    await f.session('10001', 'synthetic-pass-1')
+    assert.equal((await b('POST', '/admin/members', { username: '10003', password: 'short', role: 'MEMBER' })).status, 400)
+    assert.equal((await b('POST', '/admin/members', { username: '10003', password: 'synthetic-pass-3', role: 'OWNER' })).status, 400)
+    assert.deepEqual((await b('GET', '/admin/members/candidates')).json, [{ username: '10001' }, { username: 'admin' }])
+
+    // Neither members nor administrators of another tenant get here.
+    for (const tenant of ['sales', undefined]) {
+      const denied = tenant ? 403 : 404
+      assert.equal((await member('GET', '/admin/members/candidates', undefined, tenant)).status, denied)
+      assert.equal((await member('POST', '/admin/members', { username: '10004', password: 'synthetic-pass-4', role: 'ADMIN' }, tenant)).status, denied)
+    }
+  } finally { await f.close() }
+})
+
 test('members work on APIs while administrators manage connections, keys and members; removal applies at once', async () => {
   const f = fixture()
   try {

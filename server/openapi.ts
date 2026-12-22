@@ -89,7 +89,7 @@ export function openApi(apis: Api[], info: { tenant: string; origin: string }) {
         description: '按此字段等值过滤，按字段类型比较（如 1.50 与 1.5 相等）' }))
     if (api.mode !== 'XINGCHEN' && api.mode !== 'SQL') {
       const keys = pageKeys(api)
-      // Marked so that the prompt handed to agents can leave paging out.
+      // Marked so that the prompt handed to agents can describe paging apart from the API's own parameters.
       inputs.push({ name: keys.page, required: false, schema: { type: 'integer', minimum: 1, 'x-databridge-paging': true }, description: '页码，传入页码或每页条数时开启分页' },
         { name: keys.pageSize, required: false, schema: { type: 'integer', minimum: 1, maximum: Math.min(100_000, api.maxRows), 'x-databridge-paging': true },
           description: `每页条数，默认 ${Math.min(100, api.maxRows)}` })

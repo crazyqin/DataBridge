@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { confirm, formatTime, request, session, type TenantRole } from '../api'
 import UiIcon from '../components/UiIcon.vue'
 
@@ -13,20 +13,33 @@ const ROLES = { ADMIN: '管理员', MEMBER: '成员' } as const
 const tab = ref<'members' | 'records'>('members')
 const members = ref<Member[]>([])
 const loading = ref(false)
-const editor = reactive({ open: false, username: '', role: 'MEMBER' as TenantRole, saving: false })
+const editor = reactive({ open: false, mode: 'existing' as 'existing' | 'new', username: '', newUsername: '', password: '', confirm: '', role: 'MEMBER' as TenantRole, saving: false })
+const candidates = ref<string[]>([])
+const loadingCandidates = ref(false)
+const creating = computed(() => editor.mode === 'new')
 
 async function load() {
   loading.value = true
   try { members.value = await request<Member[]>('/admin/members') } finally { loading.value = false }
 }
 
+async function openEditor() {
+  Object.assign(editor, { open: true, mode: 'existing', username: '', newUsername: '', password: '', confirm: '', role: 'MEMBER' })
+  candidates.value = []
+  loadingCandidates.value = true
+  try { candidates.value = (await request<{ username: string }[]>('/admin/members/candidates')).map(user => user.username) } finally { loadingCandidates.value = false }
+}
+
 async function add() {
   if (editor.saving) return
-  if (!editor.username.trim()) return ElMessage.warning('请填写用户名')
+  const username = creating.value ? editor.newUsername.trim() : editor.username
+  if (!username) return ElMessage.warning(creating.value ? '请填写用户名' : '请选择账号')
+  if (creating.value && editor.password.length < 12) return ElMessage.warning('密码至少 12 位')
+  if (creating.value && editor.password !== editor.confirm) return ElMessage.warning('两次输入的密码不一致')
   editor.saving = true
   try {
-    await request('/admin/members', { method: 'POST', body: { username: editor.username.trim(), role: editor.role } })
-    ElMessage.success('成员已添加')
+    await request('/admin/members', { method: 'POST', body: { username, role: editor.role, ...(creating.value ? { password: editor.password } : {}) } })
+    ElMessage.success(creating.value ? `账号 ${username} 已创建并加入租户` : '成员已添加')
     editor.open = false
     await load()
   } finally { editor.saving = false }
@@ -66,7 +79,7 @@ onMounted(() => Promise.all([load(), loadRecords()]))
 <template>
   <div class="page-head">
     <div><h2>成员</h2><p>「{{ session.tenant?.name }}」的成员。管理员管理全部配置；成员维护接口、数据和项目，可以选择但不能修改数据源和连接。</p></div>
-    <el-button v-if="tab === 'members'" type="primary" :disabled="loading" @click="Object.assign(editor, { open: true, username: '', role: 'MEMBER' })">添加成员</el-button>
+    <el-button v-if="tab === 'members'" type="primary" :disabled="loading" @click="openEditor">添加成员</el-button>
   </div>
   <el-tabs v-model="tab">
     <el-tab-pane label="成员列表" name="members">
@@ -84,7 +97,7 @@ onMounted(() => Promise.all([load(), loadRecords()]))
           <el-table-column label="操作" width="100" fixed="right"><template #default="{ row }"><el-button link type="danger" @click="remove(row)">移出</el-button></template></el-table-column>
         </el-table>
       </el-card>
-      <p class="muted">账号由平台管理员在「账号」中创建。移出或调整角色后立即生效；租户至少保留一名管理员。</p>
+      <p class="muted">添加成员时可以选择已有账号，也可以新建账号；忘记密码时由平台管理员在「账号」中重置。移出或调整角色后立即生效；租户至少保留一名管理员。</p>
     </el-tab-pane>
     <el-tab-pane label="操作记录" name="records">
       <div class="toolbar"><el-button :loading="loadingRecords" @click="loadRecords()"><UiIcon v-if="!loadingRecords" name="refresh" />刷新</el-button></div>
@@ -110,12 +123,25 @@ onMounted(() => Promise.all([load(), loadRecords()]))
 
   <el-dialog v-model="editor.open" title="添加成员" width="440px" :close-on-click-modal="!editor.saving" :close-on-press-escape="!editor.saving" :show-close="!editor.saving">
     <el-form label-width="80px" @submit.prevent="add">
-      <el-form-item label="用户名" required><el-input v-model="editor.username" maxlength="50" autocomplete="off" placeholder="已有账号的用户名" /></el-form-item>
+      <el-form-item label="账号">
+        <el-radio-group v-model="editor.mode"><el-radio-button value="existing">已有账号</el-radio-button><el-radio-button value="new">新建账号</el-radio-button></el-radio-group>
+      </el-form-item>
+      <el-form-item v-if="!creating" label="选择账号" required>
+        <el-select v-model="editor.username" filterable :loading="loadingCandidates" placeholder="选择或搜索用户名" no-data-text="没有可添加的账号，请新建账号" no-match-text="没有匹配的账号，可以新建账号" style="width: 100%">
+          <el-option v-for="name in candidates" :key="name" :label="name" :value="name" />
+        </el-select>
+        <div class="field-help">列出尚未加入本租户的账号。</div>
+      </el-form-item>
+      <template v-else>
+        <el-form-item label="用户名" required><el-input v-model="editor.newUsername" maxlength="50" autocomplete="off" placeholder="如工号；字母、数字、中文或 _ . @ -" /></el-form-item>
+        <el-form-item label="初始密码" required><el-input v-model="editor.password" type="password" show-password autocomplete="new-password" placeholder="至少 12 位，交给对方后由其自行修改" /></el-form-item>
+        <el-form-item label="确认密码" required><el-input v-model="editor.confirm" type="password" show-password autocomplete="new-password" /></el-form-item>
+      </template>
       <el-form-item label="角色">
         <el-radio-group v-model="editor.role"><el-radio-button value="MEMBER">成员</el-radio-button><el-radio-button value="ADMIN">管理员</el-radio-button></el-radio-group>
       </el-form-item>
     </el-form>
-    <template #footer><el-button :disabled="editor.saving" @click="editor.open = false">取消</el-button><el-button type="primary" :loading="editor.saving" @click="add">添加</el-button></template>
+    <template #footer><el-button :disabled="editor.saving" @click="editor.open = false">取消</el-button><el-button type="primary" :loading="editor.saving" @click="add">{{ creating ? '创建并添加' : '添加' }}</el-button></template>
   </el-dialog>
 </template>
 

@@ -1,7 +1,7 @@
 // Reading the OpenAPI document the server generates (server/openapi.ts). Kept free of browser-side imports so that
 // tests can check the text handed to agents.
 
-export interface SchemaObject { type?: string; format?: string; description?: string; example?: unknown; 'x-databridge-paging'?: boolean; properties?: Record<string, SchemaObject>; required?: string[]; items?: SchemaObject }
+export interface SchemaObject { type?: string; format?: string; description?: string; example?: unknown; maximum?: number; 'x-databridge-paging'?: boolean; properties?: Record<string, SchemaObject>; required?: string[]; items?: SchemaObject }
 export interface Operation {
   operationId: string; summary: string; description: string; security: Record<string, string[]>[]
   'x-databridge-mode'?: 'REALTIME' | 'SNAPSHOT' | 'MANUAL' | 'XINGCHEN' | 'SQL'
@@ -81,7 +81,13 @@ export function agentPrompt(doc: Document, entry: Entry, tokenEnv: string) {
   const { operation } = entry
   const mode = operation['x-databridge-mode']
   const auth = credential(doc, operation)
-  const fields = inputs(operation).filter(field => !field.schema['x-databridge-paging'])
+  const all = inputs(operation)
+  const fields = all.filter(field => !field.schema['x-databridge-paging'])
+  const [page, pageSize] = all.filter(field => field.schema['x-databridge-paging'])
+  const optional = entry.method === 'GET' ? '可选，需要时追加到查询字符串' : '可选，不需要时省略'
+  // "默认 200，最大 1000": the server's default, or the API's own maximum when that is lower.
+  const limits = (schema: SchemaObject, standard: number) =>
+    schema.maximum === undefined ? `默认 ${standard}` : `默认 ${Math.min(standard, schema.maximum)}，最大 ${schema.maximum}`
   const url = `${origin(doc)}${entry.path}`
   const lines: string[] = []
   if (entry.method === 'GET') {
@@ -94,11 +100,15 @@ export function agentPrompt(doc: Document, entry: Entry, tokenEnv: string) {
   const groups = new Map<string, string[]>()
   for (const field of fields) {
     const text = mode === 'SQL' && field.name === 'sql' ? '为要执行的一条只读 SQL（PostgreSQL 语法）'
-      : mode === 'SQL' && field.name === 'maxRows' ? '为最多返回的行数，默认 200' : formatOf(field.schema)
-    const key = `${text}（${field.required ? '必填' : entry.method === 'GET' ? '可选，需要时追加到查询字符串' : '可选，不需要时省略'}）`
+      : mode === 'SQL' && field.name === 'maxRows' ? `为最多返回的行数，${limits(field.schema, 200)}` : formatOf(field.schema)
+    const key = `${text}（${field.required ? '必填' : optional}）`
     groups.set(key, [...groups.get(key) ?? [], field.name])
   }
   for (const [text, names] of groups) lines.push(`- ${names.join(' / ')} ${text}。`)
+  if (page && pageSize) {
+    lines.push(`- ${page.name} / ${pageSize.name} 为整数（${optional}）：数据较多时用于分页，${page.name} 为页码，从 1 开始；${pageSize.name} 为每页条数，${limits(pageSize.schema, 100)}。`
+      + '分页返回的 meta.has_more 为 true 时还有下一页。')
+  }
   if (auth.kind !== 'public') {
     lines.push(auth.prefix
       ? `- 请求头中设置 ${auth.header}，其值为「${auth.prefix}」加上环境变量 ${tokenEnv} 的值。`

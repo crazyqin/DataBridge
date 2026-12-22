@@ -173,17 +173,27 @@ export class Tenants {
       ORDER BY role, username`).all(tenantId) as unknown as Member[]
   }
 
-  addMember(tenantId: number, input: JsonObject): Member {
+  /** The accounts that can still be added to the tenant. Only their names: what else they can open is not its concern. */
+  memberCandidates(tenantId: number): { username: string }[] {
+    return this.db.prepare(`SELECT username FROM admin
+      WHERE username NOT IN (SELECT username FROM tenant_member WHERE tenant_id = ?) ORDER BY username`).all(tenantId) as { username: string }[]
+  }
+
+  /** Adds an existing account, or newAccount created in the same step, all or nothing. */
+  addMember(tenantId: number, input: JsonObject, newAccount?: NewAccount): Member {
     const username = text(input, 'username', '用户名', { max: 50 })
     const role = choice(input, 'role', '角色', ['ADMIN', 'MEMBER'] as const)
-    return transaction(this.db, () => this.insertMember(tenantId, username, role))
+    return transaction(this.db, () => {
+      if (newAccount) insertAccount(this.db, newAccount)
+      return this.insertMember(tenantId, newAccount?.username ?? username, role)
+    })
   }
 
   /** Runs inside the caller's transaction. */
   private insertMember(tenantId: number, username: string, role: TenantRole): Member {
     // Usernames are unique regardless of case; store the account's own spelling.
     const account = this.db.prepare('SELECT username FROM admin WHERE username = ? COLLATE NOCASE').get(username) as { username: string } | undefined
-    if (!account) throw notFound('用户不存在，请先由平台管理员创建账号')
+    if (!account) throw notFound('用户不存在，请选择已有账号或新建账号')
     if (this.db.prepare('SELECT 1 FROM tenant_member WHERE tenant_id = ? AND username = ?').get(tenantId, account.username)) throw conflict('该用户已是成员')
     this.db.prepare('INSERT INTO tenant_member (tenant_id, username, role, created_at) VALUES (?, ?, ?, ?)').run(tenantId, account.username, role, now())
     return this.member(tenantId, account.username)

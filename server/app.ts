@@ -436,7 +436,16 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   // ---- tenant: members and operation records ----
 
   app.get('/admin/members', tenantAdmin, c => admin(c, tenants.members(tenantOf(c))))
-  app.post('/admin/members', audited('添加成员', 'member'), tenantAdmin, async c => admin(c, tenants.addMember(tenantOf(c), await readJson(c)), 201))
+  app.get('/admin/members/candidates', tenantAdmin, c => admin(c, tenants.memberCandidates(tenantOf(c))))
+  app.post('/admin/members', audited('添加成员', 'member'), tenantAdmin, async c => {
+    const input = await readJson(c)
+    // A password creates the account in the same step; tenant administrators never create platform administrators.
+    const account = input.password == null ? undefined
+      : await auth.prepareUser({ username: input.username, password: input.password, platformAdmin: false })
+    const member = tenants.addMember(tenantOf(c), input, account)
+    if (account) c.get('audit')!.action = '新增用户并添加成员'
+    return admin(c, member, 201)
+  })
   app.put('/admin/members/:username', audited('修改成员角色', 'member'), tenantAdmin,
     async c => admin(c, tenants.updateMember(tenantOf(c), c.req.param('username'), await readJson(c))))
   app.delete('/admin/members/:username', audited('移除成员', 'member'), tenantAdmin, c => {
