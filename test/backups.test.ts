@@ -175,6 +175,8 @@ test('only one backup starts when two are asked for at once, and every way a bac
     const timedOut = backups.list()[0]
     assert.equal(timedOut.status, 'FAILED')
     assert.match(timedOut.error!, /未完成，已停止/)
+    // Only the hanging one is meant to time out: on a busy machine the others may need longer than that just to start.
+    ;(backups as unknown as { options: { timeoutMs: number } }).options.timeoutMs = 60_000
     for (const [mode, reason] of [['crash', /备份未完成/], ['archive-error', /no space left/]] as const) {
       as(mode)
       const ended = await runOnce(backups)
