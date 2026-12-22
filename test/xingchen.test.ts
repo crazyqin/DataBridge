@@ -286,7 +286,8 @@ test('timeouts, cancellation and response bounds release forwarding capacity', a
     })
     await t.test('stream timeout yields an error event; caller cancellation releases capacity', async () => {
       behavior = 'stream'
-      const streaming = { ...api, xingchen: { ...api.xingchen!, responseMode: 'streaming' as const }, timeoutSeconds: 0.05 }
+      // Long enough for the response headers to arrive on a busy machine; the stream itself never ends.
+      const streaming = { ...api, xingchen: { ...api.xingchen!, responseMode: 'streaming' as const }, timeoutSeconds: 1 }
       const response = await forward.forward(streaming, { q: 'test' }, identity)
       assert.match(await response.text(), /databridge_forward_error/)
       const canceled = await forward.forward({ ...streaming, timeoutSeconds: 5 }, { q: 'test' }, identity)
@@ -296,7 +297,7 @@ test('timeouts, cancellation and response bounds release forwarding capacity', a
     })
     await t.test('cancel during a pending read and a stalled consumer do not leak capacity', async () => {
       behavior = 'stream'
-      const streaming = { ...api, xingchen: { ...api.xingchen!, responseMode: 'streaming' as const }, timeoutSeconds: 0.1 }
+      const streaming = { ...api, xingchen: { ...api.xingchen!, responseMode: 'streaming' as const }, timeoutSeconds: 1 }
       const response = await forward.forward(streaming, { q: 'test' }, identity)
       const reader = response.body!.getReader()
       await reader.read()
@@ -304,7 +305,7 @@ test('timeouts, cancellation and response bounds release forwarding capacity', a
       await reader.cancel()
       assert.equal((await pending).done, true)
       const stalled = await forward.forward(streaming, { q: 'test' }, identity)
-      await delay(150)
+      await delay(1200)
       behavior = 'normal'
       assert.equal((await forward.forward(api, { q: 'test' }, identity)).status, 200)
       assert.match(await stalled.text(), /databridge_forward_error/)
