@@ -96,6 +96,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .user-caret { width: 13px; height: 13px; transform: rotate(90deg); color: var(--muted); }
 .el-main { padding: 28px 32px 40px; overflow-x: clip; overflow-y: visible; } /* not a scroll container, so sticky parts follow the window */
 .el-main > div, .el-main > .el-card { max-width: 1440px; margin-left: auto; margin-right: auto; }
+.el-main > .el-overlay { max-width: none; margin: 0; } /* a page's own dialog sits here too, and its mask covers the window */
 .page-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 20px; min-height: 36px; }
 .page-head h2 { margin: 0; font-size: 21px; font-weight: 650; letter-spacing: -.3px; line-height: 1.4; }
 .page-head p { color: var(--muted); margin: 4px 0 0; font-size: 12px; line-height: 1.7; }
