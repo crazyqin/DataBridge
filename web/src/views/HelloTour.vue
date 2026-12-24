@@ -3,7 +3,7 @@ import { ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { confirm, request, type Api, type ConnectionSummary, type Datasource, type StaffMember } from '../api'
 import TourSpotlight from '../components/TourSpotlight.vue'
-import { pauseTour, rememberDraft, setStep, tour } from '../tour'
+import { pauseTour, setStep, tour } from '../tour'
 import { freeHello, HELLO_STEPS, helloSql, onlyPerson } from '../tour-logic.ts'
 import { preferredStaffBinding } from '../access-check.ts'
 
@@ -56,7 +56,7 @@ async function fillName() {
   const hello = freeHello(existing.filter(api => api.id !== form.value.id), props.prefix)
   const typed = `${form.value.name}${form.value.path === props.prefix ? '' : form.value.path}`
   if (!await overwrite('接口名称或路径', typed, `${hello.name}${hello.path}`)) return
-  Object.assign(form.value, { name: hello.name, path: hello.path, code: hello.code })
+  Object.assign(form.value, { name: hello.name, path: hello.path, code: '' })
 }
 function useIdentity() {
   form.value.auth = 'EXTERNAL'
@@ -67,6 +67,7 @@ function confirmMe() {
   const policy = form.value.accessPolicy
   policy.enabled = true
   policy.staffBinding = binding.value
+  policy.ruleSetId = null // the rules below, not a shared set's
   policy.allow = [{ staffNos: [me.value], departments: [], employmentUnified: [], employmentLocal: [], posts: [] }]
 }
 function useSource() { form.value.datasourceId = enabledSources.value[0]?.id ?? null }
@@ -166,9 +167,7 @@ async function later() {
     try {
       await ElMessageBox.confirm('当前填写的内容还没有保存。保存为草稿后，可以在其他浏览器或设备上继续；不保存的话，离开这个页面后内容不会保留。身份凭证不会保存。',
         '稍后继续', { confirmButtonText: '保存草稿', cancelButtonText: '不保存', distinguishCancelAndClose: true, type: 'info' })
-      const api = await props.saveDraft()
-      if (!api?.id) return
-      await rememberDraft(api.id)
+      if (!(await props.saveDraft())?.id) return
     } catch (action) {
       if (action !== 'cancel') return // closed the question, or the draft could not be saved: stay in the tour
     }

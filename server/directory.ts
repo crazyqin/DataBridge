@@ -72,6 +72,7 @@ function changed(previous: StaffMember, next: StaffMember): boolean {
   const { fields: _fields, ...rest } = next
   return JSON.stringify(previous) !== JSON.stringify(previous.fields === undefined ? rest : next)
 }
+interface DirectoryOptions { departments: (string | null)[][]; employmentUnified: string[]; employmentLocal: string[]; posts: string[] }
 interface State { config: string; version: number; snapshot_version: number; synced_at: string | null; shared: number }
 /** Who changes a directory: a shared one is the platform administrators' to change. */
 export interface DirectoryActor { platformAdmin: boolean }
@@ -105,6 +106,7 @@ export function normalizeStaff(rows: JsonObject[], mapping: DirectoryConfig['map
 export class Directory {
   private readonly jobs = new Map<number, Cron>()
   private readonly running = new Set<number>()
+  private readonly cachedOptions = new Map<number, { version: number; options: DirectoryOptions }>()
   private db: Db
   private sources: Sources
   private config: Config
@@ -361,7 +363,7 @@ export class Directory {
   history(tenantId: number, { before, limit }: Cursor = { before: undefined, limit: 50 }) {
     const rows = this.db.prepare(`SELECT id, started_at AS startedAt, finished_at AS finishedAt, trigger, status, summary, error FROM directory_sync
       WHERE tenant_id = ? AND id < ? ORDER BY id DESC LIMIT ?`).all(tenantId, before ?? Number.MAX_SAFE_INTEGER, limit + 1)
-    return { items: rows.slice(0, limit).map(row => ({ ...row, summary: row.summary ? JSON.parse(String(row.summary)) : null })),
+    return { items: rows.slice(0, limit).map(row => ({ ...row, error: row.error as string | null, summary: row.summary ? JSON.parse(String(row.summary)) : null })),
       nextBefore: rows.length > limit ? Number(rows[limit - 1].id) : null }
   }
   candidate(tenantId: number, id: number, { page, pageSize }: Page = { page: 1, pageSize: 50 }) {
@@ -387,9 +389,18 @@ export class Directory {
         .all(directory, pattern, pattern, pageSize, (page - 1) * pageSize).map(row => JSON.parse(String(row.data)) as StaffMember),
       total: Number(this.db.prepare(`SELECT count(*) AS n FROM staff_member WHERE ${where}`).get(directory, pattern, pattern)!.n), page, pageSize }
   }
-  options(tenantId: number) {
+  /** What the rule editor offers, worked out once per version of the directory: it reads every person. */
+  options(tenantId: number): DirectoryOptions {
+    const directory = this.source(tenantId), version = this.state(directory)?.snapshot_version ?? 0
+    const cached = this.cachedOptions.get(directory)
+    if (cached?.version === version) return cached.options
+    const options = this.readOptions(directory)
+    this.cachedOptions.set(directory, { version, options })
+    return options
+  }
+  private readOptions(directory: number): DirectoryOptions {
     const departments = new Map<string, (string | null)[]>(), unified = new Set<string>(), local = new Set<string>(), posts = new Set<string>()
-    for (const person of this.all(this.source(tenantId))) {
+    for (const person of this.all(directory)) {
       person.department.forEach((part, i) => { if (part) { const path = person.department.slice(0, i + 1); departments.set(JSON.stringify(path), path) } })
       if (person.employmentUnified) unified.add(person.employmentUnified)
       if (person.employmentLocal) local.add(person.employmentLocal)

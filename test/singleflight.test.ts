@@ -137,6 +137,11 @@ test('a realtime API that coalesces serves identical concurrent calls from one q
       apis.save(DEFAULT_TENANT, api.id, { ...current, coalesce: false, version: current.version, projectVersion: current.projectVersion } as never)
       const separate = await Promise.all([1, 1].map(() => app.request('/open/slow?id=1')))
       assert.deepEqual(separate.map(response => response.status).sort(), [200, 503])
+      // A page takes two statements (the count and the rows), each with the whole timeout.
+      const waits: number[] = [], run = apis.flights.run.bind(apis.flights)
+      apis.flights.run = ((...args: Parameters<typeof run>) => { waits.push(args[4]); return run(...args) }) as never
+      for (const query of ['', '&page=1&pageSize=5']) assert.equal((await app.request(`/open/slow?id=1${query}`)).status, 200)
+      assert.deepEqual(waits, [15_000, 25_000])
       // Only realtime APIs coalesce.
       assert.equal(apis.save(DEFAULT_TENANT, undefined, { name: 'm', code: 'm', path: '/open/m', mode: 'MANUAL', auth: 'PUBLIC',
         fields: [{ name: 'a', type: 'string' }], coalesce: true }).coalesce, false)
@@ -226,10 +231,10 @@ test('a call that runs on its own (coalescing off, or the shared call full) is c
       const shared = apis.save(DEFAULT_TENANT, undefined, { name: 'shared', code: 'shared', path: '/open/shared', mode: 'REALTIME', auth: 'PUBLIC', enabled: true,
         datasourceId: source.id, sql, params: [{ name: 'id', type: 'integer' }], coalesce: true })
       type Result = { status: number; ms: number; pid: number | null; id: string }
-      const call = async (path: string, abortAfter?: number, delay = 0): Promise<Result> => {
+      const call = async (path: string, abort?: number | AbortController, delay = 0): Promise<Result> => {
         if (delay) await new Promise(resolve => setTimeout(resolve, delay))
-        const controller = new AbortController()
-        if (abortAfter !== undefined) setTimeout(() => controller.abort(), abortAfter)
+        const controller = abort instanceof AbortController ? abort : new AbortController()
+        if (typeof abort === 'number') setTimeout(() => controller.abort(), abort)
         const started = performance.now()
         const response = await app.request(path, { signal: controller.signal })
         const body = response.status === 200 ? await response.json() : null
@@ -264,9 +269,11 @@ test('a call that runs on its own (coalescing off, or the shared call full) is c
       assert.equal(traceOf(b.id)!.status, 499)
 
       // Coalescing off, the first leaves while the second still runs: one query is left in the database within moments.
-      const pair = Promise.all([call('/open/solo?id=3', 50), call('/open/solo?id=3', undefined, 20)])
-      await new Promise(resolve => setTimeout(resolve, 40))
-      assert.equal(await running(), 2)
+      // It leaves once both are seen running, which on a busy machine takes longer than usual.
+      const leaving = new AbortController()
+      const pair = Promise.all([call('/open/solo?id=3', leaving), call('/open/solo?id=3', undefined, 20)])
+      await settled(2, 900)
+      leaving.abort()
       await settled(1, 400)
       ;[a, b] = await pair
       assert.deepEqual([a.status, b.status], [499, 200])
@@ -277,9 +284,11 @@ test('a call that runs on its own (coalescing off, or the shared call full) is c
       assert.equal(b.pid, c.pid)
 
       // Coalescing on, all callers leave: the query is cancelled in the database within moments.
-      const all = Promise.all([call('/open/shared?id=2', 50), call('/open/shared?id=2', 70, 10), call('/open/shared?id=2', 90, 20)])
+      const callers = [new AbortController(), new AbortController(), new AbortController()]
+      const all = Promise.all(callers.map((caller, index) => call('/open/shared?id=2', caller, index * 10)))
       await new Promise(resolve => setTimeout(resolve, 40))
-      assert.equal(await running(), 1)
+      await settled(1, 900)
+      for (const caller of callers) caller.abort()
       assert.deepEqual((await all).map(result => result.status), [499, 499, 499])
       await settled(0, 400)
 
@@ -290,9 +299,10 @@ test('a call that runs on its own (coalescing off, or the shared call full) is c
       assert.equal(traceOf(b.id)!.joined, null)
       assert.deepEqual(traceOf(c.id)!.slots, { active: 1, limit: 2 })
       // ...and when the shared call's only caller leaves, its query is cancelled while the one on its own goes on.
-      const overflow = Promise.all([call('/open/shared?id=5', 50), call('/open/shared?id=5', undefined, 20)])
-      await new Promise(resolve => setTimeout(resolve, 40))
-      assert.equal(await running(), 2)
+      const shared5 = new AbortController()
+      const overflow = Promise.all([call('/open/shared?id=5', shared5), call('/open/shared?id=5', undefined, 20)])
+      await settled(2, 900)
+      shared5.abort()
       await settled(1, 400)
       ;[a, b] = await overflow
       assert.deepEqual([a.status, b.status], [499, 200])

@@ -150,6 +150,12 @@ test('Studio connection management masks credentials, preserves them on edit, an
     const reopened = openDb(config.dbFile)
     try { assert.deepEqual(new Connections(reopened,config).dataSkill(),apis.connections.dataSkill()) }
     finally { reopened.close() }
+    // The saved token goes only to the server it was entered for.
+    const moved = (serviceToken: string) => app.request(`/admin/connections/${row.id}`,{method:'PUT',headers,
+      body:JSON.stringify({...row,config:{...row.config,baseUrl:'https://elsewhere.example.invalid',serviceToken}})})
+    const refused = await moved('')
+    assert.equal(refused.status,400)
+    assert.match((await refused.json()).message,/重新填写服务凭据/)
     const switched = await app.request(`/admin/connections/${row.id}`,{method:'PUT',headers,
       body:JSON.stringify({...row,config:{...row.config,enabled:false,serviceToken:'replacement-service-token-long-enough'}})})
     assert.equal(switched.status,200)
@@ -206,7 +212,7 @@ test('Skill downloads stream through, hold their slot until the body ends, and r
     apis.connections.save(DEFAULT_TENANT, undefined, { name: 'Studio', kind: 'DATASKILL', config: { baseUrl: studioUrl, serviceToken: 'server-only-token-32-characters-long',
       authConnectionId: connection.id, staffCodeBinding: '_auth_staff_code', identityProvider: 'uap', enabled: true,
       accessPolicies: Object.fromEntries(['feedback', 'status', 'withdraw', 'skill-check', 'skill-download'].map(key => [key, { enabled: false }])) } })
-    const download = () => app.request('/open/dataskill/skill-download/12345678-1234-1234-1234-123456789abc', { headers: { Authorization: 'Bearer personal-A' } })
+    const download = (signal?: AbortSignal) => app.request('/open/dataskill/skill-download/12345678-1234-1234-1234-123456789abc', { headers: { Authorization: 'Bearer personal-A' }, signal })
     const first = await download()
     assert.equal(first.status, 200)
     assert.equal(first.headers.get('content-type'), 'application/zip')
@@ -216,10 +222,20 @@ test('Skill downloads stream through, hold their slot until the body ends, and r
     const second = await download()
     assert.equal(second.status, 200)
     assert.equal(Buffer.from(await second.arrayBuffer()).length, pkg.length)
+    // Ended from outside (the caller went away, or the deadline) while nobody reads it, a download frees its slot too.
+    const ended = new AbortController()
+    const unread = await download(ended.signal)
+    assert.equal(unread.status, 200)
+    ended.abort()
+    const next = await download()
+    assert.equal(next.status, 200, 'the abandoned download still holds its slot')
+    await next.arrayBuffer()
     declared = 65 * 1024 * 1024
     assert.equal((await download()).status, 502)
     declared = undefined
-    assert.equal((await download()).status, 200, 'a rejected package releases its slot')
+    const last = await download()
+    assert.equal(last.status, 200, 'a rejected package releases its slot')
+    await last.body!.cancel() // unread, it would hold its slot, and this process, until the forwarding timeout
   } finally {
     apis.stopSchedules(); await sources.closeAll(); db.close()
     identity.closeAllConnections(); studio.closeAllConnections()

@@ -245,7 +245,12 @@ export async function request<T = unknown>(path: string, options: Options = {}):
     return result as T
   } catch (error) {
     failure = error
-    throw error
+    if (error instanceof RequestError) throw error
+    // The request got no answer, or only part of it.
+    const message = '无法连接服务器，请检查网络后重试'
+    if (!silent) ElMessage.error({ message, grouping: true })
+    failure = new RequestError(message)
+    throw failure
   } finally {
     if (recorder) options.onTrace?.(recorder.finish(failure))
   }

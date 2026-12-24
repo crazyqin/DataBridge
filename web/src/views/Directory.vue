@@ -11,6 +11,15 @@ interface SyncRecord { id: number; startedAt: string; finishedAt: string | null;
 const state = ref<DirectoryState>()
 const form = ref<DirectoryConfig>({ datasourceId: 0, sql: '', cron: '0 0 2 * * *', timezone: 'Asia/Shanghai', scheduled: true, timeoutSeconds: 60, maxRows: 100000, changeThreshold: 20,
   mapping: { staffNo: '工号', name: '姓名', departments: ['org_name_lv1', 'org_name_lv2', 'org_name_lv3', 'org_name_lv4'], employmentUnified: '用工方式_统一工号', employmentLocal: '用工方式_本地', posts: ['岗位1', '岗位2'], extras: [] } })
+// The version belongs to the settings in the form: saving them over a newer version is refused (409).
+const formVersion = ref(0), pristine = ref('')
+function loadForm() {
+  if (state.value?.config) form.value = JSON.parse(JSON.stringify(state.value.config))
+  form.value.mapping.extras ??= []
+  formVersion.value = state.value?.version ?? 0
+  pristine.value = JSON.stringify(form.value)
+}
+const edited = () => JSON.stringify(form.value) !== pristine.value
 const sources = ref<Datasource[]>([]), history = ref<SyncRecord[]>([]), historyNext = ref<number | null>(null), members = ref<StaffMember[]>([])
 const total = ref(0), page = ref(1), search = ref(''), busy = ref(false), previewRows = ref<StaffMember[]>()
 const tab = ref('members'), previewOpen = ref(false), previewTruncated = ref(false)
@@ -40,10 +49,17 @@ async function loadMembers() {
 async function refresh() {
   await Promise.all([request<DirectoryState>('/admin/directory').then(value => { state.value = value }),
     request<{ items: SyncRecord[]; nextBefore: number | null }>('/admin/directory/history').then(value => { history.value = value.items; historyNext.value = value.nextBefore }), loadMembers()])
+  if (!edited()) loadForm()
+}
+/** 刷新: settings someone else saved meanwhile replace the ones being edited only if the user agrees. */
+async function reload() {
+  await refresh()
+  if (state.value!.version !== formVersion.value
+    && await confirm('目录配置已被其他人修改。载入最新配置会放弃你在本页未保存的修改；取消则保留你的修改，但需要重新载入后才能保存。', '载入最新配置')) loadForm()
 }
 async function save() {
   busy.value = true
-  try { state.value = await request('/admin/directory', { method: 'PUT', body: { ...form.value, version: state.value?.version ?? 0 } }); ElMessage.success('目录配置已保存'); await refresh() }
+  try { state.value = await request('/admin/directory', { method: 'PUT', body: { ...form.value, version: formVersion.value } }); loadForm(); ElMessage.success('目录配置已保存'); await refresh() }
   finally { busy.value = false }
 }
 async function preview() {
@@ -91,15 +107,14 @@ async function older() {
   history.value.push(...page.items)
   historyNext.value = page.nextBefore
 }
+pristine.value = JSON.stringify(form.value)
 onMounted(async () => {
   await Promise.all([refresh(), request<Datasource[]>('/admin/datasources').then(value => { sources.value = value })])
-  if (state.value?.config) form.value = JSON.parse(JSON.stringify(state.value.config))
-  form.value.mapping.extras ??= []
 })
 </script>
 
 <template>
-  <div class="page-head"><div><h2>人员目录</h2><p>用于接口的人员授权</p></div><div class="page-actions"><el-button :disabled="busy" @click="refresh">刷新</el-button><el-button type="primary" :disabled="!state?.config || state.running || busy" @click="sync">{{ state?.usingShared ? '同步自己的目录' : '立即同步' }}</el-button></div></div>
+  <div class="page-head"><div><h2>人员目录</h2><p>用于接口的人员授权</p></div><div class="page-actions"><el-button :disabled="busy" @click="reload">刷新</el-button><el-button type="primary" :disabled="!state?.config || state.running || busy" @click="sync">{{ state?.usingShared ? '同步自己的目录' : '立即同步' }}</el-button></div></div>
   <el-card v-if="state && (state.sharedDirectory || session.account?.platformAdmin)" shadow="never" class="directory-source">
     <div v-if="state.sharedDirectory" class="source-row">
       <strong>人员授权依据</strong>

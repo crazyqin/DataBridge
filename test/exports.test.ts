@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, statfsSync, writeFileSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -351,5 +351,23 @@ test('exports go through when some stored details cannot be read back', async ()
     assert.equal(own.status, 'READY')
     const auth = unpack(await download(f.exports, own.id, owner)).lines('tables/request_auth_log.jsonl')
     assert.deepEqual(auth.map(row => row.log_id), [3])
+  } finally { await f.close() }
+})
+
+test('an export does not start on a short disk, and gives up when it gets short, leaving nothing behind', async () => {
+  const f = fixture()
+  try {
+    const short = new Exports(f.config, { keepFreeBytes: Number.MAX_SAFE_INTEGER })
+    await short.initialize()
+    await assert.rejects(async () => short.start(null), status(507))
+    assert.deepEqual(await readdir(join(f.dir, '.exports')), [])
+    // Enough at the start, short once the worker looks.
+    const { bavail, bsize } = statfsSync(f.dir), kept = [0, bavail * bsize * 2]
+    Object.defineProperty(f.exports, 'keepFreeBytes', { get: () => kept.shift() })
+    const job = await completed(f.exports, (await f.exports.start(null)).id)
+    assert.deepEqual([job.status, job.error], ['FAILED', '磁盘剩余空间不足，无法完成导出，请清理磁盘后重试'])
+    // The files are removed after the failure is reported.
+    for (let i = 0; i < 200 && (await readdir(join(f.dir, '.exports'))).length; i++) await delay(10)
+    assert.deepEqual(await readdir(join(f.dir, '.exports')), [])
   } finally { await f.close() }
 })

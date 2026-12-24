@@ -10,14 +10,18 @@ import { parse, stringify } from './json.ts'
 import { logTraceFor } from './auth-diagnostics.ts'
 import { LEGACY_OWNER, withOwner } from './logs.ts'
 import { decodeDetail, encodeDetail } from './log-codec.ts'
+import { freeBytes, LOW_DISK } from './exports.ts'
 
 /** tenantId null exports everything; a number exports only that tenant's own data. */
-interface Input { dbFile: string; directory: string; secretKey: Uint8Array; timezone: string; logRetentionDays: number; filename: string; tenantId: number | null }
+interface Input { dbFile: string; directory: string; secretKey: Uint8Array; timezone: string; logRetentionDays: number; filename: string; tenantId: number | null; keepFreeBytes: number }
 const input = workerData as Input
 const secretKey = Buffer.from(input.secretKey)
 const files: { path: string; bytes: number; sha256: string; rows?: number }[] = []
 const counts: Record<string, number> = {}
 const progress = (stage: string, detail: string) => parentPort!.postMessage({ type: 'progress', stage, detail })
+const checkSpace = () => { if (freeBytes(input.directory) < input.keepFreeBytes) throw new Error(LOW_DISK) }
+/** Written since the free space was last checked. */
+let unchecked = 0
 const quote = (name: string) => '"' + name.replaceAll('"', '""') + '"'
 const json = (value: unknown) => stringify(value)
 function value(item: SQLOutputValue): unknown {
@@ -60,6 +64,8 @@ async function writeRows(path: string, items: Iterable<unknown>, csvColumns?: st
     let offset = 0
     while (offset < bytes.length) offset += writeSync(fd, bytes, offset)
     buffer = ''; bufferedBytes = 0
+    unchecked += bytes.length
+    if (unchecked >= 16 * 1024 * 1024) { unchecked = 0; checkSpace() }
   }
   try {
     if (csvColumns) { buffer = '\uFEFF' + csvColumns.map(cell).join(',') + '\r\n'; bufferedBytes = Buffer.byteLength(buffer) }
@@ -167,6 +173,7 @@ async function main() {
     snapshotAt = new Date().toISOString()
     await backup(source, join(input.directory, 'raw/databridge.sqlite'))
   } finally { source.close() }
+  checkSpace()
   await chmod(join(input.directory, 'raw/databridge.sqlite'), 0o600)
   if (input.tenantId !== null) {
     progress('snapshot', '正在筛选本租户的数据')
@@ -291,7 +298,11 @@ async function main() {
     await writeFile(join(input.directory, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 })
   } finally { db.close() }
   progress('archive', '正在压缩并校验导出包')
+  checkSpace()
+  // Archiving is asynchronous, so a timer sees the disk fill up; the error ends this thread and the export with it.
+  const watch = setInterval(checkSpace, 1000)
   await archiveFiles(input.directory, [...files.map(file => file.path), 'manifest.json'], join(input.directory, input.filename))
+  clearInterval(watch)
   // Staged files hold plaintext secrets and copies of every table; only the archive is kept.
   const staged = new Set([...files.map(file => file.path.split('/')[0]), 'manifest.json'])
   for (const name of staged) await rm(join(input.directory, name), { recursive: true, force: true })

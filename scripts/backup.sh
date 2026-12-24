@@ -56,12 +56,14 @@ restart() {
 }
 cleanup() {
   status=$?
+  trap '' HUP INT TERM # nothing may interrupt starting the container again
   restart
   [ "$status" = 0 ] || rm -f "$out/$archive"
   exit "$status"
 }
 trap cleanup EXIT
-trap 'exit 1' INT TERM
+# HUP: the terminal or SSH session is gone. Without it here, sh would end without the EXIT trap.
+trap 'exit 1' HUP INT TERM
 
 echo "容器：$name；数据：$source → $data_dir"
 if [ "$running" = true ]; then

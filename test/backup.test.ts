@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { openDb } from '../server/db.ts'
 import { undoTenants } from './legacy.ts'
 
@@ -71,4 +74,33 @@ test('an upgrade that cannot be backed up leaves the database as it was', () => 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+const SCRIPT = fileURLToPath(new URL('../scripts/backup.sh', import.meta.url))
+test('scripts/backup.sh starts the container again when the terminal goes away', { skip: !existsSync(SCRIPT) && 'the scripts are not in the image build' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'databridge-backup-script-'))
+  try {
+    const log = join(dir, 'log')
+    writeFileSync(log, '')
+    writeFileSync(join(dir, 'docker'), `#!/bin/sh
+case "$1 $*" in
+  *'{{.Name}}'*) echo /databridge ;;
+  *State.Running*) echo true ;;
+  *Config.Env*) echo DATA_DIR=/data ;;
+  *Mounts*) echo volume data ;;
+  *inspect*) echo image ;;
+  run*) echo run >> ${log}; sleep 0.5 ;;
+  *) echo $1 >> ${log} ;;
+esac
+`, { mode: 0o755 })
+    for (const signal of ['SIGHUP', 'SIGTERM'] as const) {
+      writeFileSync(log, '')
+      const script = spawn('sh', [SCRIPT, 'databridge', join(dir, 'out')], { env: { ...process.env, DOCKER: join(dir, 'docker') }, stdio: 'ignore' })
+      const ended = once(script, 'exit')
+      for (let i = 0; i < 500 && !readFileSync(log, 'utf8').includes('run'); i++) await new Promise(resolve => setTimeout(resolve, 10))
+      script.kill(signal)
+      assert.deepEqual(await ended, [1, null], signal)
+      assert.equal(readFileSync(log, 'utf8'), 'stop\nrun\nstart\n', signal)
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

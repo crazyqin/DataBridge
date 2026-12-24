@@ -9,32 +9,29 @@ export const HELLO_STEPS = [
 export const AGENT_STEP = HELLO_STEPS.length + 1
 
 interface Rule { staffNos: readonly string[]; departments: readonly unknown[]; employmentUnified: readonly string[]; employmentLocal: readonly string[]; posts: readonly string[] }
-interface Policy { enabled: boolean; staffBinding: string; allow: readonly Rule[]; deny: readonly Rule[] }
+interface Policy { enabled: boolean; staffBinding: string; allow: readonly Rule[]; deny: readonly Rule[]; ruleSetId?: number | null }
 
 /** The one person the policy lets in when it is "only me": one allow rule naming one person and nothing else. */
 export function onlyPerson(policy: Policy): string | null {
-  if (!policy.enabled || policy.allow.length !== 1) return null
+  if (!policy.enabled || policy.ruleSetId != null || policy.allow.length !== 1) return null
   const [rule] = policy.allow
   const other = rule.departments.length + rule.employmentUnified.length + rule.employmentLocal.length + rule.posts.length
   return rule.staffNos.length === 1 && !other ? rule.staffNos[0] : null
 }
 
 /**
- * A name, path and code for the Hello API that no API of the tenant uses yet: Hello 示例 at hello, then Hello 示例 2
+ * A name and path for the Hello API that no API of the tenant uses yet: Hello 示例 at hello, then Hello 示例 2
  * at hello_2 and so on. Another user may take them first; the server refuses a duplicate path, and filling in again
  * picks the next free one.
  */
-export function freeHello(existing: readonly { name: string; path: string; code: string }[], prefix: string) {
+export function freeHello(existing: readonly { name: string; path: string }[], prefix: string) {
   const names = new Set(existing.map(api => api.name.toLowerCase()))
   const paths = new Set(existing.map(api => api.path.toLowerCase()))
-  const codes = new Set(existing.map(api => api.code.toLowerCase()))
-  const base = prefix.replace(/^\/open\/?/, '').replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '')
   for (let n = 1; ; n++) {
     const segment = n === 1 ? 'hello' : `hello_${n}`
     const name = n === 1 ? 'Hello 示例' : `Hello 示例 ${n}`
-    const code = base ? `${base}_${segment}` : segment
     const path = `${prefix}${segment}`
-    if (!names.has(name.toLowerCase()) && !paths.has(path.toLowerCase()) && !codes.has(code.toLowerCase())) return { name, path, code }
+    if (!names.has(name.toLowerCase()) && !paths.has(path.toLowerCase())) return { name, path }
   }
 }
 
@@ -47,7 +44,12 @@ export const helloSql = (binding: string) => `SELECT 'hello ' || :${binding} AS 
  */
 export function testedConfiguration(api: { mode: string; datasourceId: number | null; sql: string | null; params: unknown; auth: string
   authConnectionId: number | null; accessPolicy: unknown }) {
-  return JSON.stringify([api.mode, api.datasourceId, api.sql ?? '', api.params, api.auth, api.authConnectionId, api.accessPolicy])
+  // The server returns the same settings with their keys in another order, and without those that are not set.
+  const ordered = (value: unknown): unknown => Array.isArray(value) ? value.map(ordered)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).filter(([, item]) => item != null)
+      .sort(([a], [b]) => a < b ? -1 : 1).map(([key, item]) => [key, ordered(item)]))
+    : value
+  return JSON.stringify([api.mode, api.datasourceId, api.sql ?? '', ordered(api.params), api.auth, api.authConnectionId, ordered(api.accessPolicy)])
 }
 
 /**

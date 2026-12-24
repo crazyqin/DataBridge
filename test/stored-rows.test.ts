@@ -35,7 +35,7 @@ function fixture() {
     for (let i = 0; i < 2000 && !done(); i++) await new Promise(resolve => setTimeout(resolve, 5))
     assert.ok(done(), 'background row work did not finish')
   }
-  return { db, sources, apis, logs, open, generations, settle,
+  return { config, db, sources, apis, logs, open, generations, settle,
     async close() { apis.stopSchedules(); await apis.close(); await sources.closeAll(); db.close(); rmSync(dir, { recursive: true, force: true }) } }
 }
 
@@ -107,7 +107,7 @@ test('a snapshot filter change builds only the missing indexes, without copying 
       SELECT ?, printf('key-%05d', id), json_object('id', id, 'team', 't' || (id % 3), 'size', id % 7, 'note', CASE WHEN id % 5 = 0 THEN NULL ELSE '' END),
         id, '2026-01-01' FROM items`).run(api.id)
     f.db.prepare("UPDATE api_row SET remark = 'kept', version = 4 WHERE api_id = ? AND row_key = 'key-00009'").run(api.id)
-    f.apis.moveRow(DEFAULT_TENANT, api.id, 'key-00009', 1)
+    await f.apis.moveRow(DEFAULT_TENANT, api.id, 'key-00009', 1)
     const states = () => Object.fromEntries(f.apis.indexState(DEFAULT_TENANT, api.id).map(state => [`${state.name}:${state.type}`, state.status]))
     const keys = (name: string, type: string) => Number(f.db.prepare('SELECT count(*) AS n FROM api_row_filter WHERE api_id = ? AND name = ? AND type = ?')
       .get(api.id, name, type)!.n)
@@ -360,4 +360,124 @@ test('a failed index build is shown with its reason and can be built again', asy
     await f.settle(() => f.apis.indexState(DEFAULT_TENANT, api.id)[0].status === 'READY')
     assert.equal((await f.open('/open/snapshot?team=t2&page=1&pageSize=1')).json.meta.total, 33)
   } finally { await f.close() }
+})
+
+test('datetime filters compare points in time, with and without an offset; an index built for another time zone is built again', async () => {
+  const f = fixture()
+  try {
+    const source = f.sources.save(DEFAULT_TENANT, undefined, { name: 'unused', host: 'localhost', database: 'unused', username: 'unused', password: 'unused' })
+    const fields = [{ name: 'id', type: 'integer' }, { name: 'at', type: 'datetime' }]
+    const manual = f.apis.save(DEFAULT_TENANT, undefined, { name: 'manual', code: 'manual', path: '/open/manual', mode: 'MANUAL', auth: 'PUBLIC', enabled: true, fields, filters: ['at'] })
+    // 2026-03-01 08:00 in the server's time zone, as the same moment in UTC and with an offset.
+    const local = '2026-03-01T08:00:00', utc = new Date(2026, 2, 1, 8).toISOString().slice(0, 19) + 'Z'
+    const offset = new Date(Date.parse(utc) + 2 * 3_600_000).toISOString().slice(0, 19) + '+02:00'
+    for (const [id, at] of [[1, local], [2, utc], [3, offset], [4, '2026-03-01T08:00:01'], [5, null]] as const) f.apis.createRow(DEFAULT_TENANT, manual.id, { id, at })
+    const ids = async (path: string, at: string) => (await f.open(`${path}?at=${encodeURIComponent(at)}`)).json.data.map((row: { id: number }) => row.id)
+    for (const at of [local, utc, offset]) assert.deepEqual(await ids('/open/manual', at), [1, 2, 3], at)
+    assert.deepEqual(await ids('/open/manual', ''), [5])
+
+    const snapshot = f.apis.save(DEFAULT_TENANT, undefined, { name: 'snapshot', code: 'snapshot', path: '/open/snapshot', mode: 'SNAPSHOT', auth: 'PUBLIC', enabled: true,
+      datasourceId: source.id, sql: 'SELECT 1 AS id', keyFields: ['id'], cron: '0 0 3 * * *', fields, filters: [] })
+    f.db.prepare(`INSERT INTO api_row (api_id, row_key, data, position, updated_at) SELECT ?, row_key, data, position, updated_at FROM api_row WHERE api_id = ?`).run(snapshot.id, manual.id)
+    const current = f.apis.get(DEFAULT_TENANT, snapshot.id)
+    f.apis.save(DEFAULT_TENANT, snapshot.id, { ...current, filters: ['at'], version: current.version, projectVersion: current.projectVersion } as never)
+    const ready = (apis: Apis) => apis.indexState(DEFAULT_TENANT, snapshot.id)[0].status === 'READY'
+    await f.settle(() => ready(f.apis))
+    for (const at of [local, utc, offset]) assert.deepEqual(await ids('/open/snapshot', at), [1, 2, 3], at)
+
+    // As 2.6.2 left them: keys of the text, under the bare type. A start replaces them, in place or in the background.
+    const [{ type }] = f.apis.indexState(DEFAULT_TENANT, snapshot.id)
+    assert.equal(type, `datetime ${Intl.DateTimeFormat().resolvedOptions().timeZone}`)
+    f.db.exec("UPDATE api_row_index SET type = 'datetime'; UPDATE api_row_filter SET type = 'datetime', value = 'text ' || value")
+    const restarted = new Apis(f.db, f.sources, f.config)
+    try {
+      restarted.startSchedules()
+      await f.settle(() => ready(restarted) && !f.db.prepare("SELECT 1 FROM api_row_filter WHERE type = 'datetime'").get()
+        && !f.db.prepare("SELECT 1 FROM api_row_index WHERE type = 'datetime'").get())
+      for (const id of [manual.id, snapshot.id]) assert.equal(f.db.prepare('SELECT count(DISTINCT value) AS n FROM api_row_filter WHERE api_id = ?').get(id)!.n, 3)
+      for (const path of ['/open/manual', '/open/snapshot']) for (const at of [local, utc, offset]) assert.deepEqual(await ids(path, at), [1, 2, 3], `${path} ${at}`)
+    } finally { restarted.stopSchedules(); await restarted.close() }
+  } finally { await f.close() }
+})
+
+test('moving rows gives the order of a list whose items are moved, however often; one change of the order at a time', async () => {
+  const f = fixture()
+  try {
+    const source = f.sources.save(DEFAULT_TENANT, undefined, { name: 'unused', host: 'localhost', database: 'unused', username: 'unused', password: 'unused' })
+    const api = f.apis.save(DEFAULT_TENANT, undefined, { name: 'snapshot', code: 'snapshot', path: '/open/snapshot', mode: 'SNAPSHOT', auth: 'PUBLIC', enabled: true,
+      datasourceId: source.id, sql: 'SELECT 1 AS id', keyFields: ['id'], cron: '0 0 3 * * *', fields: [{ name: 'id', type: 'integer' }], filters: [] })
+    const insert = f.db.prepare("INSERT INTO api_row (api_id, row_key, data, position, updated_at) VALUES (?, ?, json_object('id', ?), ?, 'now')")
+    const order: number[] = []
+    for (let id = 1; id <= 9; id++) { insert.run(api.id, `k${id}`, id, id); order.push(id) }
+    const stored = () => (f.db.prepare('SELECT row_key AS key FROM api_row WHERE api_id = ? ORDER BY sort IS NULL, sort, position').all(api.id) as { key: string }[]).map(row => Number(row.key.slice(1)))
+    const move = async (id: number, position: number) => {
+      await f.apis.moveRow(DEFAULT_TENANT, api.id, `k${id}`, position)
+      order.splice(order.indexOf(id), 1)
+      order.splice(Math.min(position, order.length + 1) - 1, 0, id)
+      assert.deepEqual(stored(), order, `${id} to ${position}`)
+    }
+    for (const [id, position] of [[3, 1], [3, 1], [3, 9], [9, 2], [1, 5], [1, 100]]) await move(id, position)
+    // Always between the same two neighbours: the numbers between them run out, and the rows are numbered again.
+    for (let i = 0; i < 130; i++) await move(order.at(-1)!, 2)
+    for (let i = 0; i < 60; i++) await move(1 + (i * 5) % 9, 1 + (i * 7) % 9)
+    assert.deepEqual((await f.open('/open/snapshot')).json.data.map((row: { id: number }) => row.id), order)
+
+    const [first, second] = await Promise.allSettled([f.apis.moveRow(DEFAULT_TENANT, api.id, 'k1', 1), f.apis.moveRow(DEFAULT_TENANT, api.id, 'k2', 1)])
+    assert.equal(first.status, 'fulfilled')
+    assert.equal((second as PromiseRejectedResult).reason.status, 409)
+    await assert.rejects(f.apis.moveRow(DEFAULT_TENANT, api.id, 'none', 1), /记录不存在/)
+    await f.apis.resetSort(DEFAULT_TENANT, api.id)
+    assert.deepEqual(stored(), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+  } finally { await f.close() }
+})
+
+test('filters changed while their indexes are built all get one', async () => {
+  const f = fixture()
+  try {
+    const source = f.sources.save(DEFAULT_TENANT, undefined, { name: 'unused', host: 'localhost', database: 'unused', username: 'unused', password: 'unused' })
+    const api = f.apis.save(DEFAULT_TENANT, undefined, { name: 'snapshot', code: 'snapshot', path: '/open/snapshot', mode: 'SNAPSHOT', auth: 'PUBLIC', enabled: true,
+      datasourceId: source.id, sql: 'SELECT 1 AS id', keyFields: ['id'], cron: '0 0 3 * * *', fields: ['a', 'b', 'c'].map(name => ({ name, type: 'string' })), filters: [] })
+    f.db.prepare(`WITH RECURSIVE items(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM items WHERE id < 20000)
+      INSERT INTO api_row (api_id, row_key, data, position, updated_at) SELECT ?, printf('key-%05d', id), json_object('a', id, 'b', id % 9, 'c', id % 5), id, 'now' FROM items`).run(api.id)
+    const change = (filters: string[]) => {
+      const current = f.apis.get(DEFAULT_TENANT, api.id)
+      f.apis.save(DEFAULT_TENANT, api.id, { ...current, filters, version: current.version, projectVersion: current.projectVersion } as never)
+    }
+    change(['a', 'b'])
+    await f.settle(() => f.apis.indexState(DEFAULT_TENANT, api.id)[0].built > 0)
+    assert.equal(f.apis.indexState(DEFAULT_TENANT, api.id)[0].status, 'BUILDING')
+    change(['b', 'c'])
+    await f.settle(() => f.apis.indexState(DEFAULT_TENANT, api.id).every(index => index.status === 'READY'))
+    assert.deepEqual(f.apis.indexState(DEFAULT_TENANT, api.id).map(index => [index.name, index.rows]), [['b', 20000], ['c', 20000]])
+  } finally { await f.close() }
+})
+
+test('the row list finds numbers and booleans as they are shown', async () => {
+  const f = fixture()
+  try {
+    const api = f.apis.save(DEFAULT_TENANT, undefined, { name: 'manual', code: 'manual', path: '/open/manual', mode: 'MANUAL', auth: 'PUBLIC', enabled: true,
+      fields: [{ name: 'id', type: 'integer' }, { name: 'amount', type: 'decimal' }, { name: 'ok', type: 'boolean' }], filters: [] })
+    const insert = f.db.prepare('INSERT INTO api_row (api_id, generation, row_key, data, position, updated_at) SELECT id, row_generation, ?, ?, ?, ? FROM api')
+    insert.run('a', '{"id":7,"amount":12345678901234567.89,"ok":true}', 1, 'now')
+    insert.run('b', '{"id":8,"amount":3200.50,"ok":false,"note":"100% _x"}', 2, 'now') // as a sync stores a numeric(12,2)
+    const found = async (search: string) => (await f.apis.rows(DEFAULT_TENANT, api.id, 1, 50, search)).items.map(item => item.key)
+    for (const [search, keys] of [['3200.50', ['b']], ['12345678901234567.89', ['a']], ['true', ['a']], ['FALSE', ['b']], ['0% _', ['b']], ['%', ['b']], ['9999', []]] as const) {
+      assert.deepEqual(await found(search), keys, search)
+    }
+  } finally { await f.close() }
+})
+
+test('a call that comes just as an idle row reader is stopped gets another one', async () => {
+  const f = fixture(), real = globalThis.setTimeout
+  try {
+    const api = f.apis.save(DEFAULT_TENANT, undefined, { name: 'manual', code: 'manual', path: '/open/manual', mode: 'MANUAL', auth: 'PUBLIC', enabled: true, fields: [{ name: 'id', type: 'integer' }], filters: [] })
+    f.apis.createRow(DEFAULT_TENANT, api.id, { id: 1 })
+    // The idle time (60 seconds) passes at once.
+    let stopped: Promise<{ status: number }> | undefined
+    globalThis.setTimeout = ((fn: () => void, ms: number) => ms === 60_000
+      ? real(() => { fn(); stopped ??= f.open('/open/manual') }, 10) : real(fn, ms)) as never
+    assert.equal((await f.open('/open/manual')).status, 200)
+    await f.settle(() => stopped !== undefined)
+    assert.equal((await stopped)!.status, 200)
+  } finally { globalThis.setTimeout = real; await f.close() }
 })

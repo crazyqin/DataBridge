@@ -672,7 +672,8 @@ export function transaction<T>(db: Db, fn: () => T): T {
     db.exec('COMMIT')
     return result
   } catch (error) {
-    db.exec('ROLLBACK')
+    // After some errors (a full disk) SQLite has rolled back already; the error to report is the first one.
+    if (db.isTransaction) db.exec('ROLLBACK')
     throw error
   }
 }

@@ -48,21 +48,27 @@ watch(() => props.failedWindow, value => {
   load()
 })
 
+/** The filters of the calls listed; 加载更多 continues with them, not with ones chosen since. */
+let listed = ''
 async function load(more = false) {
   const current = ++sequence
   loading.value = true
   try {
-    const params = new URLSearchParams()
-    if (filter.apiId) params.set('apiId', String(filter.apiId))
-    if (filter.ok !== undefined) params.set('ok', String(filter.ok))
-    if (filter.origin) params.set('origin', filter.origin)
-    if (filter.range) {
-      params.set('from', filter.range[0].toISOString())
-      params.set('to', filter.range[1].toISOString())
+    const params = new URLSearchParams(more ? listed : '')
+    if (!more) {
+      if (filter.apiId) params.set('apiId', String(filter.apiId))
+      if (filter.ok !== undefined) params.set('ok', String(filter.ok))
+      if (filter.origin) params.set('origin', filter.origin)
+      if (filter.range) {
+        params.set('from', filter.range[0].toISOString())
+        params.set('to', filter.range[1].toISOString())
+      }
     }
+    const filters = params.toString()
     if (more && nextBefore.value) params.set('before', String(nextBefore.value))
     const page = await request<{ items: LogItem[]; nextBefore: number | null }>(`/admin/logs?${params}`)
     if (current !== sequence) return
+    listed = filters
     items.value = more ? [...items.value, ...page.items] : page.items
     nextBefore.value = page.nextBefore
   } finally { if (current === sequence) loading.value = false }
@@ -139,7 +145,7 @@ onMounted(async () => {
         <div><dt>接口名称</dt><dd>{{ detail.request?.api?.name || apiName(detailRow.apiId) }}<span v-if="detail.request?.api?.id || detailRow.apiId"> · #{{ detail.request?.api?.id || detailRow.apiId }}</span></dd></div>
         <div><dt>调用时间</dt><dd>{{ formatTime(detailRow.at) }}</dd></div>
         <div v-if="detailRow.testBy"><dt>来源</dt><dd>管理页面测试 · 操作账号 {{ detailRow.testBy }}</dd></div>
-        <div v-if="detail.request?.api"><dt>接口编码 / 版本</dt><dd>{{ detail.request.api.code }} · v{{ detail.request.api.version }}</dd></div>
+        <div v-if="detail.request?.api"><dt>接口编码 / 版本</dt><dd>{{ detail.request.api.code || '（未保存）' }} · v{{ detail.request.api.version }}</dd></div>
         <div><dt>数据模式</dt><dd>{{ MODE_LABELS[detailRow.mode as Api['mode']] || detailRow.mode || '未匹配接口' }}</dd></div>
         <div><dt>来源 IP</dt><dd>{{ detail.request?.clientAddress && detail.request.clientAddress !== 'unknown' ? detail.request.clientAddress : '未记录' }}</dd></div>
         <div v-if="detail.request?.api"><dt>访问方式</dt><dd>{{ authLabels[detail.request.api.auth] }}</dd></div>

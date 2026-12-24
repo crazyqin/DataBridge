@@ -89,6 +89,8 @@ export class Sources {
       if (current.version !== version) throw conflict('数据源已被修改，请刷新后再保存')
       // The people of a shared directory decide access in other tenants too; see Directory.guardShared.
       if (!actor.platformAdmin && this.directoryConfig(tenantId, true)?.datasourceId === id) throw forbidden('共享的人员目录使用的数据源只能由平台管理员修改')
+      // Otherwise whoever may edit the data source could have the saved password sent to a server of their own.
+      if (!password && (host.toLowerCase() !== current.host.toLowerCase() || port !== current.port)) throw bad('修改主机或端口后，请重新填写密码')
       const secret = password ? encrypt(this.config.secretKey, password) : current.password
       this.db.prepare(`UPDATE datasource SET name = ?, host = ?, port = ?, database = ?, username = ?, password = ?, ssl = ?,
         enabled = ?, version = version + 1, updated_at = ? WHERE id = ?`)

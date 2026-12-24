@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync, statfsSync, statSync } from 'node:fs'
 import { mkdir, open, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -17,6 +18,13 @@ interface Task { job: ExportJob; directory: string; worker?: Worker; timer?: Nod
 const OWNED_DIRECTORY = /^[0-9a-f]{8}-[0-9a-f-]{27}$/
 const RETENTION_MS = 60 * 60 * 1000
 const TIMEOUT_MS = 30 * 60 * 1000
+/** Free space an export leaves on the disk: above the 1 GiB below which syncs pause (see Checkpointer), so that it never holds them up. */
+const KEEP_FREE_BYTES = 1536 * 1024 * 1024
+export const LOW_DISK = '磁盘剩余空间不足，无法完成导出，请清理磁盘后重试'
+export function freeBytes(path: string): number {
+  const disk = statfsSync(path)
+  return Number(disk.bavail) * Number(disk.bsize)
+}
 
 /** Whose data an export holds: one tenant's, or with null everything (platform administrators). */
 export type ExportOwner = { tenantId: number; code: string } | null
@@ -27,11 +35,16 @@ const MAX_TENANT_RUNNING = 3
 export class Exports {
   private readonly config: Config
   private readonly root: string
+  private readonly keepFreeBytes: number
   private readonly tasks = new Map<string, Task>()
   private initialization?: Promise<void>
   private closing = false
 
-  constructor(config: Config) { this.config = config; this.root = join(config.dataDir, '.exports') }
+  constructor(config: Config, options: { keepFreeBytes?: number } = {}) {
+    this.config = config
+    this.root = join(config.dataDir, '.exports')
+    this.keepFreeBytes = options.keepFreeBytes ?? KEEP_FREE_BYTES
+  }
 
   initialize() {
     return this.initialization ??= (async () => {
@@ -68,6 +81,10 @@ export class Exports {
     if (owner && [...this.tasks.values()].filter(task => task.job.status === 'RUNNING' && task.job.tenantId !== null).length >= MAX_TENANT_RUNNING) {
       throw new HttpError(503, '导出任务较多，请稍后重试')
     }
+    // The first step copies the database; how much its rows take as text shows only while they are written, so the
+    // worker keeps checking and gives up before the disk is short.
+    const size = (file: string) => existsSync(file) ? statSync(file).size : 0
+    if (freeBytes(this.root) < this.keepFreeBytes + size(this.config.dbFile) + size(`${this.config.dbFile}-wal`)) throw new HttpError(507, LOW_DISK)
     // Reserve the running slot before any await, including directory creation.
     const id = randomUUID(), createdAt = new Date().toISOString()
     const stamp = createdAt.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
@@ -86,6 +103,7 @@ export class Exports {
       const worker = new Worker(new URL('./export-worker.ts', import.meta.url), { workerData: {
         dbFile: this.config.dbFile, directory: task.directory, secretKey: this.config.secretKey, tenantId: owner?.tenantId ?? null,
         timezone: this.config.timezone, logRetentionDays: this.config.logRetentionDays, filename: task.job.filename,
+        keepFreeBytes: this.keepFreeBytes,
       } })
       task.worker = worker
       // The exit handler reports the failure, so it knows the termination was a timeout.
@@ -102,7 +120,7 @@ export class Exports {
           this.expire(task)
         }
       })
-      worker.on('error', () => { void this.fail(task, '导出失败，请检查磁盘空间和配置数据后重试') })
+      worker.on('error', error => { void this.fail(task, error.message === LOW_DISK ? LOW_DISK : '导出失败，请检查磁盘空间和配置数据后重试') })
       worker.on('exit', () => {
         task.worker = undefined
         if (task.job.status === 'RUNNING') void this.fail(task, task.timedOut ? '导出超时，请检查数据规模和磁盘空间后重试' : '导出未完成，请重新生成')

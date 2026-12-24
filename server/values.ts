@@ -40,6 +40,19 @@ function canonicalDatetime(text: string): string | undefined {
   return `${utc.toISOString().slice(0, 19)}${suffix}Z`
 }
 
+/**
+ * A canonical datetime as UTC, to compare one without an offset with one that has it: without, it is in the server's
+ * time zone (TZ), as in the data source sessions of realtime queries.
+ */
+export function utcDatetime(canonical: string): string {
+  if (canonical.endsWith('Z')) return canonical
+  const [date, fraction] = canonical.split('.')
+  const [year, month, day, hour, minute, second] = date.split(/[-T:]/).map(Number)
+  const local = new Date(2000, 0, 1, hour, minute, second)
+  local.setFullYear(year, month - 1, day) // not in the constructor, which takes the years 0 to 99 as 1900 to 1999
+  return `${local.toISOString().slice(0, -5)}${fraction ? `.${fraction}` : ''}Z`
+}
+
 /** Converts a value to the canonical form of a field type; throws 400 when it does not fit. */
 export function convert(value: Json, type: FieldType, name: string): Json {
   const invalid = () => bad(`${name} 不是有效的 ${type} 值`)

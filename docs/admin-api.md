@@ -88,14 +88,14 @@
 | GET | `/admin/tenants` | 租户列表，含 `apiCount`、`memberCount` |
 | POST | `/admin/tenants` | 新建：`{code, name, maxConcurrentQueries?, maxConcurrentSql?, adminUsername? \| newAdmin?: {username, password}}`。`newAdmin` 同时创建管理员账号；任一步失败则都不创建 |
 | PUT | `/admin/tenants/:id` | `{name, maxConcurrentQueries, maxConcurrentSql, version}`；`maxConcurrentQueries` 为 `null` 时使用 `MAX_CONCURRENT_QUERIES`，`maxConcurrentSql` 为 `null` 时使用自助 SQL 设置中的租户默认值 |
-| POST | `/admin/tenants/:id/enable` / `disable` | 启用、停用（默认空间不能停用） |
+| POST | `/admin/tenants/:id/enable` / `disable` | 启用、停用（默认空间不能停用；其他租户正在使用其共享的人员目录时返回 409） |
 | DELETE | `/admin/tenants/:id` | 删除已停用的租户，202；数据在后台清理 |
 | GET | `/admin/users` | 账号列表，含 `platformAdmin` 和所属租户 |
 | POST | `/admin/users` | `{username, password, platformAdmin?}` |
 | PUT | `/admin/users/:username/password` | 重置他人密码：`{password}`，204 |
 | PUT | `/admin/users/:username/platform-admin` | `{platformAdmin}`；不能取消自己的 |
 | DELETE | `/admin/users/:username` | 删除账号，204；不能删除自己。账号是某个仍有其他成员的租户唯一的管理员时返回 409，消息中列出这些租户 |
-| GET/POST | `/admin/exports` | 完整导出（全部租户，含加密密钥）：列表 / 开始（202） |
+| GET/POST | `/admin/exports` | 完整导出（全部租户，含加密密钥）：列表 / 开始（202；磁盘剩余空间不足 507） |
 | GET | `/admin/exports/:id`、`/admin/exports/:id/download` | 任务状态、下载 |
 | DELETE | `/admin/exports/:id` | 删除导出任务 |
 | GET | `/admin/sql-settings` | 自助 SQL 接口的设置：并发 `databaseLimit`、`tenantLimit`、`userLimit`、`queueSeconds`、`queueMax`，结果大小 `maxResultMb`、`maxRowMb`，`version`，以及 `databases`（每个「主机:端口/库名」的单独上限 `limit`、使用它的数据源、当前 `running` / `waiting`） |
@@ -120,11 +120,11 @@
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/admin/datasources` | 成员 | 数据源列表（不含密码）。成员只得到 `id`、`name`、`enabled`、`version` 和时间，不含地址、库名和账号 |
-| POST / PUT / DELETE | `/admin/datasources[/:id]` | 管理员 | `{name, host, port, database, username, password, ssl, enabled, version}`；更新时密码留空保留原值。共享人员目录所用的数据源只有平台管理员能修改（403） |
+| POST / PUT / DELETE | `/admin/datasources[/:id]` | 管理员 | `{name, host, port, database, username, password, ssl, enabled, version}`；更新时密码留空保留原值，但修改 `host` 或 `port` 时必须重新填写（400）。共享人员目录所用的数据源只有平台管理员能修改（403） |
 | POST | `/admin/datasources/:id/test` | 管理员 | 测试连接 |
 | GET | `/admin/connections` | 成员 | 本租户连接及其他租户共享的连接；不含地址和凭据。`owned: false` 表示只能选用 |
 | GET | `/admin/connections/:id` | 管理员 | 本租户连接的完整配置（Studio 服务凭据不返回） |
-| POST / PUT / DELETE | `/admin/connections[/:id]` | 管理员 | `{kind, name, config, shared?, version}`。`shared` 仅平台管理员可设置；共享的连接只有平台管理员能修改或删除 |
+| POST / PUT / DELETE | `/admin/connections[/:id]` | 管理员 | `{kind, name, config, shared?, version}`。`shared` 仅平台管理员可设置；共享的连接只有平台管理员能修改或删除。修改 Studio 连接的 `baseUrl` 到其他服务器时必须重新填写 `serviceToken`（400） |
 | POST | `/admin/external-auth/test` | 成员 | 测试身份验证：`{connectionId}`，或管理员测试未保存的 `{externalAuth}`；凭证放在 `X-DataBridge-Test-Credential` |
 
 ## 6. 人员目录
@@ -157,15 +157,15 @@
 | --- | --- | --- | --- |
 | GET | `/admin/api-docs` | 成员 | 本租户已启用接口的 OpenAPI 3.0 文档 |
 | GET | `/admin/apis` | 成员 | 接口列表（不含连接配置） |
-| GET / POST / PUT / DELETE | `/admin/apis[/:id]` | 成员 | 接口配置。`auth` 为 `EXTERNAL` 时必须提供 `authConnectionId`，星辰模式必须提供 `xingchenConnectionId`；不再接受内嵌的身份服务或平台地址。`accessPolicy.ruleSetId` 指向本租户的授权规则集时，按规则集当前的规则授权，`allow`、`deny` 保存为空；人员授权关闭时不保存 `ruleSetId`。`mode: "SQL"`（自助 SQL）只有租户管理员可以新建、修改、删除，需要 `auth: "EXTERNAL"`、开启的 `accessPolicy` 和 `datasourceId`，可选 `searchPath`；`timeoutSeconds` 1～300（默认 60），`maxRows` 1～10000（默认 1000） |
+| GET / POST / PUT / DELETE | `/admin/apis[/:id]` | 成员 | 接口配置。`code` 留空时按 `path` 生成，重复时加序号。`auth` 为 `EXTERNAL` 时必须提供 `authConnectionId`，星辰模式必须提供 `xingchenConnectionId`；不再接受内嵌的身份服务或平台地址。`accessPolicy.ruleSetId` 指向本租户的授权规则集时，按规则集当前的规则授权，`allow`、`deny` 保存为空；人员授权关闭时不保存 `ruleSetId`。`mode: "SQL"`（自助 SQL）只有租户管理员可以新建、修改、删除，需要 `auth: "EXTERNAL"`、开启的 `accessPolicy` 和 `datasourceId`，可选 `searchPath`；`timeoutSeconds` 1～300（默认 60），`maxRows` 1～10000（默认 1000） |
 | POST | `/admin/apis/:id/enable` / `disable` / `copy` / `sync` | 成员 | 启用、停用、复制（201）、立即同步；自助 SQL 接口需要租户管理员 |
 | POST | `/admin/apis/test` | 成员 | `{api, params}`，测试编辑中的配置；身份凭证放在 `X-DataBridge-Test-Credential`。自助 SQL 接口（租户管理员）的 `params` 为 `{sql, maxRows?}`，返回 `columns`、`rows`、`truncated`、`queuedMs`；SQL 出错时 400 响应带 `error`。实时查询和自助 SQL 的测试结果另含 `rowsJson`：与接口实际返回一致的结果 JSON 文本（`rows` 中浏览器会丢失精度的数字以字符串表示，`rowsJson` 保留原始数字） |
 | GET | `/admin/apis/:id/sync-history` | 成员 | 同步记录（游标分页，`limit` 默认 50，最大 200） |
 | GET | `/admin/apis/:id/rows?search=` | 成员 | 数据行（页码分页，`pageSize` 默认 50，最大 200；另含 `allTotal`） |
 | POST / PUT / DELETE | `/admin/apis/:id/rows[/:key]` | 成员 | 手工数据：新增 `{字段…}`；修改 `{version, data}`；删除 `?version=` |
 | PATCH | `/admin/apis/:id/rows/:key/remark` | 成员 | `{version, remark}` |
-| POST | `/admin/apis/:id/rows/:key/move` | 成员 | `{position}`，204 |
-| DELETE | `/admin/apis/:id/sort` | 成员 | 恢复默认排序，204 |
+| POST | `/admin/apis/:id/rows/:key/move` | 成员 | `{position}`，204；同步或另一次排序调整正在进行时 409 |
+| DELETE | `/admin/apis/:id/sort` | 成员 | 恢复默认排序，204；冲突情况同上 |
 | GET / POST | `/admin/projects` | 成员 | 项目列表（含 `apiCount`）、新建 `{name, description}` |
 | PUT / DELETE | `/admin/projects/:id` | 成员 | `{name, description, version}` |
 | PATCH | `/admin/projects/:id/apis` | 成员 | `{operation: "add" \| "remove", apiIds}`，每批最多 500 个 |

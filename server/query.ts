@@ -36,6 +36,9 @@ export const typeParsers = {
   },
 }
 
+/** The message when the database could not be reached or signed in to; its detail names the server or the account. */
+export const CONNECTION_FAILED = '数据源连接失败'
+
 export class SourceError extends HttpError {
   readonly detail: string
   constructor(status: number, message: string, detail: string) {
@@ -51,7 +54,7 @@ function sourceError(error: unknown): HttpError {
   if (e.code === '57014') return new SourceError(504, '数据源查询超时', detail)
   if (e.code === '25006') return new SourceError(400, 'SQL 只能读取数据', detail)
   const sqlState = e.code && /^[0-9A-Z]{5}$/.test(e.code) ? e.code : undefined
-  if (!sqlState || /^(08|28|3D|53|57P)/.test(sqlState)) return new SourceError(502, '数据源连接失败', detail)
+  if (!sqlState || /^(08|28|3D|53|57P)/.test(sqlState)) return new SourceError(502, CONNECTION_FAILED, detail)
   return new SourceError(502, '数据源查询失败', detail)
 }
 

@@ -35,6 +35,7 @@ const storage = ref<Storage>()
 const loading = ref(false)
 const auto = ref(true)
 let timer = 0
+let disposed = false
 
 const checkpointLabels = { running: '运行中', restarting: '重启中（暂由提交时回写）', fallback: '已停用（由提交时回写）', stopped: '已停止' }
 const apiName = (id: number) => state.value?.latency.apis.find(api => api.apiId === id)?.name ?? `#${id}`
@@ -71,6 +72,7 @@ async function load(quiet = false) {
 }
 function schedule() {
   clearTimeout(timer)
+  if (disposed) return // left while a request was on its way
   if (auto.value || storage.value?.running) timer = window.setTimeout(() => void load(true).catch(() => schedule()), storage.value?.running ? 2000 : 10_000)
 }
 async function refreshStorage() {
@@ -79,7 +81,7 @@ async function refreshStorage() {
 }
 
 onMounted(() => load())
-onBeforeUnmount(() => clearTimeout(timer))
+onBeforeUnmount(() => { disposed = true; clearTimeout(timer) })
 </script>
 
 <template>

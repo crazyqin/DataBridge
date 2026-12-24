@@ -16,7 +16,7 @@ import { bad, forbidden, HttpError, notFound, unauthorized } from './errors.ts'
 import { body, cursor, id, integer, paging } from './input.ts'
 import { isObject, parse, stringify, stringifyForBrowser, type Json, type JsonObject } from './json.ts'
 import type { Logs, LogView } from './logs.ts'
-import { emptyTiming, SourceError, SqlError, type SqlResult } from './query.ts'
+import { CONNECTION_FAILED, emptyTiming, SourceError, SqlError, type SqlResult } from './query.ts'
 import { emptySqlTrace, SqlRunner } from './sql-api.ts'
 import type { QueryIdentity } from './external-auth.ts'
 import type { Sources } from './sources.ts'
@@ -29,6 +29,7 @@ import { pause } from './row-store.ts'
 import type { OpenResult } from './row-worker.ts'
 import { validatePolicy, validateRules, type AccessDecision } from './access.ts'
 import { DEFAULT_TENANT, type Scope } from './tenants.ts'
+import { loggedSql } from './sql.ts'
 import { TenantSlots } from './slots.ts'
 import { openApi } from './openapi.ts'
 import { Tours } from './tours.ts'
@@ -112,8 +113,14 @@ async function readJson(c: Ctx): Promise<JsonObject> {
   return body(value)
 }
 
-/** Data-source errors carry PostgreSQL's message; only administrators get to see it. */
-function withDetail(error: unknown): never {
+/** What a tenant member sees of a data source that cannot be reached: not its address or account. */
+const HIDDEN_CONNECTION_ERROR = `${CONNECTION_FAILED}，请联系租户管理员检查数据源`
+/** A stored message (a sync's) as a tenant member may see it. */
+const memberMessage = (message: string | null) => message?.startsWith(`${CONNECTION_FAILED}：`) ? HIDDEN_CONNECTION_ERROR : message
+
+/** Data-source errors with PostgreSQL's message, for the administration pages; open calls never carry it. */
+function withDetail(error: unknown, member = false): never {
+  if (member && error instanceof SourceError && error.message === CONNECTION_FAILED) throw new HttpError(error.status, HIDDEN_CONNECTION_ERROR)
   if (error instanceof SourceError) throw new HttpError(error.status, `${error.message}：${error.detail}`)
   throw error
 }
@@ -297,13 +304,14 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   const sqlApiAdmin = (c: Ctx, ...modes: unknown[]) => {
     if (modes.includes('SQL') && c.get('scope')?.role !== 'ADMIN') throw forbidden('自助 SQL 接口只有租户管理员可以配置和测试')
   }
+  const isMember = (c: Ctx) => c.get('scope')!.role !== 'ADMIN'
   /** An API as the user may see it: members get no connection settings, which hold verifier secrets and addresses. */
   /** Another tenant's shared connection is hidden from everyone but platform administrators. */
   const apiView = (c: Ctx, api: Api) => {
     const scope = c.get('scope')!
     const foreign = (id: number | null) => id !== null && !scope.platformAdmin && apis.connections.owner(id) !== scope.tenantId
-    const member = scope.role !== 'ADMIN'
-    return { ...api, externalAuth: member || foreign(api.authConnectionId) ? null : api.externalAuth,
+    const member = isMember(c)
+    return { ...api, syncError: member ? memberMessage(api.syncError) : api.syncError, externalAuth: member || foreign(api.authConnectionId) ? null : api.externalAuth,
       xingchen: api.xingchen && (member || foreign(api.xingchenConnectionId) ? { ...api.xingchen, baseUrl: '' } : api.xingchen) }
   }
   /** Who changes something that may be shared with every tenant (connections, the staff directory and its data source). */
@@ -496,7 +504,10 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.put('/admin/directory/source', audited('切换人员目录来源'), tenantAdmin, async c => admin(c, apis.directory.useShared(tenantOf(c), await readJson(c))))
   app.post('/admin/directory/preview', audited('预览人员目录'), tenantAdmin, async c => admin(c, await apis.directory.preview(tenantOf(c), await readJson(c)).catch(withDetail)))
   app.post('/admin/directory/sync', audited('同步人员目录'), tenantAdmin, async c => admin(c, await apis.directory.sync(tenantOf(c)).catch(withDetail)))
-  app.get('/admin/directory/history', c => admin(c, apis.directory.history(tenantOf(c), cursor(c.req.query(), 200, 50))))
+  app.get('/admin/directory/history', c => {
+    const page = apis.directory.history(tenantOf(c), cursor(c.req.query(), 200, 50))
+    return admin(c, isMember(c) ? { ...page, items: page.items.map(item => ({ ...item, error: memberMessage(item.error) })) } : page)
+  })
   app.get('/admin/directory/members', c => admin(c, apis.directory.members(tenantOf(c), (c.req.query('search') ?? '').slice(0, 200), paging(c.req.query(), 200, 50))))
   app.get('/admin/directory/options', c => admin(c, apis.directory.options(tenantOf(c))))
   app.get('/admin/directory/parameters', c => admin(c, apis.directory.parameters(tenantOf(c))))
@@ -564,8 +575,9 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   })
   // The tenant's enabled open APIs for callers, as OpenAPI 3.0; only signed-in members can read it.
   app.get('/admin/api-docs', c => admin(c, openApi(apis.list(tenantOf(c)),
-    { tenant: tenants.get(tenantOf(c)).name, origin: new URL(c.req.url).origin })))
-  app.get('/admin/apis', c => admin(c, apis.list(tenantOf(c)).map(api => ({ ...api, externalAuth: null, xingchen: null }))))
+    { tenant: tenants.get(tenantOf(c)).name, origin: isHttps(c) ? new URL(c.req.url).origin.replace(/^http:/, 'https:') : new URL(c.req.url).origin })))
+  app.get('/admin/apis', c => admin(c, apis.list(tenantOf(c)).map(api => ({ ...api, externalAuth: null, xingchen: null,
+    syncError: isMember(c) ? memberMessage(api.syncError) : api.syncError }))))
   app.post('/admin/apis', audited('新建接口', 'api'), async c => {
     const input = await readJson(c)
     sqlApiAdmin(c, input.mode)
@@ -641,7 +653,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       return admin(c, { elapsedMs: Math.round(performance.now() - started), response: parse(await response.text()),
         externalAuthTrace: c.get('externalAuthTrace'), authorization: c.get('authorization') })
     }
-    const rows = await apis.realtime({ ...draft, tenantId }, body(input.params ?? {}), { truncate: true, identity }).catch(withDetail)
+    const rows = await apis.realtime({ ...draft, tenantId }, body(input.params ?? {}), { truncate: true, identity }).catch(error => withDetail(error, isMember(c)))
     // rowsJson is the result as the API returns it: the admin JSON sends numbers a browser would round as strings.
     return admin(c, { elapsedMs: Math.round(performance.now() - started), count: rows.length, rows, rowsJson: stringify(rows),
       authorization: c.get('authorization'), ...(c.get('externalAuthTrace') ? { externalAuthTrace: c.get('externalAuthTrace') } : {}) })
@@ -656,7 +668,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     const at = now(), started = performance.now()
     const trace = emptySqlTrace()
     // The statement is kept even when the test stops before running it (identity or authorization failed).
-    if (isObject(params) && typeof params.sql === 'string') trace.text = params.sql
+    if (isObject(params) && typeof params.sql === 'string') trace.text = loggedSql(params.sql)
     let apiId: number | null = null, version = 0
     if (typeof submitted.id === 'number' && Number.isSafeInteger(submitted.id)) {
       try { ({ id: apiId, version } = apis.get(tenantId, submitted.id)) } catch { apiId = null }
@@ -705,8 +717,11 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.post('/admin/apis/:id/enable', audited('启用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), changeable(c), true))))
   app.post('/admin/apis/:id/disable', audited('停用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), changeable(c), false))))
   app.post('/admin/apis/:id/copy', audited('复制接口', 'api'), c => admin(c, apiView(c, apis.copy(tenantOf(c), changeable(c))), 201))
-  app.post('/admin/apis/:id/sync', audited('立即同步', 'api'), async c => admin(c, await apis.sync(tenantOf(c), id(c.req.param('id'))).catch(withDetail)))
-  app.get('/admin/apis/:id/sync-history', c => admin(c, apis.syncHistory(tenantOf(c), id(c.req.param('id')), cursor(c.req.query(), 200, 50))))
+  app.post('/admin/apis/:id/sync', audited('立即同步', 'api'), async c => admin(c, await apis.sync(tenantOf(c), id(c.req.param('id'))).catch(error => withDetail(error, isMember(c)))))
+  app.get('/admin/apis/:id/sync-history', c => {
+    const page = apis.syncHistory(tenantOf(c), id(c.req.param('id')), cursor(c.req.query(), 200, 50))
+    return admin(c, isMember(c) ? { ...page, items: page.items.map(item => ({ ...item, error: memberMessage(item.error) })) } : page)
+  })
   app.get('/admin/apis/:id/index', c => admin(c, apis.indexState(tenantOf(c), id(c.req.param('id')))))
   app.post('/admin/apis/:id/index/rebuild', audited('重建筛选索引', 'api'), c => admin(c, apis.rebuildIndexes(tenantOf(c), changeable(c))))
 
@@ -734,11 +749,11 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   })
   app.post('/admin/apis/:id/rows/:key/move', audited('调整行顺序', 'api'), async c => {
     const position = integer(await readJson(c), 'position', '位置', 1, Number.MAX_SAFE_INTEGER)
-    apis.moveRow(tenantOf(c), id(c.req.param('id')), c.req.param('key'), position)
+    await apis.moveRow(tenantOf(c), id(c.req.param('id')), c.req.param('key'), position)
     return c.body(null, 204)
   })
-  app.delete('/admin/apis/:id/sort', audited('恢复默认排序', 'api'), c => {
-    apis.resetSort(tenantOf(c), id(c.req.param('id')))
+  app.delete('/admin/apis/:id/sort', audited('恢复默认排序', 'api'), async c => {
+    await apis.resetSort(tenantOf(c), id(c.req.param('id')))
     return c.body(null, 204)
   })
 

@@ -12,7 +12,7 @@ import { Apis } from '../server/apis.ts'
 import { Auth } from '../server/auth.ts'
 import { Logs } from '../server/logs.ts'
 import { createApp } from '../server/app.ts'
-import { checkQuery } from '../server/sql.ts'
+import { checkQuery, loggedSql } from '../server/sql.ts'
 import { SqlSlots, type SqlLimits } from '../server/slots.ts'
 import { nextBatchSize } from '../server/query.ts'
 import { DEFAULT_TENANT } from '../server/tenants.ts'
@@ -442,4 +442,14 @@ test('SQL API calls run as the account, read only, with the database\'s own erro
     await root.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE; DROP ROLE IF EXISTS ${role}`).catch(() => {})
     await root.end()
   }
+})
+
+test('the call log keeps a statement whole, unless it was refused for its length', () => {
+  const longest = `SELECT '${'x'.repeat(100_000 - 9)}'`
+  assert.equal(longest.length, 100_000)
+  assert.equal(loggedSql(longest), longest)
+  assert.throws(() => checkQuery(longest + ' '), /过长/)
+  const kept = loggedSql('SELECT 1 -- ' + 'x'.repeat(5_000_000))
+  assert.ok(kept.startsWith('SELECT 1 -- x') && kept.length < 8200)
+  assert.match(kept, /原文 5000012 个字符/)
 })

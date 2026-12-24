@@ -489,9 +489,68 @@ test('a platform administrator shares one staff directory; each tenant decides a
     const other = (await s('POST', '/admin/datasources', { name: 'CRM', host: 'crm.example.invalid', database: 'crm', username: 'reader', password: 'synthetic-password' })).json
     assert.equal((await s('PUT', `/admin/datasources/${other.id}`, { ...other, name: 'CRM 主库' })).status, 200, 'other data sources stay the tenant\'s')
     assert.equal((await admin('PUT', '/admin/directory/source', { useShared: true })).json.sharedDirectory.name, '销售')
+    // Disabled, its directory would not be synced any more: refused while another tenant uses it.
+    const disabled = await admin('POST', `/admin/tenants/${sales}/disable`)
+    assert.equal(disabled.status, 409)
+    assert.match(disabled.json.message, /其他租户正在使用/)
+    assert.equal((await admin('PUT', '/admin/directory/source', { useShared: false })).status, 200)
     assert.equal((await admin('POST', `/admin/tenants/${sales}/disable`)).status, 200)
+    assert.equal((await admin('PUT', '/admin/directory/source', { useShared: true })).status, 200, 'chosen afterwards, it still blocks the deletion')
     assert.equal((await admin('DELETE', `/admin/tenants/${sales}`)).status, 409)
     assert.equal((await admin('PUT', '/admin/directory/source', { useShared: false })).status, 200)
     assert.equal((await admin('DELETE', `/admin/tenants/${sales}`)).status, 202)
+  } finally { await f.close() }
+})
+
+test('members do not learn from a failed sync where a data source points; administrators do', async () => {
+  const f = fixture()
+  try {
+    const { admin, bob } = await twoTenants(f)
+    assert.equal((await admin('POST', '/admin/users', { username: 'carol', password: 'carol-password-1' })).status, 201)
+    assert.equal((await bob('POST', '/admin/members', { username: 'carol', role: 'MEMBER' }, 'sales')).status, 201)
+    const carol = await f.session('carol', 'carol-password-1')
+    // Nothing listens on port 1.
+    const source = (await bob('POST', '/admin/datasources', { ...datasource, port: 1 }, 'sales')).json
+    const draft = { name: 'snap', code: 'sales_snap', path: '/open/sales/snap', mode: 'SNAPSHOT', auth: 'PUBLIC', enabled: true, datasourceId: source.id,
+      sql: 'SELECT 1 AS id', keyFields: ['id'], cron: '0 0 3 * * *', fields: [{ name: 'id', type: 'integer' }], filters: [] }
+    const api = (await carol('POST', '/admin/apis', draft, 'sales')).json
+    const seen = async (session: typeof carol) => {
+      const call = async (method: string, path: string, body?: unknown) => (await session(method, path, body, 'sales')).json
+      return [(await call('POST', `/admin/apis/${api.id}/sync`)).message, (await call('GET', `/admin/apis/${api.id}`)).syncError,
+        (await call('GET', '/admin/apis'))[0].syncError, (await call('GET', `/admin/apis/${api.id}/sync-history`)).items[0].error,
+        (await call('POST', '/admin/apis/test', { api: { ...draft, mode: 'REALTIME' }, params: {} })).message]
+    }
+    for (const message of await seen(carol)) assert.equal(message, '数据源连接失败，请联系租户管理员检查数据源')
+    for (const message of await seen(bob)) assert.match(message, /^数据源连接失败：.*127\.0\.0\.1:1/)
+  } finally { await f.close() }
+})
+
+test('the API document gives the address callers use, also behind an HTTPS proxy', async () => {
+  const f = fixture()
+  try {
+    await f.auth.bootstrap()
+    const cookie = `databridge_session=${await f.auth.login('admin', 'synthetic-admin-password', 'test')}`
+    const server = async (proto?: string) => (await (await f.app.request('http://bridge.example.invalid/admin/api-docs',
+      { headers: { cookie, ...(proto ? { 'X-Forwarded-Proto': proto } : {}) } })).json()).servers[0].url
+    assert.equal(await server('https'), 'http://bridge.example.invalid', 'the header counts only from a trusted proxy')
+    f.config.trustProxy = 1
+    assert.equal(await server('https'), 'https://bridge.example.invalid')
+    assert.equal(await server(), 'http://bridge.example.invalid')
+  } finally { await f.close() }
+})
+
+test('the choices for access rules follow each version of the staff directory', async () => {
+  const f = fixture()
+  try {
+    f.db.prepare('INSERT INTO staff_directory (tenant_id, config, snapshot_version, synced_at) VALUES (?, ?, 1, ?)')
+      .run(DEFAULT_TENANT, encrypt(f.config.secretKey, '{}'), new Date().toISOString())
+    const person = (staffNo: string, post: string) => f.db.prepare('INSERT INTO staff_member (tenant_id, staff_no, data) VALUES (?, ?, ?)').run(DEFAULT_TENANT, staffNo,
+      JSON.stringify({ staffNo, name: staffNo, department: ['总部'], employmentUnified: null, employmentLocal: null, posts: [post] }))
+    const posts = () => f.apis.directory.options(DEFAULT_TENANT).posts
+    person('0001', '会计')
+    assert.deepEqual(posts(), ['会计'])
+    person('0002', '出纳')
+    f.db.exec('UPDATE staff_directory SET snapshot_version = 2')
+    assert.deepEqual([...posts()].sort(), ['会计', '出纳'].sort())
   } finally { await f.close() }
 })

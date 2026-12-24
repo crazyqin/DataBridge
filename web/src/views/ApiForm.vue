@@ -9,6 +9,8 @@ import ExternalAuthTrace from './ExternalAuthTrace.vue'
 import TestRequestTrace from './TestRequestTrace.vue'
 import type { RequestTrace } from '../request-trace'
 import { syncTestParams } from '../test-params'
+import { changeMode, type ModeSettings } from '../mode-settings.ts'
+import { codeAfterPathChange, codeFromPath } from '../api-code.ts'
 import { sqlParams } from '../sql-params'
 // The SQL editor is a chunk of its own, fetched when an editor is first shown.
 const SqlEditor = defineAsyncComponent({ loader: () => import('./SqlEditor.vue'), loadingComponent: { render: () => h('div', { class: 'sql-editor-loading' }) } })
@@ -17,7 +19,7 @@ import ResultView from './ResultView.vue'
 import ProjectEditor from './ProjectEditor.vue'
 import AccessPolicyForm from './AccessPolicyForm.vue'
 import HelloTour from './HelloTour.vue'
-import { tour } from '../tour'
+import { rememberDraft, tour } from '../tour'
 import { onlyPerson, testSignature } from '../tour-logic.ts'
 import type { Project, AccessDecision } from '../api'
 import { accessProblem as accessProblemOf, preferredStaffBinding, type Blocker } from '../access-check.ts'
@@ -57,6 +59,14 @@ const pathRest = computed({
   get: () => form.value.path.startsWith(prefix) ? form.value.path.slice(prefix.length) : form.value.path.replace(/^\/open\/?/, ''),
   set: (value: string) => { form.value.path = prefix + value.replace(/^\/+/, '') },
 })
+// The code follows the path once the path is entered, not at each key: on its way it may pass one the user's own code matches.
+const pathBefore = ref(form.value.path)
+function pathEntered() {
+  form.value.code = codeAfterPathChange(form.value.code, pathBefore.value, form.value.path, saved.value)
+  pathBefore.value = form.value.path
+}
+// Left blank, the code is made by the server on saving, which can tell whether another API already has it.
+const codeHint = computed(() => pathRest.value.trim() ? `留空自动生成：${codeFromPath(form.value.path)}` : '留空按接口路径自动生成')
 const lists = ref(listsOf(form.value))
 const sources = ref<Datasource[]>([])
 const saving = ref(false)
@@ -192,24 +202,8 @@ function syncTestParamsNow(manual = false) {
 watch([() => form.value.params, parameterized], () => syncTestParamsNow(), { deep: true, immediate: true })
 watch(testParams, () => { if (testParamsInvalid.value) testParamsInvalid.value = syncTestParams(form.value.params, testParams.value) === null })
 
-watch(() => form.value.mode, (mode, previous) => {
-  if (mode === 'SQL') {
-    form.value.auth = 'EXTERNAL'
-    form.value.method = 'POST'
-    form.value.timeoutSeconds = 60
-    form.value.maxRows = Math.min(form.value.maxRows, 1000)
-    return
-  }
-  if (previous === 'SQL') form.value.timeoutSeconds = Math.min(form.value.timeoutSeconds, 120)
-  if (mode !== 'XINGCHEN') return
-  form.value.auth = 'EXTERNAL'
-  form.value.timeoutSeconds = 60
-  form.value.method = 'POST'
-  if (!form.value.params.length) form.value.params = [
-    { name: 'q', type: 'string', required: true }, { name: 'conversation_id', type: 'string', required: false },
-  ]
-
-})
+/** Settings of the modes left in this form, for coming back to them. */
+const leftModes: ModeSettings = new Map()
 
 function listsOf(api: Api) {
   return { userAgents: api.userAgents.join('\n'), keyFields: api.keyFields.join(', '), filters: api.filters.join(', ') }
@@ -221,6 +215,7 @@ function payload(): Api {
   const api = form.value
   return {
     ...api,
+    code: api.code.trim(),
     externalAuth: null,
     accessPolicy: api.auth === 'EXTERNAL' ? api.accessPolicy : defaultAccessPolicy(false),
     authConnectionId: api.auth === 'EXTERNAL' ? api.authConnectionId : null,
@@ -236,12 +231,6 @@ function payload(): Api {
     sql: sourced.value ? api.sql : null,
     searchPath: statements.value ? api.searchPath?.trim() || null : null,
   }
-}
-
-function fillCode() {
-  if (form.value.code) return
-  const code = form.value.path.replace(/^\/open\/?/, '').replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '')
-  if (code) form.value.code = /^[A-Za-z]/.test(code) ? code : `api_${code}`
 }
 
 /** Asks before a save that drops or rewrites stored rows. */
@@ -262,7 +251,7 @@ async function confirmDataChanges(next: Api): Promise<boolean> {
 async function save() {
   if (saving.value) return
   syncParams()
-  fillCode()
+  pathEntered() // Enter saves before the path is left
   let body: Api
   try { body = payload() } catch (error) { ElMessage.error((error as Error).message); return }
   if (!body.name.trim() || body.path === prefix || body.auth === 'EXTERNAL' && !body.authConnectionId || forwarding.value && !body.xingchenConnectionId) {
@@ -283,9 +272,12 @@ async function save() {
     form.value = editable(api)
     pristine.value = JSON.stringify(form.value)
     lists.value = listsOf(api)
+    leftModes.clear()
     ElMessage.success(api.enabled ? '已保存并启用' : '已保存为草稿')
-    if (api.enabled && props.tutorial) emit('published', api, sample.value)
+    // A paused tour vouches for nothing: the API was then enabled without its checks.
+    if (api.enabled && props.tutorial && tour.running) emit('published', api, sample.value)
     else if (api.enabled) emit('close')
+    else if (props.tutorial) await rememberDraft(api.id!)
   } finally {
     saving.value = false
   }
@@ -298,6 +290,7 @@ async function reload() {
   form.value = editable(api)
   pristine.value = JSON.stringify(form.value)
   lists.value = listsOf(api)
+  leftModes.clear()
   accessOpen.value = !accessComplete.value
 }
 
@@ -359,6 +352,15 @@ async function runTest() {
     }
     else ElMessage.error(error instanceof Error ? error.message : '测试请求失败')
   }
+}
+
+/** Enter in a field of the test section tests; it would otherwise submit the form, saving or even publishing it. */
+function testOnEnter(event: KeyboardEvent) {
+  const input = event.target as HTMLElement
+  if (input.tagName !== 'INPUT' || event.isComposing) return
+  event.preventDefault()
+  input.blur() // takes over a number still being typed
+  void nextTick(test)
 }
 
 // ---- who may call, and what a test needs ----
@@ -469,14 +471,14 @@ onMounted(async () => {
       <div v-for="group in visibleGroups" :key="group.label" class="mode-group">
         <div class="mode-group-head"><strong>{{ group.label }}</strong><span>{{ group.description }}</span></div>
         <div class="mode-grid" :class="{ single: group.modes.length === 1 }">
-          <button v-for="mode in group.modes" :key="mode" type="button" class="mode-card" :class="{ selected: form.mode === mode }" :aria-pressed="form.mode === mode" :disabled="readOnly" @click="form.mode = mode">
+          <button v-for="mode in group.modes" :key="mode" type="button" class="mode-card" :class="{ selected: form.mode === mode }" :aria-pressed="form.mode === mode" :disabled="readOnly" @click="changeMode(form, mode, leftModes)">
             <strong>{{ MODE_LABELS[mode] }}<el-tag v-if="mode === 'SQL'" size="small" type="info" class="mode-tag">仅管理员配置</el-tag></strong><span>{{ modeHints[mode] }}</span>
           </button>
         </div>
       </div>
       <div class="form-grid" style="margin-top: 24px" data-tour="basic">
         <el-form-item label="接口名称" required><el-input v-model="form.name" placeholder="如：通讯录查询" /></el-form-item>
-        <el-form-item label="接口路径" required><el-input v-model="pathRest" placeholder="contacts" @blur="fillCode"><template #prepend>{{ prefix }}</template></el-input><div class="field-help">{{ form.method }} 调用{{ statements || forwarding ? '' : '，可在「更多设置」中修改' }}</div></el-form-item>
+        <el-form-item label="接口路径" required><el-input v-model="pathRest" placeholder="contacts" @focus="pathBefore = form.path" @blur="pathEntered"><template #prepend>{{ prefix }}</template></el-input><div class="field-help">{{ form.method }} 调用{{ statements || forwarding ? '' : '，可在「更多设置」中修改' }}</div></el-form-item>
       </div>
     </section>
 
@@ -572,7 +574,7 @@ onMounted(async () => {
       </template>
     </section>
 
-    <section v-if="!readOnly && (sourced || forwarding || form.auth === 'EXTERNAL')" class="editor-section" style="order: 4">
+    <section v-if="!readOnly && (sourced || forwarding || form.auth === 'EXTERNAL')" class="editor-section" style="order: 4" @keydown.enter="testOnEnter">
       <div class="section-heading"><h3>测试</h3><span>无需先保存{{ forwarding ? ' · 星辰测试使用 blocking 模式' : '' }}</span></div>
       <el-form-item v-if="form.auth === 'EXTERNAL'" label="身份凭证" data-check="credential" data-tour="credential"><el-input v-model="testCredential" type="password" clearable autocomplete="off" placeholder="输入身份凭证（不含前缀）" /></el-form-item>
       <template v-if="statements">
@@ -604,7 +606,7 @@ onMounted(async () => {
     <el-collapse class="advanced-panel" style="order: 7"><el-collapse-item title="更多设置 · 调用方式、编码、项目、超时与 User-Agent" name="advanced">
       <el-form-item v-if="!statements && !forwarding" label="调用方式"><el-radio-group v-model="form.method"><el-radio-button value="GET">GET · 查询参数</el-radio-button><el-radio-button value="POST">POST · JSON 请求体</el-radio-button></el-radio-group></el-form-item>
       <div class="form-grid">
-        <el-form-item label="接口编码（英文）"><el-input v-model="form.code" maxlength="100" placeholder="留空按接口路径自动生成" /><div class="field-help">以字母开头，可含字母、数字和下划线；不影响调用地址。</div></el-form-item>
+        <el-form-item label="接口编码（英文）"><el-input v-model="form.code" maxlength="100" :placeholder="codeHint" /><div class="field-help">留空则保存时按接口路径生成，重复时自动加序号，以后随路径更新；也可以自己填写：以字母开头，可含字母、数字和下划线。不影响调用地址。</div></el-form-item>
         <el-form-item label="所属项目">
           <div class="connection-picker">
             <el-select v-model="form.projectIds" multiple filterable clearable collapse-tags collapse-tags-tooltip :max-collapse-tags="3" placeholder="未归类">

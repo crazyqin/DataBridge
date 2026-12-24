@@ -5,9 +5,9 @@ import { writePause, type WriteStats } from './checkpoint.ts'
 import { transaction, type Db } from './db.ts'
 import { HttpError } from './errors.ts'
 import { parse, type JsonObject } from './json.ts'
-import { filterKey } from './row-data.ts'
+import { filterKey, indexType } from './row-data.ts'
 import type { KeysResult, KeysTask, ListResult, ListTask, OpenResult, OpenTask, RowTask } from './row-worker.ts'
-import type { Field, FieldType } from './values.ts'
+import type { Field } from './values.ts'
 
 // Stored rows are versioned by generation. A sync writes a complete new generation in short transactions
 // and then switches api.row_generation to it, so neither readers nor other writers wait for a large snapshot;
@@ -20,8 +20,8 @@ import type { Field, FieldType } from './values.ts'
 
 export interface IndexedApi { id: number; fields: Field[]; filters: string[] }
 
-/** A filter field's index. */
-export interface IndexSpec { name: string; type: FieldType }
+/** A filter field's index; see indexType. */
+export interface IndexSpec { name: string; type: string }
 /**
  * READY: complete. BUILDING: being written. NEEDS_SYNC: no row of the snapshot has the field, so there is nothing to
  * index; calls are answered without one, and the next sync builds it. FAILED: a build failed (error says why).
@@ -33,7 +33,7 @@ export interface IndexState extends IndexSpec {
 }
 
 export const specsOf = (api: IndexedApi): IndexSpec[] =>
-  api.filters.map(name => ({ name, type: api.fields.find(field => field.name === name)?.type ?? 'string' }))
+  api.filters.map(name => ({ name, type: indexType(api.fields.find(field => field.name === name)) }))
 const specKey = (spec: IndexSpec) => `${spec.name}\u0000${spec.type}`
 
 const READERS = Math.max(1, Math.min(4, availableParallelism() - 1))
@@ -110,6 +110,11 @@ export function filterKeys(api: IndexedApi, row: JsonObject): string[] {
   return api.filters.map(name => filterKey(Object.hasOwn(row, name) ? row[name] : undefined, api.fields.find(field => field.name === name)!))
 }
 
+/** An index build stopped because it is no longer wanted as it was started. */
+export class BuildCancelled extends HttpError {
+  constructor() { super(409, '索引构建已取消') }
+}
+
 export class RowStore {
   private readonly db: Db
   private readonly reader: RowReader
@@ -121,6 +126,8 @@ export class RowStore {
   private readonly cleaned = new Map<number, (() => void)[]>()
   /** Index builds running now, by API: the field being written and how far it got. */
   private readonly indexing = new Map<number, { spec: IndexSpec; built: number; rows: number }>()
+  /** APIs whose manual order is being changed. */
+  private readonly ordering = new Set<number>()
   private readonly statements = new Map<string, StatementSync>()
   private stopped = false
 
@@ -232,7 +239,8 @@ export class RowStore {
    * Builds the index of the given filters for the current generation, one field at a time, and makes each usable as
    * soon as it is complete. The row worker reads the rows and works out their keys; the keys are written here in
    * index order, in short transactions. Stops (throwing) when cancelled or when the generation or the filter
-   * configuration changes; the keys written so far are removed with the generation or as retired.
+   * configuration changes; the fields left are marked retired, so those still configured are built by the next build
+   * and the keys of the others are removed.
    */
   async buildIndexes(api: IndexedApi, specs: IndexSpec[], cancelled: () => boolean, progress = emptyProgress('index')) {
     if (!specs.length) return
@@ -249,7 +257,7 @@ export class RowStore {
       return row?.generation === generation ? specsOf({ id: api.id, filters: JSON.parse(row.filters), fields: JSON.parse(row.fields) }).map(specKey) : []
     }
     const check = (spec: IndexSpec) => {
-      if (cancelled() || this.stopped || !current().includes(specKey(spec))) throw new HttpError(409, '索引构建已取消')
+      if (cancelled() || this.stopped || !current().includes(specKey(spec))) throw new BuildCancelled()
     }
     const finish = this.db.prepare(`UPDATE api_row_index SET status = ?, rows = ?, built = ?, finished_at = ?, error = ?
       WHERE api_id = ? AND generation = ? AND name = ? AND type = ? AND status = 'BUILDING'`)
@@ -296,13 +304,93 @@ export class RowStore {
         check(spec)
         finish.run('READY', count, count, new Date().toISOString(), null, api.id, generation, spec.name, spec.type)
       } catch (error) {
-        if (this.db.isOpen) finish.run('FAILED', count, this.indexing.get(api.id)?.built ?? 0, new Date().toISOString(),
-          (error as Error).message, api.id, generation, spec.name, spec.type)
+        if (this.db.isOpen) {
+          const status = error instanceof BuildCancelled ? 'RETIRED' : 'FAILED'
+          const built = this.indexing.get(api.id)?.built ?? 0
+          for (const left of specs.slice(index)) {
+            finish.run(status, count, left === spec ? built : 0, new Date().toISOString(), (error as Error).message, api.id, generation, left.name, left.type)
+          }
+        }
         throw error
       } finally {
         this.indexing.delete(api.id)
       }
     }
+  }
+
+  // ---- manual order ----
+  //
+  // sort orders the rows of a snapshot before their position in the source. A row moves by taking a number between
+  // its new neighbours, so a move writes one row however large the snapshot is. Numbering all rows, for the first
+  // move and when the numbers between two neighbours are used up, takes short transactions that each leave the order
+  // as it was.
+
+  /** Runs a change of the order: one at a time per API, given up when a sync starts writing or switches the rows. */
+  private async reorder(apiId: number, work: (generation: number, step: <T>(write: (size: number) => T) => Promise<T>) => Promise<void>) {
+    if (this.ordering.has(apiId)) throw new HttpError(409, '正在调整排序，请稍后再试')
+    this.ordering.add(apiId)
+    try {
+      const generation = this.generation(apiId), batch = new Batch()
+      await work(generation, async write => {
+        if (this.stopped) throw new HttpError(503, '服务正在关闭')
+        if (this.building.has(apiId) || this.generation(apiId) !== generation) throw new HttpError(409, '数据正在同步，请稍后再试')
+        const result = batch.run(this.db, write)
+        await writePause(this.db)
+        return result
+      })
+    } finally {
+      this.ordering.delete(apiId)
+    }
+  }
+
+  /** Moves a row to a 1-based position among all rows of the current generation. */
+  move(apiId: number, key: string, position: number) {
+    return this.reorder(apiId, async (generation, step) => {
+      const rows = 'FROM api_row WHERE api_id = ? AND generation = ?'
+      const row = this.db.prepare(`SELECT rowid AS id ${rows} AND row_key = ?`).get(apiId, generation, key) as { id: number } | undefined
+      if (!row) throw new HttpError(404, '记录不存在')
+      const set = this.db.prepare('UPDATE api_row SET sort = ? WHERE rowid = ?')
+      const last = this.db.prepare(`SELECT sort ${rows} AND (sort IS NULL) = 0 ORDER BY sort DESC LIMIT 1`)
+      const unnumbered = this.db.prepare(`SELECT rowid AS id ${rows} AND (sort IS NULL) = 1 ORDER BY sort, position LIMIT ?`)
+      // Rows without a number come last, in source order: numbering them in that order changes nothing.
+      while (await step(size => {
+        const found = unnumbered.all(apiId, generation, size) as { id: number }[]
+        let number = Math.floor((last.get(apiId, generation) as { sort: number } | undefined)?.sort ?? 0)
+        for (const { id } of found) set.run(++number, id)
+        return found.length === size
+      }));
+      const others = Number((this.db.prepare(`SELECT count(*) AS n ${rows}`).get(apiId, generation) as { n: number }).n) - 1
+      const before = Math.min(Math.max(position, 1) - 1, others)
+      const neighbours = this.db.prepare(`SELECT sort ${rows} AND rowid != ? ORDER BY sort IS NULL, sort, position LIMIT 2 OFFSET ?`)
+      const place = () => step(() => {
+        const found = (neighbours.all(apiId, generation, row.id, Math.max(before - 1, 0)) as { sort: number }[]).map(item => item.sort)
+        const [low, high] = before === 0 ? [undefined, found[0]] : found
+        const number = low === undefined ? (high ?? 1) - 1 : high === undefined ? low + 1 : (low + high) / 2
+        if (number === low || number === high) return false
+        set.run(number, row.id)
+        return true
+      })
+      if (await place()) return
+      // No number is left between the neighbours: whole numbers again, below all present ones and from the first row on.
+      const first = (this.db.prepare(`SELECT sort ${rows} AND (sort IS NULL) = 0 ORDER BY sort LIMIT 1`).get(apiId, generation) as { sort: number }).sort
+      const next = this.db.prepare(`SELECT rowid AS id ${rows} AND (sort IS NULL) = 0 AND sort >= ? ORDER BY sort, position LIMIT ?`)
+      let number = Math.floor(first) - others - 1
+      while (await step(size => {
+        const found = next.all(apiId, generation, first, size) as { id: number }[]
+        for (const { id } of found) set.run(number++, id)
+        return found.length === size
+      }));
+      await place()
+    })
+  }
+
+  /** Puts the rows back in source order. */
+  resetOrder(apiId: number) {
+    return this.reorder(apiId, async (generation, step) => {
+      const clear = this.db.prepare(`UPDATE api_row SET sort = NULL WHERE rowid IN (SELECT rowid FROM api_row
+        WHERE api_id = ? AND generation = ? AND (sort IS NULL) = 0 ORDER BY sort DESC LIMIT ?)`)
+      while (await step(size => Number(clear.run(apiId, generation, size).changes) === size));
+    })
   }
 
   // ---- generations ----
@@ -537,7 +625,11 @@ class RowReader {
         return
       }
       this.idle.push(worker)
-      this.idleTimers.set(worker, setTimeout(() => void worker.terminate(), READER_IDLE_MS).unref())
+      this.idleTimers.set(worker, setTimeout(() => {
+        // Out of the list first: until its thread has ended, a task given to it would fail.
+        this.idle.splice(this.idle.indexOf(worker), 1)
+        void worker.terminate()
+      }, READER_IDLE_MS).unref())
       this.next()
     })
     worker.on('error', error => console.error('Stored row reader failed:', error))

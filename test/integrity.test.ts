@@ -193,7 +193,7 @@ test('after the key fields change, the next successful sync carries no remarks o
       f.apis.updateRemark(DEFAULT_TENANT, api.id, row.key, row.version, text)
     }
     await remark('old customer 100', 'VIP')
-    f.apis.moveRow(DEFAULT_TENANT, api.id, (await byLabel('old customer 200')).key, 1)
+    await f.apis.moveRow(DEFAULT_TENANT, api.id, (await byLabel('old customer 200')).key, 1)
     // Unchanged keys: remarks and order carry over as before.
     await f.apis.sync(DEFAULT_TENANT, api.id)
     assert.deepEqual((await rows()).map(row => [label(row), row.remark, row.sorted]), [['old customer 200', '', true], ['old customer 100', 'VIP', true]])

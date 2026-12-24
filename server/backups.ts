@@ -30,6 +30,10 @@ interface Finished {
   dbBytes: number; dbSha256: string; archiveBytes: number; archiveSha256: string
 }
 
+/** The names of finished archives (their time is in it) and of what is still being written. */
+const ARCHIVE = /^databridge-backup-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z-[0-9a-f]{8}\.tar\.gz$/
+const PARTIAL = /^\..+\.partial$/
+
 /**
  * Online backups for platform administrators: while the service runs, a worker copies the database through SQLite's
  * backup API from one read snapshot (never the live files), checks the copy (quick_check, or integrity_check on
@@ -57,16 +61,44 @@ export class Backups {
     this.options = { timeoutMs: 60 * 60 * 1000, workerUrl: new URL('./backup-worker.ts', import.meta.url), ...options }
   }
 
-  /** After a restart: an interrupted backup failed, and its files go. */
+  /**
+   * After a restart: brings the records in line with the archives. They differ after a crash, and after a backup was
+   * restored: the restored database knows only the backups finished before it was copied, and itself as still running.
+   * An archive gets its name only once it is complete and checked, so one without a record is a good backup and is
+   * listed again; only what an interrupted backup left behind is removed.
+   */
   async initialize() {
     await mkdir(this.root, { recursive: true, mode: 0o700 })
-    this.db.prepare("UPDATE db_backup SET status = 'FAILED', stage = NULL, error = '服务重启，备份中断', finished_at = ? WHERE status = 'RUNNING'").run(now())
-    const kept = new Set((this.db.prepare("SELECT filename FROM db_backup WHERE status = 'READY'").all() as { filename: string }[]).map(row => row.filename))
-    for (const name of await readdir(this.root)) if (!kept.has(name)) await rm(join(this.root, name), { recursive: true, force: true })
+    const names = await readdir(this.root)
+    for (const name of names) if (PARTIAL.test(name)) await rm(join(this.root, name), { recursive: true, force: true })
+    const archives = new Map(names.flatMap(name => {
+      const stamp = ARCHIVE.exec(name)
+      return stamp ? [[name, `${stamp[1]}-${stamp[2]}-${stamp[3]}T${stamp[4]}:${stamp[5]}:${stamp[6]}.000Z`] as const] : []
+    }))
+    const records = this.db.prepare("SELECT id, filename, status FROM db_backup WHERE status != 'FAILED'").all() as { id: number; filename: string; status: string }[]
+    for (const { id, filename, status } of records) {
+      const present = archives.delete(filename)
+      if (status === 'RUNNING' && present) this.found(id, filename)
+      else if (status === 'RUNNING') this.lost(id, '服务重启，备份中断')
+      else if (!present) this.lost(id, '备份文件已不存在')
+    }
+    for (const [filename, createdAt] of archives) {
+      this.found(Number(this.db.prepare(`INSERT INTO db_backup (filename, status, check_mode, created_at, created_by) VALUES (?, 'READY', 'quick', ?, '（恢复后重新登记）')`)
+        .run(filename, createdAt).lastInsertRowid), filename)
+    }
+  }
+
+  private found(id: number, filename: string) {
+    this.db.prepare(`UPDATE db_backup SET status = 'READY', stage = NULL, finished_at = coalesce(finished_at, created_at), check_result = coalesce(check_result, 'ok'),
+      check_ok = 1, archive_bytes = ? WHERE id = ?`).run(statSync(join(this.root, filename)).size, id)
+  }
+
+  private lost(id: number, error: string) {
+    this.db.prepare("UPDATE db_backup SET status = 'FAILED', stage = NULL, error = ?, finished_at = ? WHERE id = ?").run(error, now(), id)
   }
 
   list(): Backup[] {
-    return (this.db.prepare('SELECT * FROM db_backup ORDER BY id DESC LIMIT 20').all() as Record<string, unknown>[]).map(row => this.toBackup(row))
+    return (this.db.prepare('SELECT * FROM db_backup ORDER BY created_at DESC, id DESC LIMIT 20').all() as Record<string, unknown>[]).map(row => this.toBackup(row))
   }
 
   private toBackup(row: Record<string, unknown>): Backup {
@@ -131,14 +163,21 @@ export class Backups {
     }, this.options.timeoutMs)
     timer.unref()
     worker.on('message', (message: { type: string; stage?: string } & Partial<Finished>) => {
-      if (message.type === 'progress' && this.db.isOpen) this.db.prepare('UPDATE db_backup SET stage = ? WHERE id = ?').run(message.stage!, id)
+      if (message.type === 'progress' && this.db.isOpen) {
+        try {
+          this.db.prepare('UPDATE db_backup SET stage = ? WHERE id = ?').run(message.stage!, id)
+        } catch (error) {
+          console.error('Recording the backup stage failed:', error) // a full disk, say: the backup itself reports it
+        }
+      }
       if (message.type === 'ready') finished = message as Finished
     })
     worker.on('error', error => { failure ??= `备份失败：${error.message}` })
     worker.on('exit', () => {
       clearTimeout(timer)
       this.worker = undefined
-      void this.end(id, filename, directory, finished, failure).finally(() => { this.busy = false })
+      void this.end(id, filename, directory, finished, failure)
+        .catch(error => console.error('Recording the end of a backup failed:', error)).finally(() => { this.busy = false })
     })
   }
 
@@ -180,7 +219,7 @@ export class Backups {
   /** Keeps the newest three good backups; older ones are deleted with their records. Failed ones do not count. */
   private async prune() {
     // Records first, in the same turn as the new backup became READY, so the list never shows more than three.
-    const old = this.db.prepare("SELECT id, filename FROM db_backup WHERE status = 'READY' AND check_ok = 1 ORDER BY id DESC LIMIT -1 OFFSET ?")
+    const old = this.db.prepare("SELECT id, filename FROM db_backup WHERE status = 'READY' AND check_ok = 1 ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?")
       .all(KEPT) as { id: number; filename: string }[]
     for (const backup of old) this.db.prepare('DELETE FROM db_backup WHERE id = ?').run(backup.id)
     for (const backup of old) await rm(join(this.root, backup.filename), { force: true })

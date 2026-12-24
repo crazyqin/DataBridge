@@ -8,7 +8,7 @@ import type { SqlTrace } from './request-diagnostics.ts'
 import { SqlSlots } from './slots.ts'
 import { SqlSettings } from './sql-settings.ts'
 import type { Sources } from './sources.ts'
-import { checkQuery } from './sql.ts'
+import { checkQuery, loggedSql } from './sql.ts'
 
 /** Rows returned when the caller does not say; small enough for an agent's context. */
 const DEFAULT_ROWS = 200
@@ -37,7 +37,7 @@ export class SqlRunner {
     const unknown = Object.keys(input).find(key => key !== 'sql' && key !== 'maxRows')
     if (unknown) throw bad(`未定义的参数 ${unknown}`)
     if (typeof input.sql !== 'string') throw bad('请在 sql 中填写要执行的 SQL')
-    trace.text = input.sql
+    trace.text = loggedSql(input.sql)
     trace.staffNo = caller.staffNo
     trace.datasourceId = api.datasourceId
     checkQuery(input.sql)

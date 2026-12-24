@@ -3,7 +3,7 @@ import { parentPort, workerData } from 'node:worker_threads'
 import { AUTH_PREVIEW_BYTES } from './auth-diagnostics.ts'
 import { HttpError } from './errors.ts'
 import { parse, type JsonObject } from './json.ts'
-import { filterKey, NULL_KEY, rowMatches, rowText, type RowFilter } from './row-data.ts'
+import { filterKey, indexType, NULL_KEY, rowMatches, rowText, type RowFilter } from './row-data.ts'
 import type { Field } from './values.ts'
 
 // Reads stored rows on a separate thread with its own read-only connection, so scanning and serialising
@@ -64,7 +64,7 @@ function matching(apiId: number, generation: number, filters: RowFilter[]) {
     return { rows: from, count: from, args: [apiId, generation] }
   }
   const size = (filter: RowFilter) => Number(db.prepare(`SELECT count(*) AS n FROM api_row_filter
-    WHERE api_id = ? AND generation = ? AND name = ? AND type = ? AND value = ?`).get(apiId, generation, filter.name, filter.field.type, filter.key)!.n)
+    WHERE api_id = ? AND generation = ? AND name = ? AND type = ? AND value = ?`).get(apiId, generation, filter.name, indexType(filter.field), filter.key)!.n)
   const sizes = new Map(filters.length > 1 ? filters.map(filter => [filter, size(filter)]) : [])
   const [first, ...rest] = [...filters].sort((a, b) => (sizes.get(a) ?? 0) - (sizes.get(b) ?? 0))
   const where = ['f0.api_id = ? AND f0.generation = ? AND f0.name = ? AND f0.type = ? AND f0.value = ?', ...rest.map(() =>
@@ -74,7 +74,7 @@ function matching(apiId: number, generation: number, filters: RowFilter[]) {
     rows: `FROM api_row_filter f0 CROSS JOIN api_row r ON r.api_id = f0.api_id AND r.generation = f0.generation
       AND r.row_key = f0.row_key WHERE ${where}`,
     count: `FROM api_row_filter f0 WHERE ${where}`,
-    args: [apiId, generation, first.name, first.field.type, first.key, ...rest.flatMap(filter => [filter.name, filter.field.type, filter.key])],
+    args: [apiId, generation, first.name, indexType(first.field), first.key, ...rest.flatMap(filter => [filter.name, indexType(filter.field), filter.key])],
   }
 }
 
@@ -117,7 +117,7 @@ function open(task: OpenTask): OpenResult {
     const status = indexes(task.apiId, generation)
     const indexed: RowFilter[] = [], compared: RowFilter[] = []
     for (const filter of task.filters) {
-      const index = status.get(`${filter.name}\u0000${filter.field.type}`)
+      const index = status.get(`${filter.name}\u0000${indexType(filter.field)}`)
       if (index === 'READY') indexed.push(filter)
       // No row of the snapshot has the field, so every row has the empty key: an empty filter keeps them all, any other none.
       else if (index === 'NEEDS_SYNC') {
@@ -201,12 +201,14 @@ function list(task: ListTask): ListResult {
         WHERE r.api_id = ? AND r.generation = ? ${ORDER} LIMIT ? OFFSET ?`).all(task.apiId, generation, task.pageSize, offset) as Stored[]
       return { items: rows.map((row, index) => item(row, offset + index + 1)), total: allTotal, allTotal }
     }
+    // Numbers and booleans as they are stored and shown: value has them as floating point, 1 and 0.
     const pattern = `%${task.search.replace(/[\\%_]/g, '\\$&')}%`
     const sql = `WITH ordered AS (
       SELECT row_key, data, remark, version, sort, row_number() OVER (ORDER BY sort IS NULL, sort, position) AS position
       FROM api_row WHERE api_id = ? AND generation = ?
-    ) SELECT * FROM ordered WHERE EXISTS (SELECT 1 FROM json_each(ordered.data)
-      WHERE CAST(value AS TEXT) LIKE ? ESCAPE '\\') OR remark LIKE ? ESCAPE '\\'`
+    ) SELECT * FROM ordered WHERE EXISTS (SELECT 1 FROM json_each(ordered.data) WHERE CASE type
+      WHEN 'integer' THEN ordered.data -> fullkey WHEN 'real' THEN ordered.data -> fullkey
+      WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST(value AS TEXT) END LIKE ? ESCAPE '\\') OR remark LIKE ? ESCAPE '\\'`
     const args = [task.apiId, generation, pattern, pattern]
     const total = Number(db.prepare(`SELECT count(*) AS n FROM (${sql})`).get(...args)!.n)
     const rows = db.prepare(`${sql} ORDER BY position LIMIT ? OFFSET ?`).all(...args, task.pageSize, offset) as Stored[]

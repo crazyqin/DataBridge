@@ -194,13 +194,12 @@ export class LogMaintenance {
       if (this.db.isOpen) console.error('Log cleanup failed:', error)
     }).finally(() => {
       Object.assign(this.cleanupState, { running: false, stage: null, finishedAt: now() })
-      if (this.db.isOpen) {
-        this.db.prepare(`INSERT INTO background_job (name, status, updated_at, finished_at, result) VALUES ('cleanup', 'DONE', ?1, ?1, ?2)
-          ON CONFLICT (name) DO UPDATE SET status = 'DONE', updated_at = ?1, finished_at = ?1, result = ?2`)
-          .run(now(), JSON.stringify(this.cleanupStatus()))
-      }
       this.cleaning = undefined
-    })
+      if (!this.db.isOpen) return
+      this.db.prepare(`INSERT INTO background_job (name, status, updated_at, finished_at, result) VALUES ('cleanup', 'DONE', ?1, ?1, ?2)
+        ON CONFLICT (name) DO UPDATE SET status = 'DONE', updated_at = ?1, finished_at = ?1, result = ?2`)
+        .run(now(), JSON.stringify(this.cleanupStatus()))
+    }).catch(error => console.error('Recording the log cleanup failed:', error)) // a full disk, say; the next one tries again
     return this.cleaning
   }
 
@@ -311,7 +310,8 @@ export class LogMaintenance {
       if (!this.db.isOpen) return
       console.error('Compressing call details failed:', error)
       this.db.prepare("UPDATE background_job SET status = 'FAILED', error = ?, updated_at = ? WHERE name = 'compress'").run((error as Error).message, now())
-    }).finally(() => { this.compressing = undefined })
+    }).catch(error => console.error('Recording the failed compression failed:', error))
+      .finally(() => { this.compressing = undefined })
   }
 
   private async compress() {

@@ -66,7 +66,8 @@ const keySummary = 'SELECT id, name, prefix, created_at AS createdAt, last_used_
 
 export class Auth {
   private readonly sessions = new Map<string, Session>()
-  private readonly failures = new Map<string, { count: number; since: number }>()
+  /** Failed logins by client address, counted per account name. */
+  private readonly failures = new Map<string, { since: number; counts: Map<string, number> }>()
   private readonly db: Db
   private readonly config: Config
   private readonly initialPasswordFile: string
@@ -98,15 +99,19 @@ export class Auth {
 
   async login(username: string, password: string, client: string): Promise<string> {
     const failure = this.failures.get(client)
-    const current = failure && Date.now() - failure.since < LOGIN_WINDOW_MS ? failure : { count: 0, since: Date.now() }
-    if (current.count >= LOGIN_MAX_FAILURES) throw new HttpError(429, '登录失败次数过多，请 15 分钟后再试')
+    const current = failure && Date.now() - failure.since < LOGIN_WINDOW_MS ? failure : { since: Date.now(), counts: new Map<string, number>() }
+    if ([...current.counts.values()].reduce((sum, count) => sum + count, 0) >= LOGIN_MAX_FAILURES) throw new HttpError(429, '登录失败次数过多，请 15 分钟后再试')
     // Count the attempt before the slow password check, so parallel guesses cannot share one stale count.
-    this.failures.set(client, { count: current.count + 1, since: current.since })
-    const row = this.db.prepare('SELECT password_hash FROM admin WHERE username = ?').get(username) as { password_hash: string } | undefined
+    this.failures.set(client, current)
+    current.counts.set(username, (current.counts.get(username) ?? 0) + 1)
+    const stored = () => this.db.prepare('SELECT password_hash FROM admin WHERE username = ?').get(username) as { password_hash: string } | undefined
+    const row = stored()
     // Always run scrypt so response time does not reveal whether the username exists.
     const valid = await verifyPassword(password, row?.password_hash ?? this.dummyHash) && row !== undefined
-    if (!valid) throw unauthorized('账号或密码错误')
-    this.failures.delete(client)
+    // A password changed or an account deleted during the check signed out the sessions there were; this must not add one.
+    if (!valid || stored()?.password_hash !== row.password_hash) throw unauthorized('账号或密码错误')
+    // Only this account's count: signing in to one's own must not allow more guesses at another.
+    current.counts.delete(username)
     this.db.prepare('UPDATE admin SET last_login_at = ? WHERE username = ?').run(now(), username)
     const token = randomBytes(32).toString('base64url')
     this.sessions.set(token, { username, expires: Date.now() + SESSION_IDLE_MS })

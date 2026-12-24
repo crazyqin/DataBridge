@@ -1,6 +1,6 @@
 import { HttpError } from './errors.ts'
 import { parse, type Json, type JsonObject } from './json.ts'
-import { convertOptional, identity, type Field } from './values.ts'
+import { convertOptional, identity, utcDatetime, type Field } from './values.ts'
 
 // Helpers for stored rows (snapshot and manual data), shared by the main thread and the row worker.
 
@@ -19,11 +19,21 @@ export function filterSignature(fields: Field[], filters: string[]): string {
   return JSON.stringify(filters.map(name => [name, fields.find(field => field.name === name)?.type ?? null]))
 }
 
+/** The filter key of a value already converted to the field type: datetimes with and without an offset compare as points in time. */
+export const keyOf = (value: Json, field: Field): string => identity(field.type === 'datetime' && typeof value === 'string' ? utcDatetime(value) : value)
+
+const TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone
+/**
+ * The type a field's index is stored under: everything its keys depend on. Those of datetimes also depend on the
+ * server's time zone, so after a change of TZ the index is built again.
+ */
+export const indexType = (field: Field | undefined): string => field?.type === 'datetime' ? `datetime ${TIME_ZONE}` : field?.type ?? 'string'
+
 /** Values that are equal under the field type share one key ("1.50" and 1.5 for a decimal). */
 export function filterKey(value: Json | undefined, field: Field): string {
   if (value === undefined || value === null) return NULL_KEY
   try {
-    return identity(convertOptional(value, field))
+    return keyOf(convertOptional(value, field), field)
   } catch {
     return INVALID_KEY
   }

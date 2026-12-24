@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -195,4 +195,41 @@ test('a backup that cannot start leaves no lock behind', async () => {
     // Each attempt fails for its own reason, not with 409: the first one did not keep the lock.
     for (let i = 0; i < 2; i++) await assert.rejects(broken.start('quick', 'admin'), (error: NodeJS.ErrnoException) => error.code === 'ENOENT')
   })
+})
+
+test('after an older backup is restored, the backups made since are still there and listed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'databridge-backup-restore-'))
+  const config = loadConfig({ DATA_DIR: dir, WEB_DIR: join(dir, 'none') }), online = join(dir, 'backups', 'online')
+  let db = openDb(config.dbFile)
+  try {
+    const before = new Backups(db, config)
+    await before.initialize()
+    const made: string[] = []
+    for (let i = 0; i < 3; i++) made.push((await runOnce(before)).filename)
+    const out = join(dir, 'restore')
+    mkdirSync(out)
+    execFileSync('tar', ['-xzf', join(online, made[0]), '-C', out])
+    db.close()
+    for (const suffix of ['-wal', '-shm']) rmSync(config.dbFile + suffix, { force: true })
+    copyFileSync(join(out, 'databridge.db'), config.dbFile)
+    writeFileSync(join(online, 'notes.txt'), 'kept by an operator')
+    mkdirSync(join(online, `.${made[0]}.partial`))
+
+    db = openDb(config.dbFile)
+    const after = new Backups(db, config)
+    await after.initialize()
+    assert.deepEqual(readdirSync(online).sort(), [...made, 'notes.txt'].sort())
+    const list = after.list()
+    assert.deepEqual(list.map(backup => backup.filename).sort(), [...made].sort())
+    assert.ok(list.every(backup => backup.status === 'READY' && backup.archiveBytes! > 0))
+    // The next one takes the place of the oldest, as ever; an archive that is gone is not offered.
+    rmSync(join(online, made[2]))
+    await after.initialize()
+    assert.match(after.list().find(backup => backup.filename === made[2])!.error!, /已不存在/)
+    for (let i = 0; i < 2; i++) assert.equal((await runOnce(after)).status, 'READY')
+    assert.equal(after.list().filter(backup => backup.status === 'READY').length, 3)
+    assert.equal(readdirSync(online).filter(name => name.endsWith('.tar.gz')).length, 3)
+  } finally {
+    db.close(); rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -18,6 +18,17 @@ export function parseSql(sql: string): ParsedSql {
   return { parts, names }
 }
 
+/** The longest statement accepted, in characters. */
+const MAX_SQL_LENGTH = 100_000
+/** How much of a longer one, refused without running, the call log keeps. */
+const REFUSED_SQL_KEPT = 8000
+
+/** A caller's statement as the call log keeps it: whole, unless it is too long to be run. */
+export function loggedSql(sql: string): string {
+  if (sql.length <= MAX_SQL_LENGTH) return sql
+  return `${sql.slice(0, REFUSED_SQL_KEPT)}\n-- （原文 ${sql.length} 个字符，超过 ${MAX_SQL_LENGTH} 个字符的上限，未执行；日志只保留前 ${REFUSED_SQL_KEPT} 个字符）`
+}
+
 /**
  * Checks a statement written by the caller of an SQL API: one query, sent to the database as written. `:name` and
  * `$1` are left to the database; the READ ONLY transaction it runs in rejects any write.
@@ -31,7 +42,7 @@ export function checkQuery(sql: string): void {
 
 function scan(sql: string, params: boolean): ParsedSql & { bare: string } {
   if (typeof sql !== 'string' || !sql.trim()) throw bad('SQL 不能为空')
-  if (sql.length > 100_000) throw bad('SQL 过长')
+  if (sql.length > MAX_SQL_LENGTH) throw bad('SQL 过长')
   const parts: ParsedSql['parts'] = []
   const names: string[] = []
   let text = ''

@@ -25,7 +25,10 @@ export function validateDataSkill(value: Json | undefined, previous?: DataSkillC
   } catch { throw bad('Studio 根地址必须是 HTTP(S) 地址，不能包含凭据、查询参数或片段') }
   const tokenInput = input.serviceToken
   // Editing other settings never clears or returns the saved credential.
-  const serviceToken = tokenInput === undefined || tokenInput === '' ? previous?.serviceToken : tokenInput
+  const kept = tokenInput === undefined || tokenInput === ''
+  // The saved credential goes only to the server it was entered for.
+  if (kept && previous && new URL(previous.baseUrl).origin !== new URL(baseUrl).origin) throw bad('修改 Studio 根地址后，请重新填写服务凭据')
+  const serviceToken = kept ? previous?.serviceToken : tokenInput
   if (typeof serviceToken !== 'string' || !/^[\x21-\x7e]{32,4096}$/.test(serviceToken)) {
     throw bad('Studio 服务凭据需为 32 到 4096 个可打印字符，新建时必须填写')
   }

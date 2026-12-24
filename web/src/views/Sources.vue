@@ -17,7 +17,12 @@ const saving = ref(false)
 const load = async () => { loading.value = true; try { sources.value = await request<Datasource[]>('/admin/datasources') } finally { loading.value = false } }
 onMounted(load)
 
+// The saved password goes only to the server it was entered for (the server insists on it).
+const savedAddress = ref('')
+const address = (value: { host?: string; port?: number }) => `${value.host?.trim().toLowerCase()}:${value.port}`
+const passwordNeeded = computed(() => !!form.value && (!form.value.id || address(form.value) !== savedAddress.value))
 function edit(source?: Datasource) {
+  savedAddress.value = source ? address(source) : ''
   form.value = source
     ? { ...source, password: '' }
     : { name: '', host: '', port: 5432, database: '', username: '', password: '', ssl: 'disable', enabled: true }
@@ -88,8 +93,8 @@ defineExpose({ edit })
       </el-form-item>
       <el-form-item label="数据库"><el-input v-model="form.database" /></el-form-item>
       <el-form-item label="用户名"><el-input v-model="form.username" autocomplete="off" /></el-form-item>
-      <el-form-item label="密码">
-        <el-input v-model="form.password" type="password" show-password autocomplete="new-password" :placeholder="form.id ? '留空则保持原密码' : ''" />
+      <el-form-item label="密码" :required="passwordNeeded">
+        <el-input v-model="form.password" type="password" show-password autocomplete="new-password" :placeholder="!form.id ? '' : passwordNeeded ? '主机或端口已修改，请重新填写密码' : '留空则保持原密码'" />
       </el-form-item>
       <el-form-item label="SSL">
         <el-radio-group v-model="form.ssl">

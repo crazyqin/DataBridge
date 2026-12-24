@@ -45,18 +45,23 @@ async function add() {
   } finally { editor.saving = false }
 }
 
+/** Who changed their own membership may no longer read this list: the account is refreshed, which leaves the page if so. */
+async function reloadAfter(member: Member) {
+  const self = member.username === props.username
+  if (self) emit('changed')
+  if (!self || session.account?.platformAdmin) await load()
+}
+
 async function setRole(member: Member, role: TenantRole) {
   await request(`/admin/members/${encodeURIComponent(member.username)}`, { method: 'PUT', body: { role } })
-  await load()
-  if (member.username === props.username) emit('changed')
+  await reloadAfter(member)
 }
 
 async function remove(member: Member) {
   const self = member.username === props.username
   if (!await confirm(self ? '将自己移出当前租户？移出后将无法再进入该租户。' : `将「${member.username}」移出当前租户？其账号保留，可以重新添加。`, '确认移出')) return
   await request(`/admin/members/${encodeURIComponent(member.username)}`, { method: 'DELETE' })
-  await load()
-  if (self) emit('changed')
+  await reloadAfter(member)
 }
 
 const records = ref<AuditRecord[]>([])

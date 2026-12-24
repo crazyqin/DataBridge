@@ -91,10 +91,9 @@ test('accounts that exist when upgrading are not shown the welcome', async () =>
 })
 
 test('the Hello tour picks a free name and path, and recognises "only me"', () => {
-  assert.deepEqual(freeHello([], '/open/sales/'), { name: 'Hello 示例', path: '/open/sales/hello', code: 'sales_hello' })
-  assert.deepEqual(freeHello([{ name: 'hello 示例', path: '/open/x', code: 'x' }, { name: 'Other', path: '/open/sales/hello_2', code: 'y' }], '/open/sales/'),
-    { name: 'Hello 示例 3', path: '/open/sales/hello_3', code: 'sales_hello_3' }, 'taken by name, then by path')
-  assert.deepEqual(freeHello([{ name: 'A', path: '/open/a', code: 'hello' }], '/open/'), { name: 'Hello 示例 2', path: '/open/hello_2', code: 'hello_2' }, 'taken by code')
+  assert.deepEqual(freeHello([], '/open/sales/'), { name: 'Hello 示例', path: '/open/sales/hello' })
+  assert.deepEqual(freeHello([{ name: 'hello 示例', path: '/open/x' }, { name: 'Other', path: '/open/sales/hello_2' }], '/open/sales/'),
+    { name: 'Hello 示例 3', path: '/open/sales/hello_3' }, 'taken by name, then by path')
 
   const rule = (staffNos: string[], extra = {}) => ({ staffNos, departments: [], employmentUnified: [], employmentLocal: [], posts: [], ...extra })
   const policy = (allow: ReturnType<typeof rule>[], enabled = true) => ({ enabled, staffBinding: '_auth_staff_code', allow, deny: [] })
@@ -103,6 +102,7 @@ test('the Hello tour picks a free name and path, and recognises "only me"', () =
   assert.equal(onlyPerson(policy([rule(['E001', 'E002'])])), null)
   assert.equal(onlyPerson(policy([rule(['E001']), rule(['E002'])])), null)
   assert.equal(onlyPerson(policy([rule(['E001'], { posts: ['经理'] })])), null)
+  assert.equal(onlyPerson({ ...policy([rule(['E001'])]), ruleSetId: 3 }), null, 'a shared rule set decides instead')
 
   const api = { mode: 'REALTIME', datasourceId: 1, sql: 'SELECT 1', params: [], auth: 'EXTERNAL', authConnectionId: 2, accessPolicy: policy([rule(['E001'])]) }
   const tested = testedConfiguration(api)

@@ -17,6 +17,10 @@ const identities = ref<ConnectionSummary[]>([])
 const studio = ref<DataSkillConfig>({ baseUrl: '', serviceToken: '', authConnectionId: null, staffCodeBinding: '', identityProvider: 'uap', enabled: false, accessPolicies: Object.fromEntries(Object.keys(STUDIO_ACTION_LABELS).map(key => [key, defaultAccessPolicy()])) as NonNullable<DataSkillConfig['accessPolicies']> })
 const hasServiceToken = ref(false)
 const serviceTokenSha256 = ref('')
+const origin = (url: string) => { try { return new URL(url.trim()).origin } catch { return url } }
+const savedOrigin = ref('')
+// The saved credential goes only to the server it was entered for (the server insists on it).
+const tokenNeeded = computed(() => !hasServiceToken.value || origin(studio.value.baseUrl) !== savedOrigin.value)
 const selectedIdentity = computed(() => identities.value.find(c => c.id === studio.value.authConnectionId))
 const staffBindings = computed(() => selectedIdentity.value?.bindings.filter(b => b.type === 'string') || [])
 const gatewayOrigin = window.location.origin
@@ -54,6 +58,7 @@ onMounted(async () => {
       studio.value = connection.config as DataSkillConfig
       studio.value.accessPolicies ??= Object.fromEntries(Object.keys(STUDIO_ACTION_LABELS).map(key => [key, defaultAccessPolicy(false)])) as NonNullable<DataSkillConfig['accessPolicies']>
       hasServiceToken.value = !!connection.hasServiceToken
+      savedOrigin.value = origin(studio.value.baseUrl)
       serviceTokenSha256.value = connection.serviceTokenSha256 || ''
     }
     else baseUrl.value = (connection.config as { baseUrl: string }).baseUrl
@@ -115,8 +120,8 @@ async function test() {
         </template>
         <template v-else-if="kind === 'DATASKILL'">
           <el-form-item label="Studio 根地址" required><el-input v-model="studio.baseUrl" placeholder="https://studio.example.com（不含 /api）" autocomplete="off" /></el-form-item>
-          <el-form-item label="Studio 服务凭据" :required="!hasServiceToken">
-            <el-input v-model="studio.serviceToken" type="password" show-password autocomplete="new-password" :placeholder="hasServiceToken ? '已配置；留空保留，填写新值则替换' : '至少 32 个字符，或点击生成'" maxlength="4096"><template #append><el-button @click="generateToken">生成凭据</el-button></template></el-input>
+          <el-form-item label="Studio 服务凭据" :required="tokenNeeded">
+            <el-input v-model="studio.serviceToken" type="password" show-password autocomplete="new-password" :placeholder="!hasServiceToken ? '至少 32 个字符，或点击生成' : tokenNeeded ? '根地址已修改，请重新填写服务凭据' : '已配置；留空保留，填写新值则替换'" maxlength="4096"><template #append><el-button @click="generateToken">生成凭据</el-button></template></el-input>
           </el-form-item>
           <p class="muted">服务凭据用于 DataBridge 连接 Studio。个人 UAP 凭据由调用者提供，不保存在这里。</p>
           <el-form-item v-if="serviceTokenSha256" label="已保存服务凭据的 SHA-256"><el-input :model-value="serviceTokenSha256" readonly /></el-form-item>

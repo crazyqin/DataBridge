@@ -87,6 +87,8 @@ export class DataSkill {
           throw new HttpError(502, length > SKILL_MAX_BYTES ? 'Studio 响应超过大小限制' : 'Studio 未返回 Skill 压缩包')
         }
         streaming = true
+        // A client that stops reading never pulls again: the slot is released at the deadline even then.
+        controller.signal.addEventListener('abort', release, { once: true })
         return new Response(limited(response.body, SKILL_MAX_BYTES, release),
           { headers: { 'Content-Type': 'application/zip', 'Cache-Control': 'private, no-store' } })
       }
