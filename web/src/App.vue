@@ -18,6 +18,7 @@ import Members from './views/Members.vue'
 import Tenants from './views/Tenants.vue'
 import Users from './views/Users.vue'
 import SqlSettings from './views/SqlSettings.vue'
+import AgentSettings from './views/AgentSettings.vue'
 import LogSettings from './views/LogSettings.vue'
 import Monitor from './views/Monitor.vue'
 import Backups from './views/Backups.vue'
@@ -25,13 +26,13 @@ import TourCenter from './views/TourCenter.vue'
 import { loadTour, onTourStep, setStep, stepTitle, tour, tourStarted } from './tour'
 import { AGENT_STEP, HELLO_STEPS } from './tour-logic.ts'
 
-const pages = { overview: '工作台', apis: '接口管理', 'access-rules': '授权规则', docs: '接口文档', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', members: '成员', tenants: '租户', users: '账号', 'sql-settings': '自助 SQL 设置', 'log-settings': '日志与存储', monitor: '运行监控', backups: '数据库备份', exports: '完整导出', 'tenant-exports': '导出本租户数据' } as const
+const pages = { overview: '工作台', apis: '接口管理', 'access-rules': '授权规则', docs: '接口文档', rows: '数据维护', logs: '调用日志', connections: '连接', directory: '人员目录', keys: '调用密钥', members: '成员', tenants: '租户', users: '账号', 'sql-settings': '自助 SQL 设置', 'agent-settings': 'Agent 管理', 'log-settings': '日志与存储', monitor: '运行监控', backups: '数据库备份', exports: '完整导出', 'tenant-exports': '导出本租户数据' } as const
 type Page = keyof typeof pages
 const workspace = ['overview', 'apis', 'access-rules', 'docs', 'rows', 'logs'] as const
-const icons = { overview: 'overview', apis: 'apis', 'access-rules': 'shield', docs: 'logs', rows: 'rows', logs: 'logs', connections: 'connections', directory: 'user', keys: 'keys', members: 'users', tenants: 'tenants', users: 'shield', 'sql-settings': 'sources', 'log-settings': 'logs', monitor: 'activity', backups: 'sources', exports: 'exports', 'tenant-exports': 'exports' } as const
+const icons = { overview: 'overview', apis: 'apis', 'access-rules': 'shield', docs: 'logs', rows: 'rows', logs: 'logs', connections: 'connections', directory: 'user', keys: 'keys', members: 'users', tenants: 'tenants', users: 'shield', 'sql-settings': 'sources', 'agent-settings': 'bridge', 'log-settings': 'logs', monitor: 'activity', backups: 'sources', exports: 'exports', 'tenant-exports': 'exports' } as const
 // Menus follow the role; the server checks every request anyway.
 const settings = computed(() => session.tenant?.role === 'ADMIN' ? ['connections', 'directory', 'keys', 'members'] as const : [])
-const platform = computed(() => session.account?.platformAdmin ? ['monitor', 'tenants', 'users', 'sql-settings', 'log-settings', 'backups'] as const : [])
+const platform = computed(() => session.account?.platformAdmin ? ['monitor', 'tenants', 'users', 'sql-settings', 'agent-settings', 'log-settings', 'backups'] as const : [])
 const allowed = computed<Page[]>(() => session.tenant
   ? [...workspace, ...settings.value, ...platform.value, ...(session.account?.platformAdmin ? ['exports' as const] : []),
     ...(session.tenant.role === 'ADMIN' ? ['tenant-exports' as const] : [])]
@@ -245,6 +246,7 @@ onMounted(async () => {
         <Tenants v-else-if="page === 'tenants'" @changed="refreshAccount" @members="openMembers" />
         <Users v-else-if="page === 'users'" :username="username!" />
         <SqlSettings v-else-if="page === 'sql-settings'" />
+        <AgentSettings v-else-if="page === 'agent-settings'" />
         <LogSettings v-else-if="page === 'log-settings'" />
         <Monitor v-else-if="page === 'monitor'" />
         <Backups v-else-if="page === 'backups'" />

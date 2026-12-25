@@ -38,10 +38,12 @@ interface Session { username: string; expires: number }
 
 export interface User {
   username: string; platformAdmin: boolean; createdAt: string; updatedAt: string; lastLoginAt: string | null
+  /** 统一工号: the staff number the identity service knows the person by; agents act as the account it belongs to. */
+  staffNo: string | null
   tenants: { code: string; name: string; role: string }[]
 }
 const userSummary = `SELECT username, platform_admin = 1 AS platformAdmin, created_at AS createdAt, updated_at AS updatedAt,
-  last_login_at AS lastLoginAt FROM admin`
+  last_login_at AS lastLoginAt, staff_no AS staffNo FROM admin`
 const USERNAME = /^[\p{L}\p{N}_.@-]+$/u
 
 function newPassword(value: unknown): string {
@@ -49,14 +51,21 @@ function newPassword(value: unknown): string {
   return value
 }
 
-export interface NewAccount { username: string; passwordHash: string; platformAdmin: boolean }
+export interface NewAccount { username: string; passwordHash: string; platformAdmin: boolean; staffNo?: string | null }
+
+/** Kept as text, exactly as the identity service returns it: 00123 and 123 are different people. */
+function staffNumber(input: JsonObject): string | null {
+  return text(input, 'staffNo', '统一工号', { max: 64, optional: true, pattern: /^[^\s\x00-\x1f\x7f]+$/ }) || null
+}
 
 /** Inserts a prepared account; usernames are unique regardless of case. */
 export function insertAccount(db: Db, account: NewAccount) {
   if (db.prepare('SELECT 1 FROM admin WHERE username = ? COLLATE NOCASE').get(account.username)) throw conflict('用户名已存在')
+  const staffNo = account.staffNo ?? null
+  if (staffNo !== null && db.prepare('SELECT 1 FROM admin WHERE staff_no = ?').get(staffNo)) throw conflict('该统一工号已绑定其他账号')
   const time = now()
-  db.prepare('INSERT INTO admin (username, password_hash, platform_admin, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
-    .run(account.username, account.passwordHash, account.platformAdmin ? 1 : 0, time, time)
+  db.prepare('INSERT INTO admin (username, password_hash, platform_admin, staff_no, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(account.username, account.passwordHash, account.platformAdmin ? 1 : 0, staffNo, time, time)
 }
 
 interface ApiKey {
@@ -180,8 +189,26 @@ export class Auth {
   async prepareUser(input: JsonObject): Promise<NewAccount> {
     const username = text(input, 'username', '用户名', { max: 50, pattern: USERNAME })
     const platformAdmin = flag(input, 'platformAdmin', '平台管理员', false)
+    const staffNo = staffNumber(input)
     const passwordHash = await hashPassword(newPassword(input.password))
-    return { username, passwordHash, platformAdmin }
+    return { username, passwordHash, platformAdmin, staffNo }
+  }
+
+  /** The account a staff number belongs to. Usernames are never tried instead: one may look like another's number. */
+  accountOf(staffNo: string): string | undefined {
+    return (this.db.prepare('SELECT username FROM admin WHERE staff_no = ?').get(staffNo) as { username: string } | undefined)?.username
+  }
+
+  /** Binds an account to a staff number, or with an empty one unbinds it. updated_at stays: the pages show it as the password's. */
+  setStaffNo(username: string, input: JsonObject): User {
+    const staffNo = staffNumber(input)
+    return transaction(this.db, () => {
+      this.getUser(username)
+      const owner = staffNo === null ? undefined : this.accountOf(staffNo)
+      if (owner !== undefined && owner !== username) throw conflict(`统一工号 ${staffNo} 已绑定账号「${owner}」`)
+      this.db.prepare('UPDATE admin SET staff_no = ? WHERE username = ?').run(staffNo, username)
+      return this.getUser(username)
+    })
   }
 
   async createUser(input: JsonObject): Promise<User> {

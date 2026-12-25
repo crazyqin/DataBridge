@@ -12,7 +12,7 @@ import type { Auth } from './auth.ts'
 import { Audit, type AuditResource } from './audit.ts'
 import type { Config } from './config.ts'
 import { now, type Db } from './db.ts'
-import { bad, forbidden, HttpError, notFound, unauthorized } from './errors.ts'
+import { bad, conflict, forbidden, HttpError, notFound, unauthorized } from './errors.ts'
 import { body, cursor, id, integer, paging } from './input.ts'
 import { isObject, parse, stringify, stringifyForBrowser, type Json, type JsonObject } from './json.ts'
 import type { Logs, LogView } from './logs.ts'
@@ -31,6 +31,10 @@ import { validatePolicy, validateRules, type AccessDecision } from './access.ts'
 import { DEFAULT_TENANT, type Scope } from './tenants.ts'
 import { loggedSql } from './sql.ts'
 import { TenantSlots } from './slots.ts'
+import { agentCreateInput, agentRestoreInput, agentSummary, agentUpdateInput, agentView, assertDeletable, assertEditable, changesOf, ConfirmError, directoryOptions,
+  impactOf, known, moved, unmatchedWarnings, warningsOf, AGENT_MODES, type ApiImpact } from './agent-api.ts'
+import { AgentSettings, TELE_TOKEN_HEADER, type AgentVerifier } from './agent-settings.ts'
+import type { ChangeActor } from './api-versions.ts'
 import { openApi } from './openapi.ts'
 import { Tours } from './tours.ts'
 import { LogMaintenance, LogSettings } from './retention.ts'
@@ -38,7 +42,7 @@ import type { Checkpointer } from './checkpoint.ts'
 import { Monitor } from './monitor.ts'
 import { Backups } from './backups.ts'
 
-type Env = { Variables: { requestId: string; user: string; scope: Scope | undefined; externalAuthTrace: ExternalAuthTrace | undefined;
+type Env = { Variables: { requestId: string; user: string; staffNo: string | undefined; agentVerifier: AgentVerifier; scope: Scope | undefined; externalAuthTrace: ExternalAuthTrace | undefined;
   authorization: AccessDecision | undefined; audit: { action: string; target: string | null } | null | undefined;
   callDiagnostic: ReturnType<typeof callDiagnostics> | undefined; completeCall: ((response: Response) => void) | undefined } }
 type Ctx = Context<Env>
@@ -52,7 +56,7 @@ const COOKIE = 'databridge_session'
 /** Names the tenant an /admin request acts in by its code; without it, the default tenant. Open calls never need it. */
 export const TENANT_HEADER = 'X-DataBridge-Tenant'
 /** Admin routes outside any tenant. */
-const PLATFORM_ROUTE = /^\/admin\/(password|users|tenants|exports|sql-settings|log-settings|monitor|backups)(\/|$)/
+const PLATFORM_ROUTE = /^\/admin\/(password|users|tenants|exports|sql-settings|agent-settings|log-settings|monitor|backups)(\/|$)/
 
 function send(c: Ctx, data: unknown, status = 200, forBrowser = false) {
   const text = forBrowser ? stringifyForBrowser(data) : stringify(data)
@@ -143,6 +147,9 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   const queries = new TenantSlots(tenantLimit)
   const sql = new SqlRunner(db, sources)
   const tours = new Tours(db)
+  const agentSettings = new AgentSettings(db, apis.connections)
+  // Verifying agents' owners takes no tenant's share: which tenant a call is for is known only afterwards.
+  const agentAuth = new ExternalAuth(config.maxConcurrentQueries)
 
   const isHttps = (c: Ctx) => config.secureCookies === 'auto'
     ? config.trustProxy > 0 && c.req.header('X-Forwarded-Proto') === 'https'
@@ -167,8 +174,9 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   const failure = (error: unknown) => error instanceof HttpError ? error.message : '服务器内部错误'
   const record = (c: Ctx, username: string, action: string, target: string | null, status: number, error: string | null) => audit.write({
     tenantId: c.get('scope')?.tenantId ?? null, at: now(), username, action, target, method: c.req.method, path: c.req.path, status, ok: error === null, error,
-    client: clientAddress(c), requestId: c.get('requestId'),
+    client: clientAddress(c), requestId: c.get('requestId'), channel: c.get('staffNo') ? 'AGENT' : 'WEB', staffNo: c.get('staffNo') ?? null,
   })
+  const actor = (c: Ctx): ChangeActor => ({ username: c.get('user'), channel: c.get('staffNo') ? 'AGENT' : 'WEB' })
   /** Names the operation of an admin route for the operation record; the /admin middleware writes it. */
   const audited = (action: string, resource?: AuditResource): MiddlewareHandler<Env> => async (c, next) => {
     const params = c.req.param() as Record<string, string | undefined>
@@ -208,6 +216,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     const authorization = c.req.path.startsWith('/admin/') && c.get('user') ? c.get('authorization') : undefined
     if (error instanceof HttpError) {
       const response = send(c, { code: error.code, message: error.message, request_id: requestId, ...(error instanceof SqlError ? { error: error.error } : {}),
+        ...(error instanceof ConfirmError ? { confirm: error.confirm, impact: error.impact as unknown as JsonObject } : {}),
         ...(externalAuthTrace ? { externalAuthTrace } : {}), ...(authorization ? { authorization } : {}) }, error.status, !!externalAuthTrace)
       // PostgreSQL's message, DETAIL and HINT can quote the data, and every tenant member reads the call log: the stored
       // preview keeps where and why it failed; tenant administrators find the message next to the statement.
@@ -325,6 +334,14 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
    */
   const visibleAuthTrace = (c: Ctx, trace: ExternalAuthTrace, owner: number | undefined): ExternalAuthTrace => sharedFrom(c, owner)
     ? outcomeOnly(trace) : c.get('scope')!.role === 'ADMIN' ? trace : outcomeOnly(trace, MEMBER_OUTCOME)
+  /** The staff number of an agent's owner; the token comes without the prefix the identity service's callers use. */
+  const identifyAgent = async ({ config, binding }: AgentVerifier, token: string | undefined, diagnostic?: (trace: ExternalAuthTrace) => void) => {
+    if (!token) throw unauthorized('缺少身份凭证')
+    const identity = await agentAuth.verify({ ...config, bindings: [binding] }, config.inputPrefix + token, diagnostic)
+    const staffNo = identity[binding.name]
+    if (typeof staffNo !== 'string' || !staffNo.trim()) throw new HttpError(502, '身份服务未提供有效工号')
+    return staffNo.trim()
+  }
   app.post('/admin/password', audited('修改密码'), async c => {
     const input = await readJson(c)
     await auth.changePassword(c.get('user'), input.currentPassword, input.newPassword)
@@ -334,7 +351,17 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
 
   // ---- platform: accounts, tenants and complete exports ----
 
-  app.get('/admin/users', platformAdmin, c => admin(c, auth.listUsers()))
+  // Each account's name in the default tenant's staff directory, to check the staff number by; an account without a number
+  // gets one suggested when its username is a number of that directory. Someone has to confirm it.
+  app.get('/admin/users', platformAdmin, c => {
+    const users = auth.listUsers()
+    const taken = new Set(users.map(user => user.staffNo))
+    return admin(c, users.map(user => {
+      const suggested = user.staffNo === null && !taken.has(user.username) ? apis.directory.nameOf(DEFAULT_TENANT, user.username) : null
+      return { ...user, staffName: user.staffNo === null ? null : apis.directory.nameOf(DEFAULT_TENANT, user.staffNo),
+        suggestedStaff: suggested === null ? null : { staffNo: user.username, name: suggested } }
+    }))
+  })
   app.post('/admin/users', audited('新增用户', 'user'), platformAdmin, async c => admin(c, await auth.createUser(await readJson(c)), 201))
   app.put('/admin/users/:username/password', audited('重置用户密码', 'user'), platformAdmin, async c => {
     await auth.resetPassword(c.get('user'), c.req.param('username'), (await readJson(c)).password)
@@ -342,6 +369,12 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   })
   app.put('/admin/users/:username/platform-admin', audited('修改平台管理员', 'user'), platformAdmin,
     async c => admin(c, auth.setPlatformAdmin(c.get('user'), c.req.param('username'), await readJson(c))))
+  // The staff number lets its owner's agents act as the account, so the operation record says which one it was.
+  app.put('/admin/users/:username/staff-no', audited('修改统一工号', 'user'), platformAdmin, async c => {
+    const user = auth.setStaffNo(c.req.param('username'), await readJson(c))
+    c.get('audit')!.target += user.staffNo === null ? ' · 清空' : ` · ${user.staffNo}`
+    return admin(c, user)
+  })
   app.delete('/admin/users/:username', audited('删除用户', 'user'), platformAdmin, c => {
     auth.deleteUser(c.get('user'), c.req.param('username'))
     return c.body(null, 204)
@@ -375,6 +408,21 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     sql.settings.save(await readJson(c))
     sql.slots.pump()
     return admin(c, sql.settings.get(sql.slots.usage()))
+  })
+
+  // Whether agents may manage APIs, and the shared identity service that identifies their owners (see AgentSettings).
+  app.get('/admin/agent-settings', platformAdmin, c => admin(c, agentSettings.get()))
+  app.put('/admin/agent-settings', audited('修改 Agent 管理设置'), platformAdmin, async c => admin(c, agentSettings.save(await readJson(c))))
+  /** Which account a credential would act as, with the settings as edited. */
+  app.post('/admin/agent-settings/test', audited('测试 Agent 身份识别'), platformAdmin, async c => {
+    const input = await readJson(c)
+    const verifier = agentSettings.verifier(integer(input, 'authConnectionId', '身份服务连接', 1, Number.MAX_SAFE_INTEGER), String(input.staffBinding ?? ''))
+    const staffNo = await identifyAgent(verifier, c.req.header(TEST_CREDENTIAL_HEADER), trace => c.set('externalAuthTrace', trace)).catch(error => {
+      // A bad test token does not mean the administrator's own session has expired.
+      if (error instanceof HttpError && error.status === 401) throw bad(error.message)
+      throw error
+    })
+    return admin(c, { staffNo, username: auth.accountOf(staffNo) ?? null, externalAuthTrace: c.get('externalAuthTrace') })
   })
 
   // Retention of logs, details, sync history and operation records; cleanup and the compression of older details.
@@ -449,7 +497,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     const input = await readJson(c)
     // A password creates the account in the same step; tenant administrators never create platform administrators.
     const account = input.password == null ? undefined
-      : await auth.prepareUser({ username: input.username, password: input.password, platformAdmin: false })
+      : await auth.prepareUser({ username: input.username, staffNo: input.staffNo ?? null, password: input.password, platformAdmin: false })
     const member = tenants.addMember(tenantOf(c), input, account)
     if (account) c.get('audit')!.action = '新增用户并添加成员'
     return admin(c, member, 201)
@@ -581,7 +629,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.post('/admin/apis', audited('新建接口', 'api'), async c => {
     const input = await readJson(c)
     sqlApiAdmin(c, input.mode)
-    return admin(c, apiView(c, apis.save(tenantOf(c), undefined, input)), 201)
+    return admin(c, apiView(c, apis.save(tenantOf(c), undefined, input, actor(c))), 201)
   })
   /** Verify the edited identity configuration without requiring a data source or SQL. */
   app.post('/admin/external-auth/test', audited('测试身份验证'), async c => {
@@ -701,11 +749,11 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.put('/admin/apis/:id', audited('修改接口', 'api'), async c => {
     const input = await readJson(c)
     sqlApiAdmin(c, input.mode, apis.get(tenantOf(c), id(c.req.param('id'))).mode)
-    return admin(c, apiView(c, apis.save(tenantOf(c), id(c.req.param('id')), input)))
+    return admin(c, apiView(c, apis.save(tenantOf(c), id(c.req.param('id')), input, actor(c))))
   })
   app.delete('/admin/apis/:id', audited('删除接口', 'api'), async c => {
     sqlApiAdmin(c, apis.get(tenantOf(c), id(c.req.param('id'))).mode)
-    await apis.remove(tenantOf(c), id(c.req.param('id')))
+    await apis.remove(tenantOf(c), id(c.req.param('id')), actor(c))
     return c.body(null, 204)
   })
   /** The API of the route, after checking that the user may change it. */
@@ -714,9 +762,9 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     sqlApiAdmin(c, api.mode)
     return api.id
   }
-  app.post('/admin/apis/:id/enable', audited('启用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), changeable(c), true))))
-  app.post('/admin/apis/:id/disable', audited('停用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), changeable(c), false))))
-  app.post('/admin/apis/:id/copy', audited('复制接口', 'api'), c => admin(c, apiView(c, apis.copy(tenantOf(c), changeable(c))), 201))
+  app.post('/admin/apis/:id/enable', audited('启用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), changeable(c), true, actor(c)))))
+  app.post('/admin/apis/:id/disable', audited('停用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), changeable(c), false, actor(c)))))
+  app.post('/admin/apis/:id/copy', audited('复制接口', 'api'), c => admin(c, apiView(c, apis.copy(tenantOf(c), changeable(c), actor(c))), 201))
   app.post('/admin/apis/:id/sync', audited('立即同步', 'api'), async c => admin(c, await apis.sync(tenantOf(c), id(c.req.param('id'))).catch(error => withDetail(error, isMember(c)))))
   app.get('/admin/apis/:id/sync-history', c => {
     const page = apis.syncHistory(tenantOf(c), id(c.req.param('id')), cursor(c.req.query(), 200, 50))
@@ -776,6 +824,202 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     const reader = logReader(c)
     return admin(c, { ...detail, request: detail.request && reader.role !== 'ADMIN' ? withoutStatement(detail.request) : detail.request,
       externalAuth: detail.externalAuth && logTraceFor(detail.externalAuth, reader) })
+  })
+
+  // ---- agents: managing APIs with their owner's identity (docs/agent-api-management-design.md) ----
+
+  // Never a session cookie, so no CSRF header is needed; every request is verified anew, so a revoked credential, a
+  // number bound to another account and a lost membership all count at once.
+  app.use('/agent/v1/*', async (c, next) => {
+    c.header('Cache-Control', 'private, no-store')
+    const verifier = agentSettings.active()
+    const token = c.req.header(TELE_TOKEN_HEADER)
+    if (!token) throw unauthorized(`缺少请求头 ${TELE_TOKEN_HEADER}`)
+    const staffNo = await identifyAgent(verifier, token)
+    c.set('staffNo', staffNo)
+    c.set('agentVerifier', verifier)
+    const username = auth.accountOf(staffNo)
+    if (username === undefined) {
+      const error = forbidden(`工号 ${staffNo} 没有绑定 DataBridge 账号，请联系平台管理员在「账号」页设置统一工号`)
+      record(c, '（未绑定账号）', 'Agent 访问', null, error.status, error.message)
+      throw error
+    }
+    c.set('user', username)
+    if (c.req.path !== '/agent/v1/me') {
+      const code = c.req.header(TENANT_HEADER)
+      const open = tenants.account(username).tenants.filter(tenant => tenant.status === 'ACTIVE')
+      // Unlike the pages, no silent default: an agent must not work in a tenant its owner did not mean.
+      if (!code && open.length !== 1) {
+        throw open.length ? bad(`请用请求头 ${TENANT_HEADER} 指定租户编码：${open.map(tenant => `${tenant.code}（${tenant.name}）`).join('、')}`)
+          : forbidden(`账号 ${username} 没有可用的租户，请联系租户管理员添加为成员`)
+      }
+      const scope = tenants.resolve(username, code || open[0].code)
+      if (!scope) throw notFound('租户不存在或没有访问权限')
+      if (scope.status !== 'ACTIVE' && c.req.method !== 'GET') throw forbidden('租户已停用，只能查看')
+      c.set('scope', scope)
+    }
+    await next()
+    // Being asked for confirmation is not an attempt yet; dry runs take their note back.
+    const note = c.get('audit')
+    if (note && !(c.error instanceof ConfirmError)) {
+      record(c, username, note.action, note.target, c.res.status, c.error ? failure(c.error) : null)
+    }
+  })
+  const agentApi = (c: Ctx, api: Api) => agentView(api, isMember(c) ? memberMessage(api.syncError) : api.syncError)
+  /** Whether to check only. Anything but true or false is refused: a misspelt check must not turn into a change. */
+  const dryRun = (c: Ctx) => {
+    const value = c.req.query('dryRun') ?? 'false'
+    if (value !== 'true' && value !== 'false') throw bad('dryRun 只能是 true 或 false')
+    if (value === 'true') c.set('audit', null)
+    return value === 'true'
+  }
+  /** Operations without a dry run say so rather than being carried out. */
+  const forReal = (c: Ctx) => { if (c.req.query('dryRun') !== undefined) throw bad('这个操作不支持 dryRun') }
+  const impactNow = (api: Api) => impactOf(db, api, logSettings.get().requestDays)
+  const versionOf = (input: JsonObject) => integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
+  /** The API of the route, as the agent last read it. Nothing else runs between this and the change that follows. */
+  const unchanged = (c: Ctx, version: number) => {
+    const api = apis.get(tenantOf(c), id(c.req.param('id')))
+    assertEditable(api)
+    if (api.version !== version) throw conflict('API 配置已被修改，请重新读取后再操作')
+    return api
+  }
+
+  app.get('/agent/v1/me', c => {
+    const { username, platformAdmin, tenants: list } = tenants.account(c.get('user'))
+    return send(c, { username, staffNo: c.get('staffNo'), platformAdmin, tenants: list.map(({ code, name, status, role }) => ({ code, name, status, role })) })
+  })
+  /** What a new API can be made of in this tenant: names and IDs only. */
+  app.get('/agent/v1/options', c => {
+    const { tenantId, code, role } = c.get('scope')!
+    const verifier = c.get('agentVerifier')
+    return send(c, {
+      tenant: { code, name: tenants.get(tenantId).name, role }, pathPrefix: tenantId === DEFAULT_TENANT ? '/open/' : `/open/${code}/`, modes: AGENT_MODES,
+      datasources: sources.list(tenantId).map(({ id, name, enabled }) => ({ id, name, enabled })),
+      identityConnections: apis.connections.list(tenantId).filter(connection => connection.kind === 'EXTERNAL_AUTH').map(({ id, name, bindings }) => ({ id, name,
+        default: id === verifier.connectionId, parameters: bindings.map(({ name, type }) => ({ name, type })) })),
+      staffBinding: verifier.binding.name,
+      staffParameters: apis.directory.parameters(tenantId).parameters.map(({ name, label }) => ({ name, label })),
+      projects: apis.projects.list(tenantId).map(({ id, name }) => ({ id, name })),
+      ruleSets: apis.ruleSets.list(tenantId).map(({ id, name, description }) => ({ id, name, description })),
+    })
+  })
+  /** The departments, posts and employment types a new API's rules can name. */
+  app.get('/agent/v1/directory', c => send(c, directoryOptions(apis.directory, tenantOf(c), (c.req.query('search') ?? '').trim().slice(0, 200))))
+  app.get('/agent/v1/apis', c => {
+    const search = (c.req.query('search') ?? '').trim().toLowerCase()
+    const project = c.req.query('projectId'), projectId = project === undefined ? undefined : id(project)
+    return send(c, apis.list(tenantOf(c)).filter(api => (projectId === undefined || api.projectIds.includes(projectId))
+      && [api.name, api.code, api.path].some(value => value.toLowerCase().includes(search))).map(agentSummary))
+  })
+  app.get('/agent/v1/apis/:id', c => send(c, agentApi(c, apis.get(tenantOf(c), id(c.req.param('id'))))))
+  app.post('/agent/v1/apis', audited('新建接口'), async c => {
+    const dry = dryRun(c), input = await readJson(c), tenantId = tenantOf(c)
+    const after = apis.save(tenantId, undefined, agentCreateInput(input, c.get('agentVerifier')), actor(c), { dryRun: dry })
+    if (!dry) c.get('audit')!.target = audit.describe('api', tenantId, String(after.id))
+    // A rehearsal's ID and version were undone with it.
+    return send(c, { dryRun: dry, api: { ...agentApi(c, after), ...(dry ? { id: null, version: null } : {}) }, changes: changesOf(undefined, after),
+      warnings: [...warningsOf(undefined, after, input), ...unmatchedWarnings(apis.directory, after)] }, dry ? 200 : 201)
+  })
+  /** Saves another configuration of an API, or shows what that would do. Moving an API that is in use needs confirmation. */
+  const change = (c: Ctx, dry: boolean, before: Api, input: JsonObject, given: JsonObject, confirm: Json | undefined, action: 'UPDATE' | 'RESTORE') => {
+    const save = (dryRun: boolean) => apis.save(before.tenantId, before.id, input, actor(c), { dryRun, action })
+    // Rehearsed first when the address may change, so that nobody is asked to confirm what could not be saved.
+    const preview = dry || before.enabled && (input.path !== before.path || input.method !== before.method) ? save(true) : undefined
+    const impact: ApiImpact | null = preview && before.enabled && moved(before, preview) ? impactNow(before) : null
+    if (impact && !dry && confirm !== before.code) throw new ConfirmError('修改启用中接口的调用地址', before.code, impact)
+    const after = dry ? preview! : save(false)
+    return send(c, { dryRun: dry, api: { ...agentApi(c, after), ...(dry ? { version: before.version } : {}) }, changes: changesOf(before, after),
+      warnings: warningsOf(before, after, given), ...(impact ? { confirm: before.code, impact } : {}) })
+  }
+  app.patch('/agent/v1/apis/:id', audited('修改接口', 'api'), async c => {
+    const dry = dryRun(c), { confirm, ...input } = await readJson(c)
+    const before = apis.get(tenantOf(c), id(c.req.param('id')))
+    return change(c, dry, before, agentUpdateInput(before, input), body(input.changes ?? null), confirm, 'UPDATE')
+  })
+  app.post('/agent/v1/apis/:id/restore', audited('恢复接口版本', 'api'), async c => {
+    const dry = dryRun(c), input = await readJson(c)
+    known(input, ['version', 'to', 'confirm'])
+    const before = unchanged(c, versionOf(input))
+    const { config } = apis.versions.get(before.tenantId, before.id, integer(input, 'to', '要恢复的版本号', 1, Number.MAX_SAFE_INTEGER))
+    return change(c, dry, before, agentRestoreInput(before, config), {}, input.confirm, 'RESTORE')
+  })
+  app.post('/agent/v1/apis/:id/enable', audited('启用接口', 'api'), async c => {
+    forReal(c)
+    const input = await readJson(c)
+    known(input, ['version'])
+    const before = unchanged(c, versionOf(input))
+    if (before.enabled) throw conflict('接口已经是启用状态')
+    const after = apis.setEnabled(before.tenantId, before.id, true, actor(c))
+    return send(c, { api: agentApi(c, after), warnings: after.mode === 'SNAPSHOT' && !after.syncAt
+      ? [`接口还没有数据，首次同步时间为 ${apis.get(before.tenantId, before.id).nextSyncAt ?? '未知'}；需要立即同步请在页面操作。`] : [] })
+  })
+  app.post('/agent/v1/apis/:id/disable', audited('停用接口', 'api'), async c => {
+    forReal(c)
+    const input = await readJson(c)
+    known(input, ['version', 'confirm'])
+    const before = unchanged(c, versionOf(input))
+    if (!before.enabled) throw conflict('接口已经是停用状态')
+    if (input.confirm !== before.code) throw new ConfirmError('停用接口', before.code, impactNow(before))
+    return send(c, { api: agentApi(c, apis.setEnabled(before.tenantId, before.id, false, actor(c))), warnings: [] })
+  })
+  app.delete('/agent/v1/apis/:id', audited('删除接口', 'api'), async c => {
+    forReal(c)
+    const before = unchanged(c, versionOf({ version: Number(c.req.query('version')) })), impact = impactNow(before)
+    assertDeletable(before, impact)
+    if (c.req.query('confirm') !== before.code) throw new ConfirmError('删除接口', before.code, impact)
+    await apis.remove(before.tenantId, before.id, actor(c))
+    // What it was is still there to make it again from.
+    return send(c, { id: before.id, deleted: true, lastVersion: before.version })
+  })
+
+  const AGENT_TEST_ROWS = 20
+  /** Runs an API's SQL as its owner would call it, saved ({id}), with changes ({id, changes}) or new ({changes}). */
+  app.post('/agent/v1/apis/test', audited('试运行接口'), async c => {
+    const input = await readJson(c), tenantId = tenantOf(c), verifier = c.get('agentVerifier')
+    known(input, ['id', 'changes', 'params'])
+    const current = input.id == null ? undefined : apis.get(tenantId, integer(input, 'id', '接口 ID', 1, Number.MAX_SAFE_INTEGER))
+    if (current) assertEditable(current)
+    const configured = !current ? agentCreateInput(body(input.changes ?? null), verifier)
+      : input.changes == null ? current as unknown as JsonObject : agentUpdateInput(current, { version: current.version, changes: input.changes })
+    if (configured.mode === 'MANUAL') throw bad('手工维护接口没有 SQL，不需要试运行')
+    const draft = apis.validate(tenantId, { ...configured, enabled: false, name: 'draft', code: 'draft', path: '/open/draft' })
+    const target = current ? audit.describe('api', tenantId, String(current.id)) : '未保存的接口'
+    c.get('audit')!.target = `${target} · SQL：${draft.sql!.slice(0, 4000)}`
+    // As on the pages, the SQL of a synced API, which has no parameters, runs like a realtime one.
+    const api = { ...draft, mode: 'REALTIME' as const, tenantId }
+    const started = performance.now()
+    let identity: QueryIdentity | undefined
+    if (api.auth === 'EXTERNAL') {
+      // The credential goes to the service that has just verified it, and nowhere else.
+      if (api.authConnectionId !== verifier.connectionId) throw forbidden('接口使用的身份服务不是 Agent 管理指定的那个，不能用你的令牌试运行；请在页面测试')
+      const verified = await externalAuth.verify(apis.identityConfig(api), api.externalAuth!.inputPrefix + c.req.header(TELE_TOKEN_HEADER), undefined, { tenantId })
+      let decision: AccessDecision | undefined
+      try {
+        identity = apis.caller(api, verified, null, value => { decision = value })
+      } catch (error) {
+        if (decision && !decision.allowed && error instanceof HttpError && error.status === 403) {
+          throw forbidden(`试运行按你本人的权限执行，你不在这个接口的允许范围内（${decision.reason}）`)
+        }
+        throw error
+      }
+    }
+    const limit = Math.min(AGENT_TEST_ROWS, api.maxRows)
+    const rows = await apis.realtime({ ...api, maxRows: limit + 1 }, body(input.params ?? {}), { truncate: true, identity,
+      call: { slot: () => queries.take(tenantId), signal: c.req.raw.signal } }).catch(error => withDetail(error, isMember(c)))
+    return send(c, { elapsedMs: Math.round(performance.now() - started), count: Math.min(rows.length, limit), more: rows.length > limit, rows: rows.slice(0, limit) })
+  })
+  // By ID alone: the versions of a deleted API are what it can be made again from.
+  app.get('/agent/v1/apis/:id/versions', c => {
+    const page = apis.versions.list(tenantOf(c), id(c.req.param('id')), cursor(c.req.query(), 200, 50))
+    if (!page.items.length && c.req.query('before') === undefined) throw notFound('接口不存在')
+    return send(c, page)
+  })
+  app.get('/agent/v1/apis/:id/versions/:version', c => {
+    const { config, ...version } = apis.versions.get(tenantOf(c), id(c.req.param('id')), id(c.req.param('version')))
+    // Encrypted, but still not an agent's business.
+    const { xingchen: _xingchen, xingchenConnectionId: _connection, ...shown } = config
+    return send(c, { ...version, config: shown })
   })
 
   // ---- open API ----

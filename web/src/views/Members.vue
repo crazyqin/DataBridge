@@ -4,8 +4,8 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { confirm, formatTime, request, session, type TenantRole } from '../api'
 import UiIcon from '../components/UiIcon.vue'
 
-interface Member { username: string; role: TenantRole; createdAt: string }
-interface AuditRecord { id: number; at: string; username: string; action: string; target: string | null; method: string; path: string; ok: boolean; error: string | null; client: string | null }
+interface Member { username: string; staffNo: string | null; role: TenantRole; createdAt: string }
+interface AuditRecord { id: number; at: string; username: string; action: string; target: string | null; method: string; path: string; ok: boolean; error: string | null; client: string | null; channel: 'WEB' | 'AGENT'; staffNo: string | null }
 
 const props = defineProps<{ username: string }>()
 const emit = defineEmits<{ changed: [] }>()
@@ -13,7 +13,7 @@ const ROLES = { ADMIN: '管理员', MEMBER: '成员' } as const
 const tab = ref<'members' | 'records'>('members')
 const members = ref<Member[]>([])
 const loading = ref(false)
-const editor = reactive({ open: false, mode: 'existing' as 'existing' | 'new', username: '', newUsername: '', password: '', confirm: '', role: 'MEMBER' as TenantRole, saving: false })
+const editor = reactive({ open: false, mode: 'existing' as 'existing' | 'new', username: '', newUsername: '', staffNo: '', password: '', confirm: '', role: 'MEMBER' as TenantRole, saving: false })
 const candidates = ref<string[]>([])
 const loadingCandidates = ref(false)
 const creating = computed(() => editor.mode === 'new')
@@ -24,7 +24,7 @@ async function load() {
 }
 
 async function openEditor() {
-  Object.assign(editor, { open: true, mode: 'existing', username: '', newUsername: '', password: '', confirm: '', role: 'MEMBER' })
+  Object.assign(editor, { open: true, mode: 'existing', username: '', newUsername: '', staffNo: '', password: '', confirm: '', role: 'MEMBER' })
   candidates.value = []
   loadingCandidates.value = true
   try { candidates.value = (await request<{ username: string }[]>('/admin/members/candidates')).map(user => user.username) } finally { loadingCandidates.value = false }
@@ -38,7 +38,7 @@ async function add() {
   if (creating.value && editor.password !== editor.confirm) return ElMessage.warning('两次输入的密码不一致')
   editor.saving = true
   try {
-    await request('/admin/members', { method: 'POST', body: { username, role: editor.role, ...(creating.value ? { password: editor.password } : {}) } })
+    await request('/admin/members', { method: 'POST', body: { username, role: editor.role, ...(creating.value ? { password: editor.password, staffNo: editor.staffNo.trim() || null } : {}) } })
     ElMessage.success(creating.value ? `账号 ${username} 已创建并加入租户` : '成员已添加')
     editor.open = false
     await load()
@@ -91,6 +91,7 @@ onMounted(() => Promise.all([load(), loadRecords()]))
       <el-card v-loading="loading" shadow="never">
         <el-table :data="members" empty-text="暂无成员，平台管理员可以进入任何租户">
           <el-table-column label="用户名" min-width="150"><template #default="{ row }">{{ row.username }}<el-tag v-if="row.username === props.username" size="small" class="self-tag">当前登录</el-tag></template></el-table-column>
+          <el-table-column label="统一工号" min-width="130"><template #default="{ row }"><template v-if="row.staffNo">{{ row.staffNo }}</template><span v-else class="muted">未绑定</span></template></el-table-column>
           <el-table-column label="角色" width="150">
             <template #default="{ row }">
               <el-select :model-value="row.role" size="small" style="width: 110px" @update:model-value="setRole(row, $event)">
@@ -102,14 +103,14 @@ onMounted(() => Promise.all([load(), loadRecords()]))
           <el-table-column label="操作" width="100" fixed="right"><template #default="{ row }"><el-button link type="danger" @click="remove(row)">移出</el-button></template></el-table-column>
         </el-table>
       </el-card>
-      <p class="muted">添加成员时可以选择已有账号，也可以新建账号；忘记密码时由平台管理员在「账号」中重置。移出或调整角色后立即生效；租户至少保留一名管理员。</p>
+      <p class="muted">添加成员时可以选择已有账号，也可以新建账号；忘记密码、修改统一工号由平台管理员在「账号」中处理。绑定了统一工号的成员，其 agent 可以按同样的角色管理接口。移出或调整角色后立即生效；租户至少保留一名管理员。</p>
     </el-tab-pane>
     <el-tab-pane label="操作记录" name="records">
       <div class="toolbar"><el-button :loading="loadingRecords" @click="loadRecords()"><UiIcon v-if="!loadingRecords" name="refresh" />刷新</el-button></div>
       <el-card v-loading="loadingRecords" shadow="never">
         <el-table :data="records" empty-text="暂无操作记录">
           <el-table-column label="时间" min-width="165"><template #default="{ row }">{{ formatTime(row.at) }}</template></el-table-column>
-          <el-table-column prop="username" label="用户" min-width="110" />
+          <el-table-column label="用户" min-width="130"><template #default="{ row }">{{ row.username }}<div v-if="row.channel === 'AGENT'" class="muted staff-hint">Agent · 工号 {{ row.staffNo }}</div></template></el-table-column>
           <el-table-column prop="action" label="操作" min-width="120" />
           <el-table-column label="对象" min-width="200" show-overflow-tooltip><template #default="{ row }">{{ row.target || '—' }}</template></el-table-column>
           <el-table-column label="结果" min-width="150">
@@ -139,6 +140,7 @@ onMounted(() => Promise.all([load(), loadRecords()]))
       </el-form-item>
       <template v-else>
         <el-form-item label="用户名" required><el-input v-model="editor.newUsername" maxlength="50" autocomplete="off" placeholder="如工号；字母、数字、中文或 _ . @ -" /></el-form-item>
+        <el-form-item label="统一工号"><el-input v-model="editor.staffNo" maxlength="64" autocomplete="off" placeholder="选填，如 00103741" /><div class="field-help">绑定后，本人的 agent 可以按所选角色管理接口；之后只有平台管理员能修改。</div></el-form-item>
         <el-form-item label="初始密码" required><el-input v-model="editor.password" type="password" show-password autocomplete="new-password" placeholder="至少 12 位，交给对方后由其自行修改" /></el-form-item>
         <el-form-item label="确认密码" required><el-input v-model="editor.confirm" type="password" show-password autocomplete="new-password" /></el-form-item>
       </template>
@@ -152,5 +154,6 @@ onMounted(() => Promise.all([load(), loadRecords()]))
 
 <style scoped>
 .self-tag { margin-left: 8px; }
+.staff-hint { font-size: 12px; }
 .record-error { overflow-wrap: anywhere; }
 </style>

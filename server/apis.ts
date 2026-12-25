@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Cron } from 'croner'
+import { ApiVersions, SERVER_ACTOR, type ApiVersionAction, type ChangeActor } from './api-versions.ts'
 import { Connections } from './connections.ts'
 import { Projects } from './projects.ts'
 import { Directory, LEGACY_STAFF_NO } from './directory.ts'
@@ -9,7 +10,7 @@ import { STAFF_PARAM_PREFIX, staffFieldsUsed, validatePolicy, type AccessDecisio
 import { codeFromPath, MAX_CODE } from './api-code.ts'
 import { decrypt, encrypt, type Config } from './config.ts'
 import { writePause } from './checkpoint.ts'
-import { now, transaction, type Db } from './db.ts'
+import { now, rehearse, transaction, type Db } from './db.ts'
 import { bad, conflict, forbidden, HttpError, notFound } from './errors.ts'
 import { AUTH_PARAM_PREFIX, type ExternalAuthConfig, type QueryIdentity } from './external-auth.ts'
 import { choice, flag, integer, list, NAME, names, text, type Cursor } from './input.ts'
@@ -159,6 +160,24 @@ const SEARCH_PATH = /^\s*("[^"\x00-\x1f]+"|[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0
 
 const own = (object: JsonObject, key: string): Json | undefined => Object.hasOwn(object, key) ? object[key] : undefined
 
+/** PostgreSQL's errors for a text that does not convert to a type or does not fit in it. */
+const NOT_CONVERTED = /^22(P02|003|007|008):/
+
+/**
+ * A text parameter that the SQL converts itself (:start_date::date) and that does not convert is the caller's mistake,
+ * not a failure of the data source. PostgreSQL quotes the text it could not use, which tells it from bad stored data.
+ */
+function blameParameter(error: unknown, params: Field[], input: JsonObject): never {
+  if (error instanceof SourceError && NOT_CONVERTED.test(error.detail)) {
+    const param = params.find(({ name, type }) => {
+      const value = type === 'string' ? own(input, name) : undefined
+      return typeof value === 'string' && error.detail.includes(`"${value}"`)
+    })
+    if (param) throw new SourceError(400, `参数 ${param.name} 的值无效，无法转换为所需的类型`, error.detail)
+  }
+  throw error
+}
+
 function schema(input: JsonObject, key: string, label: string): Field[] {
   const fields = list(input, key, label).map(item => {
     if (!isObject(item) || typeof item.name !== 'string' || !NAME.test(item.name)) throw bad(`${label}中的字段名无效`)
@@ -199,6 +218,7 @@ export class Apis {
   readonly connections: Connections
   readonly projects: Projects
   readonly tenants: Tenants
+  readonly versions: ApiVersions
   private readonly jobs = new Map<number, Cron>()
   private readonly syncing = new Set<number>()
   /** The syncs running now, by API: their sync_log row and how far they got. */
@@ -223,6 +243,7 @@ export class Apis {
     this.tenants = new Tenants(db)
     this.directory = new Directory(db, sources, config)
     this.ruleSets = new AccessRuleSets(db)
+    this.versions = new ApiVersions(db)
     this.store = new RowStore(db, config.dbFile)
   }
 
@@ -392,7 +413,12 @@ export class Apis {
     return { ...values, xingchen, accessPolicy }
   }
 
-  save(tenantId: number, id: number | undefined, input: JsonObject): Api {
+  /**
+   * dryRun: everything a save does and checks, stored rows included, is undone again; returns the API as it would be.
+   * action: what the version kept of a changed API is called.
+   */
+  save(tenantId: number, id: number | undefined, input: JsonObject, actor: ChangeActor = SERVER_ACTOR,
+       { dryRun = false, action = 'UPDATE' }: { dryRun?: boolean; action?: ApiVersionAction } = {}): Api {
     const existing = id === undefined ? undefined : this.get(tenantId, id)
     if (id !== undefined) this.assertPresent(id)
     const v = this.validate(tenantId, { ...input, accessPolicy: input.accessPolicy ?? (existing
@@ -400,7 +426,7 @@ export class Apis {
     this.tenants.checkPath(tenantId, v.path)
     const time = now()
     let rows: 'cleared' | 'stale' | undefined
-    const saved = transaction(this.db, () => {
+    const write = () => {
       if (id !== undefined) {
         if (this.load(id).version !== integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)) throw conflict('API 配置已被修改，请刷新后再保存')
       }
@@ -426,6 +452,7 @@ export class Apis {
         // Manual data starts empty and fully indexed; a snapshot's index comes with its first sync.
         if (v.mode === 'MANUAL') this.store.reindexInPlace({ id: apiId, fields: v.fields, filters: v.filters })
         if (input.projectIds !== undefined) this.projects.assign(tenantId, apiId, input.projectIds)
+        this.versions.record(apiId, 'CREATE', actor)
         return apiId
       }
       const version = integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
@@ -453,8 +480,11 @@ export class Apis {
       }
       this.db.prepare('UPDATE api SET access_policy = ?, search_path = ?, coalesce_requests = ? WHERE id = ?')
         .run(JSON.stringify(v.accessPolicy), v.searchPath, v.coalesce ? 1 : 0, id)
+      this.versions.record(id, action, actor)
       return id
-    })
+    }
+    if (dryRun) return rehearse(this.db, () => this.load(write()))
+    const saved = transaction(this.db, write)
     this.schedule(saved)
     if (rows === 'cleared' || rows === 'stale') this.store.collect(saved)
     if (rows === 'stale') this.ensureIndex(saved)
@@ -488,17 +518,20 @@ export class Apis {
     }
   }
 
-  setEnabled(tenantId: number, id: number, enabled: boolean): Api {
+  setEnabled(tenantId: number, id: number, enabled: boolean, actor: ChangeActor = SERVER_ACTOR): Api {
     const current = this.get(tenantId, id)
     this.assertPresent(id)
     if (enabled) this.validate(tenantId, { ...current, enabled } as unknown as JsonObject)
-    this.db.prepare('UPDATE api SET enabled = ?, version = version + 1, updated_at = ? WHERE id = ?').run(enabled ? 1 : 0, now(), id)
+    transaction(this.db, () => {
+      this.db.prepare('UPDATE api SET enabled = ?, version = version + 1, updated_at = ? WHERE id = ?').run(enabled ? 1 : 0, now(), id)
+      this.versions.record(id, enabled ? 'ENABLE' : 'DISABLE', actor)
+    })
     this.schedule(id)
     return this.load(id)
   }
 
   /** Copies configuration into a disabled API; save creates fresh metadata and no stored data. */
-  copy(tenantId: number, id: number): Api {
+  copy(tenantId: number, id: number, actor: ChangeActor = SERVER_ACTOR): Api {
     const original = this.get(tenantId, id)
     for (let index = 1; ; index++) {
       const suffix = index === 1 ? '_copy' : `_copy_${index}`
@@ -509,7 +542,7 @@ export class Apis {
       // Codes and paths are unique across tenants; names only matter within the tenant.
       if (this.db.prepare('SELECT 1 FROM api WHERE code = ? OR (path = ? AND method = ?) OR (name = ? AND tenant_id = ?)')
         .get(code, path, original.method, name, tenantId)) continue
-      return this.save(tenantId, undefined, { ...original, name, code, path, enabled: false } as unknown as JsonObject)
+      return this.save(tenantId, undefined, { ...original, name, code, path, enabled: false } as unknown as JsonObject, actor)
     }
   }
 
@@ -518,12 +551,13 @@ export class Apis {
    * one statement, which for a large snapshot holds every request up. Meanwhile the API is disabled and cannot be
    * changed; a restart finishes the removal (api_removal).
    */
-  async remove(tenantId: number, id: number) {
+  async remove(tenantId: number, id: number, actor: ChangeActor = SERVER_ACTOR) {
     this.get(tenantId, id)
     if (this.removing.has(id)) throw conflict('接口正在删除')
     transaction(this.db, () => {
       this.db.prepare('UPDATE api SET enabled = 0, version = version + 1, updated_at = ? WHERE id = ?').run(now(), id)
       this.db.prepare('INSERT OR IGNORE INTO api_removal (api_id, started_at) VALUES (?, ?)').run(id, now())
+      this.versions.record(id, 'DELETE', actor)
     })
     this.schedule(id)
     await this.finishRemoval(id)
@@ -617,7 +651,7 @@ export class Apis {
       }
       const sources = this.db.prepare('SELECT id FROM datasource WHERE tenant_id = ?').all(tenantId) as { id: number }[]
       transaction(this.db, () => {
-        for (const table of ['api_key', 'connection', 'datasource', 'project', 'access_rule_set', 'access_rule_set_version', 'staff_member', 'staff_directory', 'directory_sync']) {
+        for (const table of ['api_key', 'connection', 'datasource', 'project', 'access_rule_set', 'access_rule_set_version', 'api_version', 'staff_member', 'staff_directory', 'directory_sync']) {
           this.db.prepare(`DELETE FROM ${table} WHERE tenant_id = ?`).run(tenantId)
         }
         this.db.prepare('DELETE FROM tenant WHERE id = ?').run(tenantId)
@@ -1045,7 +1079,7 @@ export class Apis {
       signal => runStatements(pool, [
         { text: `SELECT count(*)::text AS total FROM ${sourceSql}`, values, maxRows: 1 },
         { text: `SELECT * FROM ${sourceSql} LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, values, maxRows: pageSize },
-      ], api.timeoutSeconds, call.timing, signal))
+      ], api.timeoutSeconds, call.timing, signal)).catch(error => blameParameter(error, api.params, input))
     const total = Number(count.rows[0].total)
     if (!Number.isSafeInteger(total)) throw new HttpError(422, '结果总数过大，无法分页')
     return { rows: result.rows, total, page, pageSize }
@@ -1057,7 +1091,7 @@ export class Apis {
     const call = options.call ?? {}
     const { sql, values, pool, source } = this.realtimeStatement(api, input, options.identity)
     const result = await this.flight(api, call, { sql, values, identity: options.identity, source: [source.id, source.version] },
-      signal => runQuery(pool, sql, values, api, call.timing, signal))
+      signal => runQuery(pool, sql, values, api, call.timing, signal)).catch(error => blameParameter(error, api.params, input))
     if (result.truncated && !options.truncate) throw new HttpError(422, `查询结果超过最大行数 ${api.maxRows}`)
     return result.rows
   }

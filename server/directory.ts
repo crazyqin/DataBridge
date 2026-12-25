@@ -430,6 +430,9 @@ export class Directory {
     }
   }
 
+  /** The name a staff number has in the directory the tenant decides access by. */
+  nameOf(tenantId: number, staffNo: string): string | null { return this.person(this.source(tenantId), staffNo)?.name ?? null }
+
   private person(directory: number, staffNo: string | null): StaffMember | undefined {
     const row = staffNo ? this.db.prepare('SELECT data FROM staff_member WHERE tenant_id = ? AND staff_no = ?').get(directory, staffNo) : undefined
     return row ? JSON.parse(String(row.data)) as StaffMember : undefined

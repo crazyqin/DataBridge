@@ -582,6 +582,51 @@ const MIGRATIONS: Migration[] = [
         FROM api a WHERE a.tenant_id = s.tenant_id AND json_extract(a.access_policy, '$.ruleSetId') = s.id),
       s.updated_by, s.updated_at, strftime('%Y-%m-%dT%H:%M:%fZ')
     FROM access_rule_set s ORDER BY s.id;`,
+  // 2.8.0: agents manage APIs under /agent/v1 with their owner's identity service credential (see AgentSettings). The
+  // staff number the service returns finds the account by admin.staff_no; accounts that exist get none, since a username
+  // that looks like a staff number may not be one. audit_log tells changes made by agents from those made on the pages.
+  // api_version keeps every configuration an API had from now on, as it is stored (a Xingchen application's settings
+  // stay encrypted), like access_rule_set_version: read-only, and kept after the API is deleted.
+  `ALTER TABLE admin ADD COLUMN staff_no TEXT;
+  CREATE UNIQUE INDEX admin_staff_no ON admin (staff_no) WHERE staff_no IS NOT NULL;
+  CREATE TABLE agent_setting (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    auth_connection_id INTEGER REFERENCES connection(id),
+    staff_binding TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT
+  );
+  INSERT INTO agent_setting (id) VALUES (1);
+  ALTER TABLE audit_log ADD COLUMN channel TEXT NOT NULL DEFAULT 'WEB';
+  ALTER TABLE audit_log ADD COLUMN staff_no TEXT;
+  CREATE TABLE api_version (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+    api_id INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('BASELINE', 'CREATE', 'UPDATE', 'ENABLE', 'DISABLE', 'RESTORE', 'DELETE')),
+    config TEXT NOT NULL,
+    channel TEXT NOT NULL CHECK (channel IN ('WEB', 'AGENT')),
+    changed_by TEXT,
+    changed_at TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX api_version_number ON api_version (api_id, version);
+  CREATE INDEX api_version_tenant ON api_version (tenant_id, api_id);
+  CREATE TRIGGER api_version_fixed BEFORE UPDATE ON api_version
+  BEGIN SELECT RAISE(ABORT, 'API versions are read-only'); END;
+  CREATE TRIGGER api_version_kept BEFORE DELETE ON api_version
+  WHEN EXISTS (SELECT 1 FROM tenant WHERE id = OLD.tenant_id AND status != 'DELETING')
+  BEGIN SELECT RAISE(ABORT, 'API versions are read-only'); END;
+  INSERT INTO api_version (tenant_id, api_id, version, action, config, channel, changed_by, changed_at)
+    SELECT tenant_id, id, version, 'BASELINE', json_object('name', name, 'code', code, 'path', path, 'method', method, 'mode', mode,
+      'enabled', json(CASE enabled WHEN 1 THEN 'true' ELSE 'false' END), 'auth', auth, 'authConnectionId', auth_connection_id,
+      'accessPolicy', json(access_policy), 'userAgents', json(user_agents), 'datasourceId', datasource_id, 'sql', sql_text,
+      'searchPath', search_path, 'params', json(params), 'fields', json(fields), 'filters', json(filters), 'keyFields', json(key_fields),
+      'cron', cron, 'cronTimezone', cron_timezone, 'allowEmpty', json(CASE allow_empty WHEN 1 THEN 'true' ELSE 'false' END),
+      'timeoutSeconds', timeout_seconds, 'maxRows', max_rows, 'coalesce', json(CASE coalesce_requests WHEN 1 THEN 'true' ELSE 'false' END),
+      'xingchenConnectionId', xingchen_connection_id, 'xingchen', xingchen), 'WEB', NULL, strftime('%Y-%m-%dT%H:%M:%fZ')
+    FROM api ORDER BY id;`,
 ]
 
 /**
@@ -675,6 +720,16 @@ export function transaction<T>(db: Db, fn: () => T): T {
     // After some errors (a full disk) SQLite has rolled back already; the error to report is the first one.
     if (db.isTransaction) db.exec('ROLLBACK')
     throw error
+  }
+}
+
+/** Runs fn in a transaction that is always undone, to see what a change would do. */
+export function rehearse<T>(db: Db, fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    return fn()
+  } finally {
+    if (db.isTransaction) db.exec('ROLLBACK')
   }
 }
 

@@ -1,3 +1,4 @@
+import type { Channel } from './api-versions.ts'
 import type { Db } from './db.ts'
 import { cursor } from './input.ts'
 
@@ -15,6 +16,9 @@ export interface AuditEntry {
   error: string | null
   client: string | null
   requestId: string
+  /** AGENT: made by an agent acting for the account, with the staff number its owner was identified by. */
+  channel?: Channel
+  staffNo?: string | null
 }
 
 export interface AuditQuery { username?: string; before?: string; limit?: string }
@@ -55,9 +59,10 @@ export class Audit {
   }
 
   write(entry: AuditEntry) {
-    this.db.prepare(`INSERT INTO audit_log (tenant_id, at, username, action, target, method, path, status, ok, error, client, request_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(entry.tenantId, entry.at, entry.username.slice(0, 100), entry.action, entry.target,
-      entry.method, entry.path.slice(0, 2000), entry.status, entry.ok ? 1 : 0, entry.error, entry.client, entry.requestId)
+    this.db.prepare(`INSERT INTO audit_log (tenant_id, at, username, action, target, method, path, status, ok, error, client, request_id, channel, staff_no)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(entry.tenantId, entry.at, entry.username.slice(0, 100), entry.action, entry.target,
+      entry.method, entry.path.slice(0, 2000), entry.status, entry.ok ? 1 : 0, entry.error, entry.client, entry.requestId,
+      entry.channel ?? 'WEB', entry.staffNo ?? null)
   }
 
   /**
@@ -72,7 +77,7 @@ export class Audit {
     const { before, limit } = cursor(query as Record<string, string | undefined>, 500, 100)
     if (before !== undefined) { where.push('id < ?'); args.push(before) }
     const items = this.db.prepare(`SELECT id, tenant_id AS tenantId, at, username, action, target, method, path, status, ok = 1 AS ok, error, client,
-      request_id AS requestId FROM audit_log ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      request_id AS requestId, channel, staff_no AS staffNo FROM audit_log ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY id DESC LIMIT ?`).all(...args, limit + 1) as unknown as (Omit<AuditEntry, 'ok'> & { id: number; ok: number })[]
     return {
       items: items.slice(0, limit).map(item => ({ ...item, ok: item.ok === 1 })),

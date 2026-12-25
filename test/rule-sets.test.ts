@@ -237,7 +237,7 @@ test('upgrading from 2.5.0 keeps APIs, rules, the directory, calls and data as t
 
     const g = fixture(t, dir)
     try {
-      assert.equal(g.db.prepare('PRAGMA user_version').get()!.user_version, 30)
+      assert.equal(g.db.prepare('PRAGMA user_version').get()!.user_version, 31)
       assert.deepEqual(snapshot(g.db), before)
       assert.equal(g.db.prepare('SELECT count(*) AS n FROM access_rule_set_version').get()!.n, 0, 'no versions are made up')
       assert.equal(await g.call(own.path, '0001'), 200)

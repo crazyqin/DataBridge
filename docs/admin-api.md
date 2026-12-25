@@ -90,8 +90,9 @@
 | PUT | `/admin/tenants/:id` | `{name, maxConcurrentQueries, maxConcurrentSql, version}`；`maxConcurrentQueries` 为 `null` 时使用 `MAX_CONCURRENT_QUERIES`，`maxConcurrentSql` 为 `null` 时使用自助 SQL 设置中的租户默认值 |
 | POST | `/admin/tenants/:id/enable` / `disable` | 启用、停用（默认空间不能停用；其他租户正在使用其共享的人员目录时返回 409） |
 | DELETE | `/admin/tenants/:id` | 删除已停用的租户，202；数据在后台清理 |
-| GET | `/admin/users` | 账号列表，含 `platformAdmin` 和所属租户 |
-| POST | `/admin/users` | `{username, password, platformAdmin?}` |
+| GET | `/admin/users` | 账号列表，含 `platformAdmin`、所属租户、统一工号 `staffNo` 及其在默认空间人员目录中的姓名 `staffName`；未绑定且用户名等于目录中某个工号时，`suggestedStaff` 给出 `{staffNo, name}` 供确认 |
+| POST | `/admin/users` | `{username, password, platformAdmin?, staffNo?}` |
+| PUT | `/admin/users/:username/staff-no` | 设置统一工号：`{staffNo}`，`null` 或空串为清空。作为文本保存，保留前导零；已绑定其他账号时 409 |
 | PUT | `/admin/users/:username/password` | 重置他人密码：`{password}`，204 |
 | PUT | `/admin/users/:username/platform-admin` | `{platformAdmin}`；不能取消自己的 |
 | DELETE | `/admin/users/:username` | 删除账号，204；不能删除自己。账号是某个仍有其他成员的租户唯一的管理员时返回 409，消息中列出这些租户 |
@@ -100,18 +101,20 @@
 | DELETE | `/admin/exports/:id` | 删除导出任务 |
 | GET | `/admin/sql-settings` | 自助 SQL 接口的设置：并发 `databaseLimit`、`tenantLimit`、`userLimit`、`queueSeconds`、`queueMax`，结果大小 `maxResultMb`、`maxRowMb`，`version`，以及 `databases`（每个「主机:端口/库名」的单独上限 `limit`、使用它的数据源、当前 `running` / `waiting`） |
 | PUT | `/admin/sql-settings` | `{databaseLimit, tenantLimit, userLimit, queueSeconds, queueMax, maxResultMb, maxRowMb, databases: [{key, limit}], version}`；`maxResultMb` 1～100，`maxRowMb` 1～50 且不大于 `maxResultMb`；`databases` 整体替换，`limit` 为 `null` 表示用默认值。下一次调用起生效 |
+| GET / PUT | `/admin/agent-settings` | Agent 管理：`{enabled, authConnectionId, staffBinding, version}`。身份服务必须是已共享的连接，工号映射必须是 `string` 类型；读取时另含可选的 `connections: [{id, name, tenantName, staffBindings}]` |
+| POST | `/admin/agent-settings/test` | `{authConnectionId, staffBinding}`，凭证（不含前缀）放在 `X-DataBridge-Test-Credential`；返回 `{staffNo, username, externalAuthTrace}`，`username` 为 `null` 表示该工号没有绑定账号 |
 | GET | `/admin/audit?all=true` | 全部租户和平台级操作记录（游标分页，`limit` 默认 100，最大 500；可加 `username`） |
 
 ## 4. 租户成员与操作记录
 
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/admin/members` | 管理员 | `[{username, role, createdAt}]` |
+| GET | `/admin/members` | 管理员 | `[{username, staffNo, role, createdAt}]` |
 | GET | `/admin/members/candidates` | 管理员 | 尚未加入本租户的账号：`[{username}]` |
-| POST | `/admin/members` | 管理员 | `{username, role: "ADMIN" \| "MEMBER", password?}`。不带 `password` 时账号须已存在；带 `password` 时新建账号（不能是平台管理员）并加入租户，用户名已存在返回 409 |
+| POST | `/admin/members` | 管理员 | `{username, role: "ADMIN" \| "MEMBER", password?, staffNo?}`。不带 `password` 时账号须已存在；带 `password` 时新建账号（不能是平台管理员）并加入租户，用户名已存在或统一工号已被绑定时返回 409。`staffNo` 只在新建账号时有效 |
 | PUT | `/admin/members/:username` | 管理员 | `{role}`；租户至少保留一名管理员 |
 | DELETE | `/admin/members/:username` | 管理员 | 204 |
-| GET | `/admin/audit` | 管理员 | 本租户操作记录（游标分页，`limit` 默认 100，最大 500；可加 `username`） |
+| GET | `/admin/audit` | 管理员 | 本租户操作记录（游标分页，`limit` 默认 100，最大 500；可加 `username`）。`channel` 为 `WEB`（页面）或 `AGENT`，后者的 `staffNo` 为识别出的工号 |
 | GET/POST | `/admin/tenant-exports` | 管理员 | 本租户数据导出：列表 / 开始（202）。不含其他租户共享的连接和人员目录、平台加密密钥及密码哈希 |
 | GET/DELETE | `/admin/tenant-exports/:id`、`…/:id/download` | 管理员 | 状态、下载（链接可带 `?tenant=`）、删除 |
 
@@ -186,7 +189,54 @@
 
 平台管理员在默认空间中查看日志时，还会看到未匹配任何接口的调用。
 
-## 9. 从 1.x 迁移的变化
+## 9. Agent 管理接口（`/agent/v1`）
+
+供员工的 agent 使用，与 `/admin` 相互独立：只认请求头 `X-Tele-Token`（本人令牌，不含前缀），不认会话 Cookie，也不需要 `X-Requested-With`。每次请求都由「Agent 管理」指定的身份服务验证，按返回的工号找到绑定了该统一工号的账号，权限与该账号在页面上相同。
+
+`X-DataBridge-Tenant` 指定租户。只有一个启用中的租户时可以省略；有多个时必须指定，否则返回 400 并列出可选租户（不默认落到默认空间）。
+
+新建、修改和恢复可以加 `?dryRun=true` 校验：在事务中按真实保存执行一遍再回滚，因此唯一性、版本号、已有数据是否符合新字段等都会检查。`dryRun` 只能是 `true` 或 `false`，其他值返回 400；启用、停用和删除不支持 `dryRun`，带上时返回 400。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/agent/v1/me` | `{username, staffNo, platformAdmin, tenants: [{code, name, status, role}]}` |
+| GET | `/agent/v1/options` | 新建接口可用的数据源、身份连接及参数、人员目录参数、项目、授权规则集（只有名称和 ID）和 `pathPrefix` |
+| GET | `/agent/v1/directory?search=` | 授权规则可用的部门、岗位和用工方式，每类最多 100 项；`more` 列出还有更多的类别 |
+| GET | `/agent/v1/apis?search=&projectId=` | 接口摘要列表 |
+| GET | `/agent/v1/apis/:id` | 接口配置；不含身份服务配置、星辰应用配置。`editable: false` 表示自助 SQL 或星辰转发，只能在页面修改 |
+| POST | `/agent/v1/apis` | 新建，结果一律为停用。返回 201 `{dryRun, api, changes: [{field, before, after}], warnings}`。`auth` 默认 `EXTERNAL`，不能为 `PUBLIC`；`EXTERNAL` 必须写明 `accessPolicy.enabled` |
+| PATCH | `/agent/v1/apis/:id` | `{version, changes: {只写要改的字段}, confirm?}`，返回同上。`auth`、`authConnectionId`、`accessPolicy`、`userAgents`、`mode`、`enabled` 不能修改。改变启用中接口的路径或请求方式需要确认 |
+| POST | `/agent/v1/apis/test` | 试运行已保存的接口 `{id, params}`、未保存的修改 `{id, changes, params}` 或新配置 `{changes, params}`。返回 `{elapsedMs, count, more, rows}`，最多 20 行。按本人的权限执行；接口的身份连接必须是「Agent 管理」指定的那个 |
+| POST | `/agent/v1/apis/:id/enable` | `{version}`，返回 `{api, warnings}` |
+| POST | `/agent/v1/apis/:id/disable` | `{version, confirm}`，需要确认 |
+| DELETE | `/agent/v1/apis/:id?version=&confirm=` | 需要确认，返回 `{id, deleted, lastVersion}`。必须已停用；还有数据的手工维护接口返回 403 |
+| POST | `/agent/v1/apis/:id/restore` | `{version, to, confirm?}`，把版本 `to` 的配置保存为新版本，返回同 PATCH。不改变启用状态和所属项目；访问方式、人员授权或数据模式与现在不同时返回 403 |
+| GET | `/agent/v1/apis/:id/versions` | 历史版本（新的在前；`before` 为版本号，`limit` 默认 50，最大 200）：`{version, action, channel, changedBy, changedAt}`。已删除的接口也可以查询 |
+| GET | `/agent/v1/apis/:id/versions/:version` | 某个版本的完整配置 `config` |
+
+**确认**：没有带 `confirm` 或不等于接口编码时返回 409，不做任何改变，也不写操作记录：
+
+```json
+{"code": 40913, "message": "停用接口需要确认：…", "request_id": "…", "confirm": "sales_orders",
+ "impact": {"enabled": true, "days": 30, "calls": 1280, "lastCallAt": "2026-12-26T01:02:03.000Z", "keys": 2, "storedRows": 0}}
+```
+
+`calls` 和 `lastCallAt` 只统计最近 `days` 天，最多 30 天，日志保留时间更短时以保留时间为准；不含页面上的测试。
+
+**请求参数**：`params` 写成 `[{"name": "start_date", "required": true}]`，类型都是 `string`，需要时在 SQL 中转换（`:start_date::date`）。接口已有的其他类型参数保持原类型。
+
+`params`、`fields`、`accessPolicy` 及其规则中的未知字段同样返回 400：授权规则中的条件如果被忽略，会放行更多人。
+
+| 状态码 | 情况 |
+| --- | --- |
+| 400 | 配置无效、未知字段，或没有指定租户 |
+| 401 | 缺少令牌，或令牌无效 |
+| 403 | 工号没有绑定账号（写入操作记录）、没有可用租户、租户已停用，或该操作只能在页面进行 |
+| 409 | 版本冲突、路径或编码重复、已有数据不符合新字段、删除启用中的接口；`code` 为 40913 时需要确认 |
+| 502 / 504 | 身份服务异常或超时；部分身份服务在令牌过期时返回不含成功判定字段的响应，也是 502 |
+| 503 | 未启用 Agent 管理、身份服务配置无效，身份验证繁忙，或试运行时租户的查询名额已满 |
+
+## 10. 从 1.x 迁移的变化
 
 - 保存接口时不再接受内嵌的 `externalAuth` 或带 `baseUrl` 的 `xingchen`，必须引用连接（`authConnectionId`、`xingchenConnectionId`）。
 - `GET /admin/directory/history` 由数组改为 `{items, nextBefore}`，并支持 `limit`。

@@ -29,7 +29,9 @@ export interface Tenant {
 /** Who is acting in which tenant; platform administrators act as tenant administrators everywhere. */
 export interface Scope { tenantId: number; code: string; status: TenantStatus; role: TenantRole; platformAdmin: boolean }
 
-export interface Member { username: string; role: TenantRole; createdAt: string }
+export interface Member { username: string; staffNo: string | null; role: TenantRole; createdAt: string }
+const memberSummary = `SELECT username, (SELECT staff_no FROM admin WHERE admin.username = tenant_member.username) AS staffNo, role,
+  created_at AS createdAt FROM tenant_member`
 
 const tenantSummary = `SELECT id, code, name, status, max_concurrent_queries AS maxConcurrentQueries,
   max_concurrent_sql AS maxConcurrentSql, version,
@@ -169,8 +171,7 @@ export class Tenants {
   // ---- members ----
 
   members(tenantId: number): Member[] {
-    return this.db.prepare(`SELECT username, role, created_at AS createdAt FROM tenant_member WHERE tenant_id = ?
-      ORDER BY role, username`).all(tenantId) as unknown as Member[]
+    return this.db.prepare(`${memberSummary} WHERE tenant_id = ? ORDER BY role, username`).all(tenantId) as unknown as Member[]
   }
 
   /** The accounts that can still be added to the tenant. Only their names: what else they can open is not its concern. */
@@ -200,7 +201,7 @@ export class Tenants {
   }
 
   private member(tenantId: number, username: string): Member {
-    const member = this.db.prepare('SELECT username, role, created_at AS createdAt FROM tenant_member WHERE tenant_id = ? AND username = ?')
+    const member = this.db.prepare(`${memberSummary} WHERE tenant_id = ? AND username = ?`)
       .get(tenantId, username) as unknown as Member | undefined
     if (!member) throw notFound('成员不存在，请刷新列表')
     return member

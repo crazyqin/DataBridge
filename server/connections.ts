@@ -105,8 +105,22 @@ export class Connections {
   auth(tenantId: number, id: number): ExternalAuthConfig { return this.usable(tenantId, id, 'EXTERNAL_AUTH') as ExternalAuthConfig }
   platform(tenantId: number, id: number): { baseUrl: string } { return this.usable(tenantId, id, 'XINGCHEN') as { baseUrl: string } }
 
-  /** Whether other tenants use connections this tenant shares; the tenant cannot be deleted then. */
+  /** Every tenant's shared identity services with their text fields, for platform settings; never addresses or secrets. */
+  sharedIdentities() {
+    return (this.db.prepare(`SELECT c.id, c.name, c.config, t.name AS tenantName FROM connection c JOIN tenant t ON t.id = c.tenant_id
+      WHERE c.shared = 1 AND c.kind = 'EXTERNAL_AUTH' ORDER BY c.id`).all() as { id: number; name: string; config: string; tenantName: string }[])
+      .map(({ config, ...row }) => ({ ...row, staffBindings: (parse(decrypt(this.config.secretKey, config)) as unknown as ExternalAuthConfig)
+        .bindings.filter(binding => binding.type === 'string').map(binding => binding.name) }))
+  }
+
+  /** The staff number field agent management takes from this connection, if it uses it (see AgentSettings). */
+  private agentBinding(id: number): string | undefined {
+    return (this.db.prepare('SELECT staff_binding AS name FROM agent_setting WHERE auth_connection_id = ?').get(id) as { name: string } | undefined)?.name
+  }
+
+  /** Whether other tenants or agent management use connections this tenant shares; the tenant cannot be deleted then. */
   sharedInUse(tenantId: number): boolean {
+    if (this.db.prepare('SELECT 1 FROM agent_setting JOIN connection c ON c.id = auth_connection_id WHERE c.tenant_id = ?').get(tenantId)) return true
     const rows = this.db.prepare("SELECT * FROM connection WHERE tenant_id = ? AND shared = 1").all(tenantId) as unknown as StoredConnection[]
     return rows.some(row => this.decode(row, tenantId).usedByOtherTenants > 0)
   }
@@ -140,6 +154,7 @@ export class Connections {
       if (!actor.platformAdmin && requestedShare !== shared) throw forbidden('只有平台管理员可以设置共享')
       if (shared && kind === 'DATASKILL') throw bad('DataSkill Studio 连接不能共享')
       if (current?.shared && !shared && current.usedByOtherTenants) throw conflict('其他租户正在使用这个连接，请先让它们更换连接，再取消共享')
+      if (current?.shared && !shared && this.agentBinding(current.id) !== undefined) throw conflict('「Agent 管理」正在使用这个身份服务，请先更换，再取消共享')
       if (current && integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER) !== current.version) throw conflict('连接已被修改，请重新载入')
       const config = kind === 'EXTERNAL_AUTH' ? validateExternalAuth(input.config)
         : kind === 'XINGCHEN' ? validatePlatform(input.config)
@@ -177,6 +192,10 @@ export class Connections {
         throw conflict(`工号映射正在被 DataSkill Studio 连接「${studio.name}」使用，不能删除或修改类型`)
       }
     }
+    const agentBinding = this.agentBinding(id)
+    if (agentBinding !== undefined && !next.bindings.some(b => b.name === agentBinding && b.type === 'string')) {
+      throw conflict('工号映射正在被「Agent 管理」使用，不能删除或修改类型')
+    }
     const used = this.db.prepare('SELECT mode, sql_text, xingchen, access_policy FROM api WHERE auth_connection_id = ?').all(id) as
       { mode: string; sql_text: string | null; xingchen: string | null; access_policy: string }[]
     for (const api of used) {
@@ -199,6 +218,7 @@ export class Connections {
     if (connection.usedByOtherTenants) throw conflict('其他租户正在使用这个连接，请先让它们更换连接')
     if (connection.activeIntegration) throw conflict('请先停用 DataSkill Studio 反馈入口，再删除连接')
     if (connection.usedByConnections.length) throw conflict('连接正在被 DataSkill Studio 使用，请先更换身份服务连接')
+    if (this.agentBinding(id) !== undefined) throw conflict('「Agent 管理」正在使用这个身份服务，请先更换')
     if (connection.usedBy.length) throw conflict('连接正在被 API 使用，请先更换这些 API 的连接')
     this.db.prepare('DELETE FROM connection WHERE id = ?').run(id)
   }
