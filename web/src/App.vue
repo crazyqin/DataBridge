@@ -231,7 +231,7 @@ onMounted(async () => {
       </div>
       <div class="sidebar-footer">
         <UserMenu :username="username" :exports="session.account!.platformAdmin" :tenant-exports="session.tenant?.role === 'ADMIN'" placement="top-start" @command="userCommand" />
-        <span>v2.7.0</span>
+        <span>v2.8.0</span>
       </div>
     </el-aside>
     <el-container>
