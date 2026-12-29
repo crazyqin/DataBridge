@@ -627,6 +627,28 @@ const MIGRATIONS: Migration[] = [
       'timeoutSeconds', timeout_seconds, 'maxRows', max_rows, 'coalesce', json(CASE coalesce_requests WHEN 1 THEN 'true' ELSE 'false' END),
       'xingchenConnectionId', xingchen_connection_id, 'xingchen', xingchen), 'WEB', NULL, strftime('%Y-%m-%dT%H:%M:%fZ')
     FROM api ORDER BY id;`,
+  // 2.9.0: tenant members change only the APIs they own (see ApiOwners); until then every member changed every API of
+  // the tenant. Existing APIs get the creator that is on record, if the account still has access to the tenant: in the
+  // API's first version (2.8.0), or in the operation record made with it. A copy's record names the original, so it is
+  // found by its time. APIs without a trace of their creator have no owner; administrators change them and name one.
+  `CREATE TABLE api_owner (
+    api_id INTEGER NOT NULL REFERENCES api(id) ON DELETE CASCADE,
+    username TEXT NOT NULL REFERENCES admin(username) ON DELETE CASCADE,
+    PRIMARY KEY (api_id, username)
+  ) WITHOUT ROWID;
+  CREATE INDEX api_owner_user ON api_owner (username);
+  CREATE TRIGGER tenant_member_owner AFTER DELETE ON tenant_member BEGIN
+    DELETE FROM api_owner WHERE username = OLD.username AND api_id IN (SELECT id FROM api WHERE tenant_id = OLD.tenant_id);
+  END;
+  INSERT INTO api_owner (api_id, username)
+    SELECT c.id, u.username FROM (SELECT a.id, a.tenant_id, coalesce(
+        (SELECT v.changed_by FROM api_version v WHERE v.api_id = a.id AND v.tenant_id = a.tenant_id AND v.action = 'CREATE' ORDER BY v.version LIMIT 1),
+        (SELECT l.username FROM audit_log l INDEXED BY audit_log_at WHERE l.tenant_id = a.tenant_id AND l.ok = 1 AND l.action = '新建接口' AND l.target LIKE '接口 #' || a.id || '「%'
+          AND l.at >= a.created_at AND l.at <= strftime('%Y-%m-%dT%H:%M:%fZ', a.created_at, '+60 seconds') ORDER BY l.at, l.id LIMIT 1),
+        (SELECT l.username FROM audit_log l INDEXED BY audit_log_at WHERE l.tenant_id = a.tenant_id AND l.ok = 1 AND l.action = '复制接口'
+          AND l.at >= a.created_at AND l.at <= strftime('%Y-%m-%dT%H:%M:%fZ', a.created_at, '+1 seconds') ORDER BY l.at, l.id LIMIT 1)) AS creator FROM api a) c
+      JOIN admin u ON u.username = c.creator
+      WHERE u.platform_admin = 1 OR EXISTS (SELECT 1 FROM tenant_member m WHERE m.tenant_id = c.tenant_id AND m.username = u.username);`,
 ]
 
 /**

@@ -430,6 +430,35 @@ test('an agent creates, changes, enables, stops and deletes an API, and is asked
   } finally { await f.close(); await service.close() }
 })
 
+test('an agent changes the APIs its person owns, and an administrator\'s all of the tenant\'s', async () => {
+  const f = await fixture(), service = await identityService()
+  try {
+    const { admin, sales } = await ready(f, service.url)
+    const kept = f.apis.save(sales, undefined, manual('/open/sales/kept'))
+    const alice = (method: string, path: string, body?: unknown) => f.agent('00123', method, path, body)
+    const added = await alice('POST', '/apis', { mode: 'MANUAL', name: 'own', path: '/open/sales/own', auth: 'API_KEY', fields: [{ name: 'id', type: 'string' }] })
+    assert.equal(added.status, 201, JSON.stringify(added.json))
+    const own = added.json.api
+    assert.deepEqual([own.owners, own.editable], [['alice'], true])
+    assert.deepEqual((await alice('GET', '/apis')).json.map((api: { name: string; owners: string[]; editable: boolean }) => [api.name, api.owners, api.editable]).sort(),
+      [['/open/sales/kept', [], false], ['own', ['alice'], true]])
+    const before = contents(f)
+    const refused = [await alice('PATCH', `/apis/${kept.id}?dryRun=true`, { version: 1, changes: { name: 'x' } }), await alice('PATCH', `/apis/${kept.id}`, { version: 1, changes: { name: 'x' } }),
+      await alice('POST', `/apis/${kept.id}/enable`, { version: 1 }), await alice('POST', `/apis/${kept.id}/disable`, { version: 1 }),
+      await alice('POST', `/apis/${kept.id}/restore`, { version: 1, to: 1 }), await alice('DELETE', `/apis/${kept.id}?version=1`)]
+    assert.deepEqual(refused.map(item => item.status), refused.map(() => 403), JSON.stringify(refused))
+    assert.ok(refused.every(item => /还没有负责人/.test(item.json.message)))
+    assert.equal(JSON.stringify(JSON.parse(contents(f)).slice(0, -1)), JSON.stringify(JSON.parse(before).slice(0, -1)), 'only the operation records grew')
+
+    // Named on the pages, she may; owners are not part of what an agent changes.
+    assert.equal((await admin('PUT', `/admin/apis/${kept.id}/owners`, { owners: ['alice'], expected: [] }, { 'X-DataBridge-Tenant': 'sales' })).status, 200)
+    assert.equal((await alice('PATCH', `/apis/${kept.id}?dryRun=true`, { version: 1, changes: { owners: ['alice', 'admin'] } })).status, 400)
+    assert.equal((await alice('PATCH', `/apis/${kept.id}`, { version: 1, changes: { name: '名单' }, confirm: true })).status, 200)
+    assert.equal((await f.agent('00001', 'PATCH', `/apis/${own.id}`, { version: own.version, changes: { name: 'by admin' }, confirm: true }, 'sales')).status, 200)
+    assert.deepEqual(f.apis.get(sales, own.id).owners, ['alice'])
+  } finally { await f.close(); await service.close() }
+})
+
 test('an agent writes request parameters as text only; those set on the pages keep their type', async () => {
   const f = await fixture(), service = await identityService()
   try {
@@ -645,6 +674,7 @@ test('the Skill script manages APIs, asks for confirmation and reports failures 
     await new Promise<void>(resolve => server.listening ? resolve() : server.once('listening', () => resolve()))
     const { sales } = await ready(f, service.url)
     const api = f.apis.save(sales, undefined, manual('/open/sales/list', { name: '名单' }))
+    f.apis.owners.add(api.id, 'alice')
     const run = (args: string[], env: Record<string, string> = {}) => new Promise<{ code: number; out: string; err: string }>(resolve => {
       execFile('python3', ['-I', SCRIPT, ...args], { env: { PATH: process.env.PATH, DATABRIDGE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/`,
         X_TELE_TOKEN: 'token-00123', PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', ...env } }, (error, out, err) => {

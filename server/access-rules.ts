@@ -31,7 +31,10 @@ export interface RuleSetVersion {
   apis: RuleSetUser[]
   restoredFrom: number | null; changedBy: string | null; changedAt: string
 }
-/** Who changes a rule set: one that self-service SQL APIs use decides who may run SQL, which is for administrators. */
+/**
+ * Who changes a rule set. A set in use decides who may call the APIs that use it, so changing it takes the right to
+ * change every one of them: their owner's, and for self-service SQL APIs an administrator's.
+ */
 export interface RuleSetActor { username: string; admin: boolean }
 
 /** 409 codes the editor tells apart: it shows the affected APIs again, or reloads the set. */
@@ -86,10 +89,18 @@ export class AccessRuleSets {
     return this.view(tenantId, row)
   }
 
+  /** Why the actor may not change a set these APIs use; null when they may. */
+  refusal(apis: RuleSetUser[], actor: RuleSetActor): string | null {
+    if (actor.admin) return null
+    if (apis.some(api => api.mode === 'SQL')) return '该规则集用于自助 SQL 接口，决定谁能执行 SQL，只有租户管理员可以修改、恢复或删除'
+    const owned = this.db.prepare('SELECT 1 FROM api_owner WHERE api_id = ? AND username = ?')
+    const others = apis.filter(api => !owned.get(api.id, actor.username))
+    if (!others.length) return null
+    return `该规则集用于不由你负责的接口（${others.slice(0, 5).map(api => `「${api.name}」`).join('、')}${others.length > 5 ? ' 等' : ''}），决定谁能调用它们，只有租户管理员可以修改、恢复或删除`
+  }
   private guard(apis: RuleSetUser[], actor: RuleSetActor) {
-    if (!actor.admin && apis.some(api => api.mode === 'SQL')) {
-      throw forbidden('该规则集用于自助 SQL 接口，决定谁能执行 SQL，只有租户管理员可以修改、恢复或删除')
-    }
+    const refusal = this.refusal(apis, actor)
+    if (refusal) throw forbidden(refusal)
   }
   /**
    * A change of a set in use takes effect for its APIs at their next call, so it must come with the version and the

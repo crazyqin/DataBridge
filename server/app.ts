@@ -13,7 +13,7 @@ import { Audit, type AuditResource } from './audit.ts'
 import type { Config } from './config.ts'
 import { now, type Db } from './db.ts'
 import { bad, conflict, forbidden, HttpError, notFound, unauthorized } from './errors.ts'
-import { body, cursor, id, integer, paging } from './input.ts'
+import { body, cursor, id, integer, list, paging } from './input.ts'
 import { isObject, parse, stringify, stringifyForBrowser, type Json, type JsonObject } from './json.ts'
 import type { Logs, LogView } from './logs.ts'
 import { CONNECTION_FAILED, emptyTiming, SourceError, SqlError, type SqlResult } from './query.ts'
@@ -28,6 +28,7 @@ import { callDiagnostics, dataPreview, withoutStatement, type CallRequestTrace, 
 import { pause } from './row-store.ts'
 import type { OpenResult } from './row-worker.ts'
 import { validatePolicy, validateRules, type AccessDecision } from './access.ts'
+import type { AccessRuleSet } from './access-rules.ts'
 import { DEFAULT_TENANT, type Scope } from './tenants.ts'
 import { loggedSql } from './sql.ts'
 import { TenantSlots } from './slots.ts'
@@ -314,13 +315,21 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     if (modes.includes('SQL') && c.get('scope')?.role !== 'ADMIN') throw forbidden('自助 SQL 接口只有租户管理员可以配置和测试')
   }
   const isMember = (c: Ctx) => c.get('scope')!.role !== 'ADMIN'
+  /** Administrators change every API of the tenant, members those they own; SQL APIs are for administrators only. */
+  const mayChange = (c: Ctx, api: Api) => !isMember(c) || api.mode !== 'SQL' && api.owners.includes(c.get('user'))
+  const assertMayChange = (c: Ctx, api: Api) => {
+    sqlApiAdmin(c, api.mode)
+    if (mayChange(c, api)) return
+    throw forbidden(api.owners.length ? `接口「${api.name}」由 ${api.owners.join('、')} 负责，你只能查看；需要修改请联系负责人或租户管理员`
+      : `接口「${api.name}」还没有负责人，你只能查看；请联系租户管理员修改或指定负责人`)
+  }
   /** An API as the user may see it: members get no connection settings, which hold verifier secrets and addresses. */
   /** Another tenant's shared connection is hidden from everyone but platform administrators. */
   const apiView = (c: Ctx, api: Api) => {
     const scope = c.get('scope')!
     const foreign = (id: number | null) => id !== null && !scope.platformAdmin && apis.connections.owner(id) !== scope.tenantId
     const member = isMember(c)
-    return { ...api, syncError: member ? memberMessage(api.syncError) : api.syncError, externalAuth: member || foreign(api.authConnectionId) ? null : api.externalAuth,
+    return { ...api, editable: mayChange(c, api), syncError: member ? memberMessage(api.syncError) : api.syncError, externalAuth: member || foreign(api.authConnectionId) ? null : api.externalAuth,
       xingchen: api.xingchen && (member || foreign(api.xingchenConnectionId) ? { ...api.xingchen, baseUrl: '' } : api.xingchen) }
   }
   /** Who changes something that may be shared with every tenant (connections, the staff directory and its data source). */
@@ -570,15 +579,16 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     const { policy, ruleSet } = apis.ruleSets.resolve(tenantOf(c), draft)
     return admin(c, { ...apis.directory.decide(tenantOf(c), policy, input.staffNo.trim()), ...(ruleSet ? { ruleSet } : {}) })
   })
-  // Rule sets for the staff authorization of many APIs. Members edit them as they edit APIs' own rules, except those
-  // that self-service SQL APIs use (see AccessRuleSets.guard).
+  // Rule sets for the staff authorization of many APIs. Members edit them as they edit APIs' own rules: not those that
+  // APIs use which they may not change (see AccessRuleSets.refusal); locked says why.
   const ruleSetActor = (c: Ctx) => ({ username: c.get('user'), admin: c.get('scope')!.role === 'ADMIN' })
-  app.get('/admin/access-rule-sets', c => admin(c, apis.ruleSets.list(tenantOf(c))))
+  const ruleSetView = (c: Ctx, set: AccessRuleSet) => ({ ...set, locked: apis.ruleSets.refusal(set.apis, ruleSetActor(c)) })
+  app.get('/admin/access-rule-sets', c => admin(c, apis.ruleSets.list(tenantOf(c)).map(set => ruleSetView(c, set))))
   // Versions are read like the sets themselves, deleted sets' included; nobody changes them.
   app.get('/admin/access-rule-sets/history', c => admin(c, apis.ruleSets.history(tenantOf(c))))
   // What rules (of an old version, say) name that the current directory no longer has.
   app.post('/admin/access-rule-sets/compatibility', async c => admin(c, apis.directory.missing(tenantOf(c), validateRules(await readJson(c)))))
-  app.get('/admin/access-rule-sets/:id', c => admin(c, apis.ruleSets.get(tenantOf(c), id(c.req.param('id')))))
+  app.get('/admin/access-rule-sets/:id', c => admin(c, ruleSetView(c, apis.ruleSets.get(tenantOf(c), id(c.req.param('id'))))))
   app.get('/admin/access-rule-sets/:id/versions', c => admin(c, apis.ruleSets.versions(tenantOf(c), id(c.req.param('id')))))
   app.get('/admin/access-rule-sets/:id/versions/:version', c => admin(c, apis.ruleSets.version(tenantOf(c), id(c.req.param('id')), id(c.req.param('version')))))
   app.post('/admin/access-rule-sets/:id/restore', audited('恢复授权规则集历史版本', 'rule-set'),
@@ -624,7 +634,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   // The tenant's enabled open APIs for callers, as OpenAPI 3.0; only signed-in members can read it.
   app.get('/admin/api-docs', c => admin(c, openApi(apis.list(tenantOf(c)),
     { tenant: tenants.get(tenantOf(c)).name, origin: isHttps(c) ? new URL(c.req.url).origin.replace(/^http:/, 'https:') : new URL(c.req.url).origin })))
-  app.get('/admin/apis', c => admin(c, apis.list(tenantOf(c)).map(api => ({ ...api, externalAuth: null, xingchen: null,
+  app.get('/admin/apis', c => admin(c, apis.list(tenantOf(c)).map(api => ({ ...api, editable: mayChange(c, api), externalAuth: null, xingchen: null,
     syncError: isMember(c) ? memberMessage(api.syncError) : api.syncError }))))
   app.post('/admin/apis', audited('新建接口', 'api'), async c => {
     const input = await readJson(c)
@@ -747,25 +757,29 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   }
   app.get('/admin/apis/:id', c => admin(c, apiView(c, apis.get(tenantOf(c), id(c.req.param('id'))))))
   app.put('/admin/apis/:id', audited('修改接口', 'api'), async c => {
-    const input = await readJson(c)
-    sqlApiAdmin(c, input.mode, apis.get(tenantOf(c), id(c.req.param('id'))).mode)
-    return admin(c, apiView(c, apis.save(tenantOf(c), id(c.req.param('id')), input, actor(c))))
+    const input = await readJson(c), apiId = changeable(c)
+    sqlApiAdmin(c, input.mode)
+    return admin(c, apiView(c, apis.save(tenantOf(c), apiId, input, actor(c))))
   })
   app.delete('/admin/apis/:id', audited('删除接口', 'api'), async c => {
-    sqlApiAdmin(c, apis.get(tenantOf(c), id(c.req.param('id'))).mode)
-    await apis.remove(tenantOf(c), id(c.req.param('id')), actor(c))
+    await apis.remove(tenantOf(c), changeable(c), actor(c))
     return c.body(null, 204)
   })
   /** The API of the route, after checking that the user may change it. */
   const changeable = (c: Ctx) => {
     const api = apis.get(tenantOf(c), id(c.req.param('id')))
-    sqlApiAdmin(c, api.mode)
+    assertMayChange(c, api)
     return api.id
   }
   app.post('/admin/apis/:id/enable', audited('启用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), changeable(c), true, actor(c)))))
   app.post('/admin/apis/:id/disable', audited('停用接口', 'api'), c => admin(c, apiView(c, apis.setEnabled(tenantOf(c), changeable(c), false, actor(c)))))
-  app.post('/admin/apis/:id/copy', audited('复制接口', 'api'), c => admin(c, apiView(c, apis.copy(tenantOf(c), changeable(c), actor(c))), 201))
-  app.post('/admin/apis/:id/sync', audited('立即同步', 'api'), async c => admin(c, await apis.sync(tenantOf(c), id(c.req.param('id'))).catch(error => withDetail(error, isMember(c)))))
+  app.post('/admin/apis/:id/copy', audited('复制接口', 'api'), c => {
+    // Any member copies any API they see; the copy is their own.
+    const api = apis.get(tenantOf(c), id(c.req.param('id')))
+    sqlApiAdmin(c, api.mode)
+    return admin(c, apiView(c, apis.copy(tenantOf(c), api.id, actor(c))), 201)
+  })
+  app.post('/admin/apis/:id/sync', audited('立即同步', 'api'), async c => admin(c, await apis.sync(tenantOf(c), changeable(c)).catch(error => withDetail(error, isMember(c)))))
   app.get('/admin/apis/:id/sync-history', c => {
     const page = apis.syncHistory(tenantOf(c), id(c.req.param('id')), cursor(c.req.query(), 200, 50))
     return admin(c, isMember(c) ? { ...page, items: page.items.map(item => ({ ...item, error: memberMessage(item.error) })) } : page)
@@ -773,35 +787,58 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.get('/admin/apis/:id/index', c => admin(c, apis.indexState(tenantOf(c), id(c.req.param('id')))))
   app.post('/admin/apis/:id/index/rebuild', audited('重建筛选索引', 'api'), c => admin(c, apis.rebuildIndexes(tenantOf(c), changeable(c))))
 
+  // The accounts that change an API besides administrators: its owners name others, administrators anyone.
+  app.get('/admin/api-owners', c => admin(c, apis.owners.candidates(tenantOf(c)).map(({ username, staffNo }) =>
+    ({ username, name: staffNo ? apis.directory.nameOf(tenantOf(c), staffNo) : null }))))
+  app.put('/admin/apis/:id/owners', audited('修改接口负责人', 'api'), async c => {
+    const input = await readJson(c), apiId = changeable(c), note = c.get('audit')!
+    const { before, after } = apis.owners.replace(tenantOf(c), apiId, input, !isMember(c))
+    note.target = `${note.target} · ${before.join('、') || '无'} → ${after.join('、') || '无'}`
+    return admin(c, apiView(c, apis.get(tenantOf(c), apiId)))
+  })
+  /** Adds owners to many APIs at once, such as those an upgrade found no creator for. */
+  app.patch('/admin/api-owners', audited('添加接口负责人'), async c => {
+    const input = await readJson(c), tenantId = tenantOf(c)
+    const ids = list(input, 'apiIds', '接口').map(value => integer({ value }, 'value', '接口 ID', 1, Number.MAX_SAFE_INTEGER))
+    if (!ids.length || ids.length > 500) throw bad('请选择 1 到 500 个接口')
+    for (const apiId of ids) assertMayChange(c, apis.get(tenantId, apiId))
+    const names = apis.owners.addTo(tenantId, ids, input)
+    c.get('audit')!.target = `${names.join('、')} · 接口 ${ids.map(apiId => `#${apiId}`).join('、')}`
+    return admin(c, { count: ids.length })
+  })
+
   // ---- stored rows ----
 
   app.get('/admin/apis/:id/rows', async c => {
     const { page, pageSize } = paging(c.req.query(), 200, 50)
     return admin(c, await apis.rows(tenantOf(c), id(c.req.param('id')), page, pageSize, c.req.query('search') ?? ''))
   })
-  app.post('/admin/apis/:id/rows', audited('新增数据行', 'api'), async c => admin(c, apis.createRow(tenantOf(c), id(c.req.param('id')), await readJson(c)), 201))
+  app.post('/admin/apis/:id/rows', audited('新增数据行', 'api'), async c => {
+    const input = await readJson(c)
+    return admin(c, apis.createRow(tenantOf(c), changeable(c), input), 201)
+  })
   app.put('/admin/apis/:id/rows/:key', audited('修改数据行', 'api'), async c => {
     const input = await readJson(c)
     const version = integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
-    return admin(c, apis.updateRow(tenantOf(c), id(c.req.param('id')), c.req.param('key'), version, body(input.data ?? null)))
+    return admin(c, apis.updateRow(tenantOf(c), changeable(c), c.req.param('key'), version, body(input.data ?? null)))
   })
   app.delete('/admin/apis/:id/rows/:key', audited('删除数据行', 'api'), c => {
     const version = integer({ version: Number(c.req.query('version')) }, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
-    apis.deleteRow(tenantOf(c), id(c.req.param('id')), c.req.param('key'), version)
+    apis.deleteRow(tenantOf(c), changeable(c), c.req.param('key'), version)
     return c.body(null, 204)
   })
   app.patch('/admin/apis/:id/rows/:key/remark', audited('修改行备注', 'api'), async c => {
     const input = await readJson(c)
     const version = integer(input, 'version', '版本号', 1, Number.MAX_SAFE_INTEGER)
-    return admin(c, apis.updateRemark(tenantOf(c), id(c.req.param('id')), c.req.param('key'), version, input.remark))
+    return admin(c, apis.updateRemark(tenantOf(c), changeable(c), c.req.param('key'), version, input.remark))
   })
   app.post('/admin/apis/:id/rows/:key/move', audited('调整行顺序', 'api'), async c => {
     const position = integer(await readJson(c), 'position', '位置', 1, Number.MAX_SAFE_INTEGER)
-    await apis.moveRow(tenantOf(c), id(c.req.param('id')), c.req.param('key'), position)
+    await apis.moveRow(tenantOf(c), changeable(c), c.req.param('key'), position)
     return c.body(null, 204)
   })
   app.delete('/admin/apis/:id/sort', audited('恢复默认排序', 'api'), async c => {
-    await apis.resetSort(tenantOf(c), id(c.req.param('id')))
+    await apis.resetSort(tenantOf(c), changeable(c))
     return c.body(null, 204)
   })
 
@@ -865,7 +902,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
       record(c, username, note.action, note.target, c.res.status, c.error ? failure(c.error) : null)
     }
   })
-  const agentApi = (c: Ctx, api: Api) => agentView(api, isMember(c) ? memberMessage(api.syncError) : api.syncError)
+  const agentApi = (c: Ctx, api: Api) => agentView(api, isMember(c) ? memberMessage(api.syncError) : api.syncError, mayChange(c, api))
   /** Whether to check only. Anything but true or false is refused: a misspelt check must not turn into a change. */
   const dryRun = (c: Ctx) => {
     const value = c.req.query('dryRun') ?? 'false'
@@ -881,6 +918,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   const unchanged = (c: Ctx, version: number) => {
     const api = apis.get(tenantOf(c), id(c.req.param('id')))
     assertEditable(api)
+    assertMayChange(c, api)
     if (api.version !== version) throw conflict('API 配置已被修改，请重新读取后再操作')
     return api
   }
@@ -910,7 +948,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     const search = (c.req.query('search') ?? '').trim().toLowerCase()
     const project = c.req.query('projectId'), projectId = project === undefined ? undefined : id(project)
     return send(c, apis.list(tenantOf(c)).filter(api => (projectId === undefined || api.projectIds.includes(projectId))
-      && [api.name, api.code, api.path].some(value => value.toLowerCase().includes(search))).map(agentSummary))
+      && [api.name, api.code, api.path].some(value => value.toLowerCase().includes(search))).map(api => agentSummary(api, mayChange(c, api))))
   })
   app.get('/agent/v1/apis/:id', c => send(c, agentApi(c, apis.get(tenantOf(c), id(c.req.param('id'))))))
   app.post('/agent/v1/apis', audited('新建接口'), async c => {
@@ -935,6 +973,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
   app.patch('/agent/v1/apis/:id', audited('修改接口', 'api'), async c => {
     const dry = dryRun(c), { confirm, ...input } = await readJson(c)
     const before = apis.get(tenantOf(c), id(c.req.param('id')))
+    assertEditable(before)
+    assertMayChange(c, before)
     return change(c, dry, before, agentUpdateInput(before, input), body(input.changes ?? null), confirm, 'UPDATE')
   })
   app.post('/agent/v1/apis/:id/restore', audited('恢复接口版本', 'api'), async c => {

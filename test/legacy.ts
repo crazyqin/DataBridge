@@ -1,7 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite'
 
-/** Undoes the migration of 2.8.0, leaving the 2.6.0 schema (version 30); user_version is left to the caller. */
+/** Undoes the migration of 2.9.0, leaving the 2.8.0 schema (version 31); user_version is left to the caller. */
+export function undoV29(db: DatabaseSync) {
+  db.exec('DROP TRIGGER tenant_member_owner; DROP TABLE api_owner')
+}
+
+/** Undoes the migration of 2.8.0 and later, leaving the 2.6.0 schema (version 30); user_version is left to the caller. */
 export function undoV28(db: DatabaseSync) {
+  undoV29(db)
   db.exec(`
     DROP TABLE api_version;
     ALTER TABLE audit_log DROP COLUMN staff_no;

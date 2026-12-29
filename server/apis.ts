@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Cron } from 'croner'
+import { ApiOwners } from './api-owners.ts'
 import { ApiVersions, SERVER_ACTOR, type ApiVersionAction, type ChangeActor } from './api-versions.ts'
 import { Connections } from './connections.ts'
 import { Projects } from './projects.ts'
@@ -34,6 +35,8 @@ export interface Api {
   tenantId: number
   name: string
   code: string
+  /** The accounts that may change the API besides administrators (see ApiOwners). */
+  owners: string[]
   projectIds: number[]
   projectVersion: number
   path: string
@@ -130,14 +133,14 @@ interface ApiRow {
   created_at: string; updated_at: string
 }
 
-const toApi = (row: ApiRow, config: Config, connections: Connections, projects: Projects): Api => {
+const toApi = (row: ApiRow, config: Config, connections: Connections, projects: Projects, owners: ApiOwners): Api => {
   const auth = row.auth_connection_id ? connections.load(row.auth_connection_id, 'EXTERNAL_AUTH') : null
   const platform = row.xingchen_connection_id ? connections.load(row.xingchen_connection_id, 'XINGCHEN') : null
   const application = row.xingchen ? parse(decrypt(config.secretKey, row.xingchen)) as unknown as XingchenConfig : null
   return ({
   accessPolicy: JSON.parse(row.access_policy),
   id: row.id, tenantId: row.tenant_id, name: row.name, code: row.code, path: row.path, method: row.method, auth: row.auth,
-  projectIds: projects.idsForApi(row.id), projectVersion: row.project_version,
+  owners: owners.of(row.id), projectIds: projects.idsForApi(row.id), projectVersion: row.project_version,
   authConnectionId: row.auth_connection_id, xingchenConnectionId: row.xingchen_connection_id,
   authConnectionName: auth?.name ?? null, xingchenConnectionName: platform?.name ?? null,
   externalAuth: auth ? auth.config as ExternalAuthConfig : null,
@@ -219,6 +222,7 @@ export class Apis {
   readonly projects: Projects
   readonly tenants: Tenants
   readonly versions: ApiVersions
+  readonly owners: ApiOwners
   private readonly jobs = new Map<number, Cron>()
   private readonly syncing = new Set<number>()
   /** The syncs running now, by API: their sync_log row and how far they got. */
@@ -244,6 +248,7 @@ export class Apis {
     this.directory = new Directory(db, sources, config)
     this.ruleSets = new AccessRuleSets(db)
     this.versions = new ApiVersions(db)
+    this.owners = new ApiOwners(db)
     this.store = new RowStore(db, config.dbFile)
   }
 
@@ -251,7 +256,7 @@ export class Apis {
 
   list(tenantId: number): Api[] {
     return (this.db.prepare('SELECT * FROM api WHERE tenant_id = ? ORDER BY id DESC').all(tenantId) as unknown as ApiRow[])
-      .map(row => this.withSchedule(toApi(row, this.config, this.connections, this.projects)))
+      .map(row => this.withSchedule(toApi(row, this.config, this.connections, this.projects, this.owners)))
   }
 
   /** An API of the tenant; another tenant's is reported as missing. */
@@ -265,14 +270,14 @@ export class Apis {
   private load(id: number): Api {
     const row = this.db.prepare('SELECT * FROM api WHERE id = ?').get(id) as ApiRow | undefined
     if (!row) throw notFound('API 不存在')
-    return this.withSchedule(toApi(row, this.config, this.connections, this.projects))
+    return this.withSchedule(toApi(row, this.config, this.connections, this.projects, this.owners))
   }
 
   /** Paths are unique across tenants, so the path alone finds the API and with it the tenant. */
   findOpen(path: string, method: string): Api | undefined {
     const row = this.db.prepare(`SELECT api.* FROM api JOIN tenant ON tenant.id = api.tenant_id AND tenant.status = 'ACTIVE'
       WHERE path = ? AND method = ? AND enabled = 1`).get(path, method) as ApiRow | undefined
-    return row && toApi(row, this.config, this.connections, this.projects)
+    return row && toApi(row, this.config, this.connections, this.projects, this.owners)
   }
 
   private withSchedule(api: Api): Api {
@@ -452,6 +457,7 @@ export class Apis {
         // Manual data starts empty and fully indexed; a snapshot's index comes with its first sync.
         if (v.mode === 'MANUAL') this.store.reindexInPlace({ id: apiId, fields: v.fields, filters: v.filters })
         if (input.projectIds !== undefined) this.projects.assign(tenantId, apiId, input.projectIds)
+        if (actor.username !== null) this.owners.add(apiId, actor.username)
         this.versions.record(apiId, 'CREATE', actor)
         return apiId
       }

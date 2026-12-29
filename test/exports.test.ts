@@ -282,6 +282,7 @@ test('a tenant export holds only the tenant\'s own data, without what others sha
     f.apis.ruleSets.save(sales.id, salesRules.id, { name: 'sales-rule-set', allow: [{ posts: ['sales-post-2'] }], version: 1 }, actor)
     await f.auth.createUser({ username: 'bob', password: 'bob-password-12' })
     f.apis.tenants.addMember(sales.id, { username: 'bob', role: 'ADMIN' })
+    for (const [apiId, username] of [[orders.id, 'admin'], [orders.id, 'bob'], [hq.id, 'bob']] as const) f.apis.owners.add(apiId, username)
     for (const [tenantId, path] of [[sales.id, '/open/sales/orders'], [DEFAULT_TENANT, '/open/hq'], [null, '/open/unmatched']] as const) {
       f.logs.write({ tenantId, requestId: path, at: new Date().toISOString(), apiId: tenantId === sales.id ? orders.id : null, mode: null, elapsedMs: 1,
         rowCount: 0, ok: true, error: null, requestTrace: { method: 'GET', path } as never,
@@ -310,6 +311,7 @@ test('a tenant export holds only the tenant\'s own data, without what others sha
     assert.equal(archive.json('manifest.json').format, 'databridge-tenant-export')
     assert.deepEqual(archive.lines('tables/tenant.jsonl').map(row => row.code), ['sales'])
     assert.deepEqual(archive.lines('tables/admin.jsonl').map(row => [row.username, row.password_hash]), [['bob', '']])
+    assert.deepEqual(archive.lines('tables/api_owner.jsonl'), [{ api_id: orders.id, username: 'bob' }], 'neither a platform administrator nor other tenants\' APIs')
     assert.deepEqual(archive.lines('tables/connection.jsonl'), [])
     assert.equal(archive.lines('configuration/apis.jsonl')[0].auth_connection_id, uap.id, 'the reference to the shared service stays as an ID')
 

@@ -20,7 +20,7 @@
 | --- | --- |
 | 平台管理员 | 全部接口；可进入任何租户，在每个租户中视为租户管理员 |
 | 租户管理员 | 本租户内全部接口（第 4–8 节） |
-| 租户成员 | 接口、数据、项目、日志、接口文档和读取类目录接口；表中标「管理员」的接口返回 403 |
+| 租户成员 | 接口、数据、项目、日志、接口文档和读取类目录接口；表中标「管理员」的接口返回 403；标「负责人」的接口要求是该接口的负责人，否则返回 403 |
 
 不是某租户的成员（也不是平台管理员）时，访问该租户返回 404。租户已停用时，除 GET 外的请求返回 403。
 
@@ -146,8 +146,8 @@
 | GET | `/admin/directory/options` | 成员 | 部门、用工方式、岗位选项 |
 | GET | `/admin/directory/parameters` | 成员 | `{directory, parameters}`：当前有效的人员目录（`source` 为 `OWN` / `SHARED`、`name`、`configured`、`snapshotVersion`、`syncedAt`、`count`）及实时查询 SQL 可引用的参数 `[{name, label, column}]`（如 `_staff_post_1`）；`column` 为映射的结果列，使用共享目录时为 `null` |
 | POST | `/admin/access/preview` | 成员 | `{policy, staffNo}`，预览人员授权结果；`policy` 可只给 `{enabled: true, ruleSetId}`，结果另含 `ruleSet: {id, name, version}` |
-| GET / POST | `/admin/access-rule-sets` | 成员 | 授权规则集列表（含规则、使用它的接口 `apis: [{id, name, mode, enabled}]` 和影响范围标识 `impact`）、新建 `{name, description, allow, deny}`（至少一条允许规则） |
-| GET / PUT / DELETE | `/admin/access-rule-sets/:id` | 成员 | 修改提交 `{name, description, allow, deny, version, impact}`，`version` 和 `impact` 取自确认前读取的规则集（未被使用时 `impact` 为空串）：版本已变返回 409（`code` 40912），使用它的接口已变返回 409（`code` 40911），需重新确认。仍有接口使用时删除返回 409。被自助 SQL 接口使用的规则集只有租户管理员可以修改、恢复或删除 |
+| GET / POST | `/admin/access-rule-sets` | 成员 | 授权规则集列表（含规则、使用它的接口 `apis: [{id, name, mode, enabled}]` 、影响范围标识 `impact`，以及当前用户不能修改的原因 `locked`，可以修改时为 null）、新建 `{name, description, allow, deny}`（至少一条允许规则） |
+| GET / PUT / DELETE | `/admin/access-rule-sets/:id` | 成员 | 修改提交 `{name, description, allow, deny, version, impact}`，`version` 和 `impact` 取自确认前读取的规则集（未被使用时 `impact` 为空串）：版本已变返回 409（`code` 40912），使用它的接口已变返回 409（`code` 40911），需重新确认。仍有接口使用时删除返回 409。使用它的接口中有不由当前用户负责的接口或自助 SQL 接口时，只有租户管理员可以修改、恢复或删除 |
 | GET | `/admin/access-rule-sets/history` | 成员 | 本租户有过历史版本的全部规则集（含已删除的 `deleted: true`）：最新名称、版本、留存版本数、最近一次变更 |
 | GET | `/admin/access-rule-sets/:id/versions` | 成员 | 该规则集的全部历史快照（新的在前），已删除的规则集也可查。每项 `{ruleSetId, version, action, name, description, allow, deny, apis, restoredFrom, changedBy, changedAt}`，`action` 为 `CREATE` / `UPDATE` / `RESTORE` / `DELETE` / `BASELINE`（升级到 2.6.0 时留存的当时版本） |
 | GET | `/admin/access-rule-sets/:id/versions/:version` | 成员 | 某个版本的快照；没有该版本的历史时 404，不以当前规则代替 |
@@ -159,16 +159,20 @@
 | 方法 | 路径 | 角色 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/admin/api-docs` | 成员 | 本租户已启用接口的 OpenAPI 3.0 文档 |
-| GET | `/admin/apis` | 成员 | 接口列表（不含连接配置） |
-| GET / POST / PUT / DELETE | `/admin/apis[/:id]` | 成员 | 接口配置。`code` 留空时按 `path` 生成，重复时加序号。`auth` 为 `EXTERNAL` 时必须提供 `authConnectionId`，星辰模式必须提供 `xingchenConnectionId`；不再接受内嵌的身份服务或平台地址。`accessPolicy.ruleSetId` 指向本租户的授权规则集时，按规则集当前的规则授权，`allow`、`deny` 保存为空；人员授权关闭时不保存 `ruleSetId`。`mode: "SQL"`（自助 SQL）只有租户管理员可以新建、修改、删除，需要 `auth: "EXTERNAL"`、开启的 `accessPolicy` 和 `datasourceId`，可选 `searchPath`；`timeoutSeconds` 1～300（默认 60），`maxRows` 1～10000（默认 1000） |
-| POST | `/admin/apis/:id/enable` / `disable` / `copy` / `sync` | 成员 | 启用、停用、复制（201）、立即同步；自助 SQL 接口需要租户管理员 |
+| GET | `/admin/apis` | 成员 | 接口列表（不含连接配置）。`owners` 为负责人用户名，`editable` 为当前用户能否修改 |
+| GET / POST / PUT / DELETE | `/admin/apis[/:id]` | 成员；PUT、DELETE 要求负责人 | 接口配置。新建者成为负责人，保存不改变负责人。`code` 留空时按 `path` 生成，重复时加序号。`auth` 为 `EXTERNAL` 时必须提供 `authConnectionId`，星辰模式必须提供 `xingchenConnectionId`；不再接受内嵌的身份服务或平台地址。`accessPolicy.ruleSetId` 指向本租户的授权规则集时，按规则集当前的规则授权，`allow`、`deny` 保存为空；人员授权关闭时不保存 `ruleSetId`。`mode: "SQL"`（自助 SQL）只有租户管理员可以新建、修改、删除，需要 `auth: "EXTERNAL"`、开启的 `accessPolicy` 和 `datasourceId`，可选 `searchPath`；`timeoutSeconds` 1～300（默认 60），`maxRows` 1～10000（默认 1000） |
+| POST | `/admin/apis/:id/enable` / `disable` / `sync` | 负责人 | 启用、停用、立即同步；自助 SQL 接口需要租户管理员 |
+| POST | `/admin/apis/:id/copy` | 成员 | 复制（201），副本由复制者负责；自助 SQL 接口需要租户管理员 |
+| GET | `/admin/api-owners` | 成员 | 可选的负责人，即本租户成员：`[{username, name}]`，`name` 为人员目录中的姓名，没有时为 null |
+| PUT | `/admin/apis/:id/owners` | 负责人 | `{owners, expected}`，用户名数组，整体替换。`expected` 是修改前看到的负责人，已被他人改动时返回 409；最多 50 名，只有管理员可以清空 |
+| PATCH | `/admin/api-owners` | 负责人 | `{apiIds, owners}`，为 1～500 个接口添加负责人，保留已有的；其中任何一个不能修改时全部不执行 |
 | POST | `/admin/apis/test` | 成员 | `{api, params}`，测试编辑中的配置；身份凭证放在 `X-DataBridge-Test-Credential`。自助 SQL 接口（租户管理员）的 `params` 为 `{sql, maxRows?}`，返回 `columns`、`rows`、`truncated`、`queuedMs`；SQL 出错时 400 响应带 `error`。实时查询和自助 SQL 的测试结果另含 `rowsJson`：与接口实际返回一致的结果 JSON 文本（`rows` 中浏览器会丢失精度的数字以字符串表示，`rowsJson` 保留原始数字） |
 | GET | `/admin/apis/:id/sync-history` | 成员 | 同步记录（游标分页，`limit` 默认 50，最大 200） |
 | GET | `/admin/apis/:id/rows?search=` | 成员 | 数据行（页码分页，`pageSize` 默认 50，最大 200；另含 `allTotal`） |
-| POST / PUT / DELETE | `/admin/apis/:id/rows[/:key]` | 成员 | 手工数据：新增 `{字段…}`；修改 `{version, data}`；删除 `?version=` |
-| PATCH | `/admin/apis/:id/rows/:key/remark` | 成员 | `{version, remark}` |
-| POST | `/admin/apis/:id/rows/:key/move` | 成员 | `{position}`，204；同步或另一次排序调整正在进行时 409 |
-| DELETE | `/admin/apis/:id/sort` | 成员 | 恢复默认排序，204；冲突情况同上 |
+| POST / PUT / DELETE | `/admin/apis/:id/rows[/:key]` | 负责人 | 手工数据：新增 `{字段…}`；修改 `{version, data}`；删除 `?version=` |
+| PATCH | `/admin/apis/:id/rows/:key/remark` | 负责人 | `{version, remark}` |
+| POST | `/admin/apis/:id/rows/:key/move` | 负责人 | `{position}`，204；同步或另一次排序调整正在进行时 409 |
+| DELETE | `/admin/apis/:id/sort` | 负责人 | 恢复默认排序，204；冲突情况同上 |
 | GET / POST | `/admin/projects` | 成员 | 项目列表（含 `apiCount`）、新建 `{name, description}` |
 | PUT / DELETE | `/admin/projects/:id` | 成员 | `{name, description, version}` |
 | PATCH | `/admin/projects/:id/apis` | 成员 | `{operation: "add" \| "remove", apiIds}`，每批最多 500 个 |
@@ -203,7 +207,7 @@
 | GET | `/agent/v1/options` | 新建接口可用的数据源、身份连接及参数、人员目录参数、项目、授权规则集（只有名称和 ID）和 `pathPrefix` |
 | GET | `/agent/v1/directory?search=` | 授权规则可用的部门、岗位和用工方式，每类最多 100 项；`more` 列出还有更多的类别 |
 | GET | `/agent/v1/apis?search=&projectId=` | 接口摘要列表 |
-| GET | `/agent/v1/apis/:id` | 接口配置；不含身份服务配置、星辰应用配置。`editable: false` 表示自助 SQL 或星辰转发，只能在页面修改 |
+| GET | `/agent/v1/apis/:id` | 接口配置；不含身份服务配置、星辰应用配置。`owners` 为负责人用户名。`editable: false` 表示不能通过 agent 修改：自助 SQL 或星辰转发接口，或者本人是普通成员且不是负责人（修改时返回 403） |
 | POST | `/agent/v1/apis` | 新建，结果一律为停用。返回 201 `{dryRun, api, changes: [{field, before, after}], warnings}`。`auth` 默认 `EXTERNAL`，不能为 `PUBLIC`；`EXTERNAL` 必须写明 `accessPolicy.enabled` |
 | PATCH | `/agent/v1/apis/:id` | `{version, changes: {只写要改的字段}, confirm?}`，返回同上。`auth`、`authConnectionId`、`accessPolicy`、`userAgents`、`mode`、`enabled` 不能修改。改变启用中接口的路径或请求方式需要确认 |
 | POST | `/agent/v1/apis/test` | 试运行已保存的接口 `{id, params}`、未保存的修改 `{id, changes, params}` 或新配置 `{changes, params}`。返回 `{elapsedMs, count, more, rows}`，最多 20 行。按本人的权限执行；接口的身份连接必须是「Agent 管理」指定的那个 |
@@ -231,7 +235,7 @@
 | --- | --- |
 | 400 | 配置无效、未知字段，或没有指定租户 |
 | 401 | 缺少令牌，或令牌无效 |
-| 403 | 工号没有绑定账号（写入操作记录）、没有可用租户、租户已停用，或该操作只能在页面进行 |
+| 403 | 工号没有绑定账号（写入操作记录）、没有可用租户、租户已停用、接口不由本人负责，或该操作只能在页面进行 |
 | 409 | 版本冲突、路径或编码重复、已有数据不符合新字段、删除启用中的接口；`code` 为 40913 时需要确认 |
 | 502 / 504 | 身份服务异常或超时；部分身份服务在令牌过期时返回不含成功判定字段的响应，也是 502 |
 | 503 | 未启用 Agent 管理、身份服务配置无效，身份验证繁忙，或试运行时租户的查询名额已满 |

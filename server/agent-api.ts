@@ -22,10 +22,13 @@ const EDITABLE_FIELDS = ['name', 'code', 'path', 'method', 'datasourceId', 'sql'
   'allowEmpty', 'timeoutSeconds', 'maxRows', 'coalesce', 'projectIds']
 const CREATE_FIELDS = ['mode', ...EDITABLE_FIELDS, ...ACCESS_FIELDS]
 
-/** The API without its verifier, Xingchen application or anything else that is secret; syncError as the caller may see it. */
-export function agentView(api: Api, syncError: string | null) {
+/**
+ * The API without its verifier, Xingchen application or anything else that is secret; syncError as the caller may see
+ * it. allowed: whether the agent's owner may change the API (see ApiOwners).
+ */
+export function agentView(api: Api, syncError: string | null, allowed: boolean) {
   return {
-    id: api.id, version: api.version, enabled: api.enabled, editable: AGENT_MODES.includes(api.mode),
+    id: api.id, version: api.version, enabled: api.enabled, editable: allowed && AGENT_MODES.includes(api.mode), owners: api.owners,
     name: api.name, code: api.code, path: api.path, method: api.method, mode: api.mode,
     auth: api.auth, authConnectionId: api.authConnectionId, authConnectionName: api.authConnectionName, accessPolicy: api.accessPolicy, userAgents: api.userAgents,
     datasourceId: api.datasourceId, sql: api.sql, params: api.params, fields: api.fields, filters: api.filters, keyFields: api.keyFields,
@@ -36,8 +39,8 @@ export function agentView(api: Api, syncError: string | null) {
   }
 }
 
-export const agentSummary = ({ id, version, enabled, name, code, path, method, mode, auth, projectIds, syncStatus, updatedAt }: Api) =>
-  ({ id, version, enabled, editable: AGENT_MODES.includes(mode), name, code, path, method, mode, auth, projectIds, syncStatus, updatedAt })
+export const agentSummary = ({ id, version, enabled, owners, name, code, path, method, mode, auth, projectIds, syncStatus, updatedAt }: Api, allowed: boolean) =>
+  ({ id, version, enabled, editable: allowed && AGENT_MODES.includes(mode), owners, name, code, path, method, mode, auth, projectIds, syncStatus, updatedAt })
 
 /** Misspelt or made-up fields are refused: ignoring them would look as if they had taken effect. */
 export function known(input: JsonObject, fields: string[], where = '') {

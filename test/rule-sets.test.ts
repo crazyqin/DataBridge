@@ -140,6 +140,9 @@ test('every version is kept read-only, restored as a new version, and stays afte
   try {
     const set = f.apis.ruleSets.save(DEFAULT_TENANT, undefined, { name: '运营部', description: '第一版', allow: [rule({ staffNos: ['0001'] })] }, admin)
     const api = f.api('orders', { ruleSetId: set.id })
+    await f.browse('GET', '/admin/apis') // the first account is the platform administrator's
+    f.db.prepare("INSERT INTO admin (username, password_hash, created_at, updated_at) VALUES ('member', 'x', 'now', 'now')").run()
+    f.apis.owners.add(api.id, 'member') // a member changes a set that only their own APIs use
     const v2 = f.apis.ruleSets.save(DEFAULT_TENANT, set.id, { name: '运营部全员', description: '第二版', allow: [rule({ departments: [{ path: ['甲公司', '运营部'], descendants: true }] })],
       deny: [rule({ employmentUnified: ['外包制'] })], version: 1, impact: `${api.id}:REALTIME:1` }, member)
     assert.equal(v2.version, 2)
@@ -237,7 +240,7 @@ test('upgrading from 2.5.0 keeps APIs, rules, the directory, calls and data as t
 
     const g = fixture(t, dir)
     try {
-      assert.equal(g.db.prepare('PRAGMA user_version').get()!.user_version, 31)
+      assert.equal(g.db.prepare('PRAGMA user_version').get()!.user_version, 32)
       assert.deepEqual(snapshot(g.db), before)
       assert.equal(g.db.prepare('SELECT count(*) AS n FROM access_rule_set_version').get()!.n, 0, 'no versions are made up')
       assert.equal(await g.call(own.path, '0001'), 200)

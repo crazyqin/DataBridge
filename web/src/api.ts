@@ -26,6 +26,8 @@ export interface AccessRuleSet extends AccessRules {
   apis: RuleSetUser[]
   /** The affected APIs as the server compares them: a change of a set in use sends back the one confirmed. */
   impact: string
+  /** Why the user may not change it; null when they may. */
+  locked: string | null
 }
 /** A kept version of a rule set; BASELINE is the version a set had when 2.6.0 began keeping them. */
 export interface RuleSetVersion extends AccessRules {
@@ -201,7 +203,16 @@ export interface Api {
   userAgents: string[]; mode: Mode; datasourceId: number | null; sql: string | null; searchPath?: string | null
   params: Field[]; fields: Field[]; filters: string[]; keyFields: string[]; cron: string | null; cronTimezone: string | null; allowEmpty: boolean
   timeoutSeconds: number; maxRows: number; enabled: boolean; coalesce?: boolean; version?: number
+  /** The accounts that change it besides administrators, and whether the signed-in user may. */
+  owners?: string[]; editable?: boolean
   syncAt?: string | null; syncStatus?: string | null; syncCount?: number | null; syncError?: string | null; nextSyncAt?: string | null
+}
+
+/** What a user who may not change an API is told. */
+export function viewOnlyNote(api: Api): string {
+  if (api.mode === 'SQL') return '自助 SQL 接口由租户管理员配置，这里只能查看。'
+  return api.owners?.length ? `该接口由 ${api.owners.join('、')} 负责，你只能查看；需要修改请联系负责人或租户管理员。`
+    : '该接口还没有负责人，你只能查看；请联系租户管理员修改或指定负责人。'
 }
 
 export interface StoredRow { key: string; version: number; sorted: boolean; position: number; remark: string; data: Record<string, unknown> }

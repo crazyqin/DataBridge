@@ -73,7 +73,7 @@ async function save() {
 }
 
 async function remove(user: User) {
-  if (!await confirm(`删除用户「${user.username}」？该用户将立即退出登录，已有的操作记录会保留。`, '确认删除')) return
+  if (!await confirm(`删除用户「${user.username}」？该用户将立即退出登录，其接口负责人身份会取消；接口和已有的操作记录会保留。`, '确认删除')) return
   await request(`/admin/users/${encodeURIComponent(user.username)}`, { method: 'DELETE' })
   await loadUsers()
 }

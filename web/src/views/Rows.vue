@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { confirm, display, formatMs, formatTime, MODE_LABELS, request, type Api, type Field, type StoredRow } from '../api'
+import { confirm, display, formatMs, formatTime, MODE_LABELS, request, viewOnlyNote, type Api, type Field, type StoredRow } from '../api'
 
 const PAGE_SIZE = 50
 
 const apis = ref<Api[]>([])
 const apiId = ref<number>()
 const api = computed(() => apis.value.find(item => item.id === apiId.value))
+// Members maintain the data of the APIs they own; others' they read.
+const editable = computed(() => !!api.value?.editable)
 const rows = ref<StoredRow[]>([])
 const total = ref(0)
 const allTotal = ref(0)
@@ -225,8 +227,8 @@ onMounted(loadApis)
   <div class="page-head">
     <h2>数据维护</h2>
     <div class="page-actions">
-      <el-button v-if="api?.mode === 'SNAPSHOT'" @click="sync">立即同步</el-button>
-      <el-button v-if="api?.mode === 'MANUAL'" type="primary" @click="edit()">新增记录</el-button>
+      <el-button v-if="api?.mode === 'SNAPSHOT' && editable" @click="sync">立即同步</el-button>
+      <el-button v-if="api?.mode === 'MANUAL' && editable" type="primary" @click="edit()">新增记录</el-button>
     </div>
   </div>
   <div class="toolbar">
@@ -239,8 +241,9 @@ onMounted(loadApis)
     <span v-if="api" class="muted">
       {{ search ? `匹配 ${total} / ${allTotal} 条` : `共 ${total} 条` }}<template v-if="api.mode === 'SNAPSHOT'"> · 上次同步 {{ api.syncAt ? formatTime(api.syncAt) : '尚未同步' }}</template>
     </span>
-    <el-button v-if="api?.mode === 'SNAPSHOT'" link @click="resetSort">恢复默认排序</el-button>
+    <el-button v-if="api?.mode === 'SNAPSHOT' && editable" link @click="resetSort">恢复默认排序</el-button>
   </div>
+  <el-alert v-if="api && !editable" :title="viewOnlyNote(api)" type="info" :closable="false" style="margin-bottom: 16px" />
   <div v-if="indexes.length" class="toolbar index-bar">
     <span class="muted">筛选索引：</span>
     <el-tooltip v-for="index in indexes" :key="`${index.name}:${index.type}`" :content="indexTip(index)" placement="bottom">
@@ -249,9 +252,9 @@ onMounted(loadApis)
       </el-tag>
     </el-tooltip>
     <span v-if="indexPending" class="muted">未就绪的筛选字段按逐行比较返回结果，结果正确但较慢</span>
-    <el-button v-if="indexRetry" link type="primary" :loading="rebuilding" @click="rebuildIndexes">重新构建</el-button>
+    <el-button v-if="indexRetry && editable" link type="primary" :loading="rebuilding" @click="rebuildIndexes">重新构建</el-button>
   </div>
-  <div v-if="api?.mode === 'SNAPSHOT' && total > PAGE_SIZE" class="toolbar">
+  <div v-if="api?.mode === 'SNAPSHOT' && editable && total > PAGE_SIZE" class="toolbar">
     <span class="muted">拖动排序图标到：</span>
     <span v-if="page > 1" class="sort-target" :class="{ active: dragKey }"
           @dragover.prevent @drop.prevent="dropAdjacent(-1)">上一页末尾</span>
@@ -264,9 +267,12 @@ onMounted(loadApis)
     <el-table v-else :data="rows" stripe row-key="key">
       <el-table-column v-if="api.mode === 'SNAPSHOT'" label="排序" width="150" fixed="left">
         <template #default="{ row }">
-          <span class="drag" draggable="true" title="拖动调整顺序"
-                @dragstart="dragKey = row.key" @dragend="dragKey = undefined" @dragover.prevent @drop.prevent="drop(row)">☰</span>
-          <el-button link type="primary" title="移动到指定位置" @click="moveTo(row)">第 {{ row.position }} 位</el-button>
+          <template v-if="editable">
+            <span class="drag" draggable="true" title="拖动调整顺序"
+                  @dragstart="dragKey = row.key" @dragend="dragKey = undefined" @dragover.prevent @drop.prevent="drop(row)">☰</span>
+            <el-button link type="primary" title="移动到指定位置" @click="moveTo(row)">第 {{ row.position }} 位</el-button>
+          </template>
+          <template v-else>第 {{ row.position }} 位</template>
         </template>
       </el-table-column>
       <el-table-column v-for="name in columns" :key="name" :label="name" min-width="120" show-overflow-tooltip>
@@ -276,11 +282,11 @@ onMounted(loadApis)
         <template #default="{ row }">
           <div class="remark-cell">
             <span class="remark-preview" :title="row.remark">{{ row.remark || '暂无备注' }}</span>
-            <el-button link type="primary" @click="editRemark(row)">{{ row.remark ? '编辑' : '添加' }}</el-button>
+            <el-button v-if="editable" link type="primary" @click="editRemark(row)">{{ row.remark ? '编辑' : '添加' }}</el-button>
           </div>
         </template>
       </el-table-column>
-      <el-table-column v-if="api.mode === 'MANUAL'" label="操作" width="130" fixed="right">
+      <el-table-column v-if="api.mode === 'MANUAL' && editable" label="操作" width="130" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" @click="edit(row)">修改</el-button>
           <el-button link type="danger" @click="remove(row)">删除</el-button>

@@ -59,7 +59,7 @@ async function setRole(member: Member, role: TenantRole) {
 
 async function remove(member: Member) {
   const self = member.username === props.username
-  if (!await confirm(self ? '将自己移出当前租户？移出后将无法再进入该租户。' : `将「${member.username}」移出当前租户？其账号保留，可以重新添加。`, '确认移出')) return
+  if (!await confirm(self ? '将自己移出当前租户？移出后将无法再进入该租户。' : `将「${member.username}」移出当前租户？其账号保留，可以重新添加；其在本租户的接口负责人身份会取消，接口保留。`, '确认移出')) return
   await request(`/admin/members/${encodeURIComponent(member.username)}`, { method: 'DELETE' })
   await reloadAfter(member)
 }
@@ -83,7 +83,7 @@ onMounted(() => Promise.all([load(), loadRecords()]))
 
 <template>
   <div class="page-head">
-    <div><h2>成员</h2><p>「{{ session.tenant?.name }}」的成员。管理员管理全部配置；成员维护接口、数据和项目，可以选择但不能修改数据源和连接。</p></div>
+    <div><h2>成员</h2><p>「{{ session.tenant?.name }}」的成员。管理员管理全部配置；成员新建接口，修改自己负责的接口及其数据，可以查看和复制其他接口；可以选择但不能修改数据源和连接。</p></div>
     <el-button v-if="tab === 'members'" type="primary" :disabled="loading" @click="openEditor">添加成员</el-button>
   </div>
   <el-tabs v-model="tab">

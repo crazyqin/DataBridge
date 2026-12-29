@@ -95,6 +95,8 @@ const BY_PARENT: Record<string, string> = {
   api_removal: 'api_id IN (SELECT id FROM api)',
   sync_log: 'api_id IN (SELECT id FROM api)',
   api_project: 'api_id IN (SELECT id FROM api) AND project_id IN (SELECT id FROM project)',
+  // A platform administrator can own an API without being a member; such accounts are not exported.
+  api_owner: 'api_id IN (SELECT id FROM api) AND username IN (SELECT username FROM tenant_member)',
   api_key_access: 'key_id IN (SELECT id FROM api_key) AND api_id IN (SELECT id FROM api)',
   // Kept for the tenant's calls; those through another tenant's shared service are reduced below (keepTenant).
   request_auth_log: 'log_id IN (SELECT id FROM request_log)',

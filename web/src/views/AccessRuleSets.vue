@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
 import { onMounted, ref } from 'vue'
-import { confirm, formatTime, IMPACT_CHANGED, MODE_LABELS, request, RequestError, session, VERSION_CHANGED, type AccessRule, type AccessRuleSet, type RuleSetVersion } from '../api'
+import { confirm, formatTime, IMPACT_CHANGED, MODE_LABELS, request, RequestError, VERSION_CHANGED, type AccessRule, type AccessRuleSet, type RuleSetVersion } from '../api'
 import { missingLines } from '../rule-sets.ts'
 import AccessRulesEditor from './AccessRulesEditor.vue'
 import RuleDiff from './RuleDiff.vue'
@@ -24,9 +24,8 @@ const impactOpen = ref(false)
 const history = ref<{ ruleSetId?: number }>()
 const historyOpen = ref(false)
 const historyView = ref<{ reload: () => Promise<void> }>()
-// A set that self-service SQL APIs use decides who may run SQL: the server leaves it to tenant administrators.
-const locked = (set: { apis: AccessRuleSet['apis'] }) => session.tenant?.role !== 'ADMIN' && set.apis.some(api => api.mode === 'SQL')
-const canRestore = (id: number) => { const set = sets.value.find(item => item.id === id); return !!set && !locked(set) }
+// A set decides who may call the APIs that use it: the server locks one used by APIs the user may not change.
+const canRestore = (id: number) => { const set = sets.value.find(item => item.id === id); return !!set && !set.locked }
 
 async function load() {
   loading.value = true
@@ -138,11 +137,11 @@ async function remove(set: AccessRuleSet) {
       <el-table-column label="最近修改" min-width="170"><template #default="{ row }">{{ formatTime(row.updatedAt) }}<div class="muted">{{ row.updatedBy ?? '' }} · 第 {{ row.version }} 版</div></template></el-table-column>
       <el-table-column label="操作" width="170" fixed="right">
         <template #default="{ row }">
-          <el-tooltip :disabled="!locked(row)" content="该规则集用于自助 SQL 接口，只有租户管理员可以修改">
-            <span><el-button link type="primary" :disabled="loading || locked(row)" @click="open(row)">编辑</el-button></span>
+          <el-tooltip :disabled="!row.locked" :content="row.locked ?? ''">
+            <span><el-button link type="primary" :disabled="loading || !!row.locked" @click="open(row)">编辑</el-button></span>
           </el-tooltip>
           <el-button link type="primary" @click="openHistory(row.id)">历史</el-button>
-          <el-button link type="danger" :disabled="loading || locked(row) || row.apis.length > 0" :title="row.apis.length ? '仍有接口使用，不能删除' : ''" @click="remove(row)">删除</el-button>
+          <el-button link type="danger" :disabled="loading || !!row.locked || row.apis.length > 0" :title="row.apis.length ? '仍有接口使用，不能删除' : ''" @click="remove(row)">删除</el-button>
         </template>
       </el-table-column>
     </el-table>

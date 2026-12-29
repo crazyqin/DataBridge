@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
 import { computed, defineAsyncComponent, h, nextTick, onMounted, ref, watch } from 'vue'
-import { confirm, decidingRule, defaultAccessPolicy, type AccessRuleSet, STAFF_PARAM_PREFIX, type DirectoryParameters, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, display, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure, testCredentialKey } from '../api'
+import { confirm, decidingRule, defaultAccessPolicy, type AccessRuleSet, STAFF_PARAM_PREFIX, type DirectoryParameters, defaultXingchen, formatTimeInZone, MODE_LABELS, pathPrefix, request, RequestError, session, display, viewOnlyNote, type Api, type ConnectionKind, type ConnectionSummary, type Datasource, type ExternalAuthTrace as AuthTrace, type Field, type SqlFailure, testCredentialKey } from '../api'
 import XingchenForm from './XingchenForm.vue'
 import FieldTable from './FieldTable.vue'
 import ConnectionEditor from './ConnectionEditor.vue'
@@ -157,7 +157,7 @@ watch(() => form.value.auth === 'EXTERNAL', needed => {
 }, { immediate: true })
 const unusedParams = computed(() => form.value.mode === 'REALTIME' ? form.value.params.map(param => param.name).filter(name => name && !sqlNames.value.includes(name)) : [])
 function syncParams() {
-  if (form.value.mode !== 'REALTIME') return
+  if (form.value.mode !== 'REALTIME' || readOnly.value) return
   const used = sqlNames.value.filter(name => !identityParams.value.includes(name) && !name.startsWith('_auth_') && !name.startsWith(STAFF_PARAM_PREFIX))
   const untouched = (param: Field) => autoParams.has(param.name) && param.type === 'string' && param.required
   form.value.params = form.value.params.filter(param => used.includes(param.name) || !untouched(param))
@@ -182,9 +182,9 @@ watch(testCredential, value => {
   if (value) sessionStorage.setItem(credentialKey(), value)
   else sessionStorage.removeItem(credentialKey())
 })
-// Only tenant administrators configure SQL APIs (the server checks too); members see one read-only and do not get
-// the data support group offered when they create an API.
-const readOnly = computed(() => statements.value && !isAdmin.value)
+// Members see APIs they do not own read-only (the server checks too). Only tenant administrators configure SQL APIs:
+// members are not offered the data support group when they create an API.
+const readOnly = computed(() => saved.value?.id !== undefined && saved.value.editable === false)
 const visibleGroups = computed(() => modeGroups.filter(group => !(group.modes as readonly string[]).includes('SQL') || isAdmin.value || statements.value))
 // The test parameters follow the declared parameters (added, removed, renamed), keeping the values entered. Input
 // that is not a JSON object is left alone and flagged, for the user to fix.
@@ -300,7 +300,7 @@ async function reload() {
  * the flag is set before anything is awaited, and cleared however the test ends.
  */
 async function test() {
-  if (testing.value) return
+  if (testing.value || readOnly.value) return
   testing.value = true
   try {
     await runTest()
@@ -464,7 +464,7 @@ onMounted(async () => {
     <h2>{{ saved?.id ? form.name || '编辑接口' : '创建接口' }}</h2>
     <div class="page-actions"><el-button v-if="tutorial && tour.running" @click="helloTour?.later()">退出指引</el-button><el-button v-if="saved?.id" text @click="reload">重新载入</el-button><el-button @click="emit('close')">返回列表</el-button></div>
   </div>
-  <el-alert v-if="readOnly" title="自助 SQL 接口由租户管理员配置，这里只能查看。" type="info" :closable="false" style="margin-bottom: 16px" />
+  <el-alert v-if="readOnly" :title="viewOnlyNote(saved!)" type="info" :closable="false" style="margin-bottom: 16px" />
   <el-form class="api-editor" label-position="top" :disabled="readOnly" @submit.prevent="save">
     <section class="editor-section" style="order: 1">
       <div class="section-heading"><h3>基本信息</h3></div>
@@ -527,7 +527,7 @@ onMounted(async () => {
       <template v-if="sourced">
         <el-form-item label="数据源" required data-check="datasource" data-tour="datasource"><el-select v-model="form.datasourceId" placeholder="选择 PostgreSQL 数据源" style="width: 100%"><el-option v-for="source in sources" :key="source.id" :label="source.enabled ? source.name : `${source.name}（已停用）`" :value="source.id" /></el-select><div v-if="!sources.length" class="field-help">还没有数据源，请先在「连接 → 数据库」中添加。</div></el-form-item>
         <el-form-item label="SELECT SQL" required data-check="sql" data-tour="sql">
-          <SqlEditor ref="sqlEditor" v-model="form.sql" :readonly="readOnly" run-label="执行测试" :placeholder="form.mode === 'REALTIME' ? 'SELECT id, name FROM customer WHERE id = :id' : 'SELECT id, name FROM product ORDER BY id'" @blur="syncParams" @run="test" />
+          <SqlEditor ref="sqlEditor" v-model="form.sql" :readonly="readOnly" :run-label="readOnly ? undefined : '执行测试'" :placeholder="form.mode === 'REALTIME' ? 'SELECT id, name FROM customer WHERE id = :id' : 'SELECT id, name FROM product ORDER BY id'" @blur="syncParams" @run="test" />
           <div v-if="form.mode === 'REALTIME' && !readOnly && (form.params.some(param => param.name) || identityParams.length || staffParams.length)" class="param-groups">
             <div v-if="form.params.some(param => param.name)" class="param-chips">
               <span class="muted">请求参数</span>
@@ -569,7 +569,7 @@ onMounted(async () => {
           <el-form-item label="同步时区"><el-input v-model="form.cronTimezone" placeholder="Asia/Shanghai" /></el-form-item>
         </div>
         <el-form-item label="允许空结果覆盖快照"><el-switch v-model="form.allowEmpty" /></el-form-item>
-        <div v-if="saved?.id" class="info-strip"><span>上次同步：{{ saved.syncAt ? formatTimeInZone(saved.syncAt, saved.cronTimezone!) : '尚未同步' }} · {{ saved.syncCount ?? 0 }} 行</span><el-button link type="primary" @click="showHistory = true">同步详情</el-button></div>
+        <div v-if="saved?.id" class="info-strip"><span>上次同步：{{ saved.syncAt ? formatTimeInZone(saved.syncAt, saved.cronTimezone!) : '尚未同步' }} · {{ saved.syncCount ?? 0 }} 行</span><el-button link type="primary" :disabled="false" @click="showHistory = true">同步详情</el-button></div>
         <el-alert v-if="saved?.syncError" :title="saved.syncError" type="error" :closable="false" />
       </template>
     </section>
