@@ -25,7 +25,7 @@
 | `accessPolicy` | `EXTERNAL` 必填，见下 |
 | `userAgents` | 选填，允许的 User-Agent，`*` 只能在末尾 |
 
-`accessPolicy` 有三种写法：
+`accessPolicy` 的写法：
 
 ```json
 {"enabled": false}
@@ -33,18 +33,20 @@
 {"enabled": true,
  "allow": [{"departments": [{"path": ["总部", "市场部"]}], "posts": ["经理", "主管"]}, {"staffNos": ["00123"]}],
  "deny": [{"employmentUnified": ["外包"]}]}
+{"enabled": true, "ruleSetId": 3, "allow": [{"staffNos": ["00123"]}]}
 ```
 
 1. 任何持有效令牌的员工都能调用。
 2. 使用共享的授权规则集。`options` 的 `ruleSets` 中有合适的就优先用它。
 3. 自己写规则。这个例子是：市场部（含下级部门）的经理和主管，加上工号 00123；外包人员一律不行。
+4. 规则集和自己的规则同时使用。这个例子是：规则集允许的人，加上工号 00123。两边的 `allow` 满足任意一组即可，两边的 `deny` 都优先，所以自己的 `allow` 不能放行规则集拒绝的人。
 
 规则的判断方式：
 
 - 每组规则可用的条件：`staffNos` 工号、`departments` 部门、`posts` 岗位、`employmentUnified` 用工方式（统一）、`employmentLocal` 用工方式（本地）。
 - **同一组内**，写了的条件都要满足；一个条件里的多个值满足一个即可。
 - **多组之间**，满足任意一组即可。
-- `deny` 优先于 `allow`；一组 `allow` 都不满足就不能调用。只写 `deny` 等于谁都不能调用。
+- `deny` 优先于 `allow`；一组 `allow` 都不满足就不能调用。没有 `ruleSetId` 时，只写 `deny` 等于谁都不能调用。
 - `departments` 的 `path` 从最上级部门写起，默认包含下级；只要本级时加 `"descendants": false`。
 - 部门、岗位和用工方式的写法从 `directory` 取得，必须完全一致；工号由用户提供，保留前导零。校验提示「人员目录中没有」时，让用户核对。
 

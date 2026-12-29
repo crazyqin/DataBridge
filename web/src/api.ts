@@ -15,10 +15,7 @@ export const pathPrefix = () => session.tenant && session.tenant.id !== DEFAULT_
 export interface DepartmentScope { path: (string | null)[]; descendants: boolean }
 export interface AccessRule { staffNos: string[]; departments: DepartmentScope[]; employmentUnified: string[]; employmentLocal: string[]; posts: string[] }
 export interface AccessRules { allow: AccessRule[]; deny: AccessRule[] }
-/**
- * ruleSetId: the shared rule set an API's policy uses instead of rules of its own (allow and deny are then left out);
- * 0 while the editor has 「使用授权规则集」 chosen but no set yet.
- */
+/** ruleSetId: the shared rule set whose rules count together with the policy's own allow and deny. */
 export interface AccessPolicy extends AccessRules { enabled: boolean; staffBinding: string; ruleSetId?: number | null }
 export interface RuleSetUser { id: number; name: string; mode: Mode; enabled: boolean }
 export interface AccessRuleSet extends AccessRules {
@@ -41,10 +38,13 @@ export const VERSION_CHANGED = 40912
 export interface AccessDecision {
   allowed: boolean; reason: string; staffNo: string | null; rule: string | null; directoryVersion: number; policyVersion: number | null
   ruleSet?: { id: number; name: string; version: number }
+  /** With a rule set: whose rule decided; absent when none matched, and in older logs, where it was the set's. */
+  ruleSource?: 'RULE_SET' | 'API'
 }
-/** The rule that decided, with the shared rule set it belongs to. */
+/** The rule that decided, with the shared rule set it belongs to; for a policy that uses a set, its own rules are named so. */
 export const decidingRule = (decision: AccessDecision) =>
-  [decision.ruleSet && `规则集「${decision.ruleSet.name}」v${decision.ruleSet.version}`, decision.rule].filter(Boolean).join(' · ') || '—'
+  [decision.ruleSource === 'API' ? '接口自定义规则' : decision.ruleSet && `规则集「${decision.ruleSet.name}」v${decision.ruleSet.version}`, decision.rule]
+    .filter(Boolean).join(' · ') || '—'
 export interface StaffMember {
   staffNo: string; name: string; department: (string | null)[]; employmentUnified: string | null; employmentLocal: string | null; posts: string[]
   /** Every mapped column by parameter name (realtime SQL uses them as :_staff_<name>); absent before the first sync of 2.5.0. */

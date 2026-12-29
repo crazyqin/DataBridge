@@ -34,9 +34,9 @@ export function accessProblem(api: { auth: string; authConnectionId: number | nu
   }
   if (!policy.enabled) return null
   // A shared rule set has at least one allow rule and only filled ones; the server checks that it exists.
-  if (policy.ruleSetId === 0) return { message: '请选择授权规则集，或改用接口自定义规则', target: 'rule-set', access: true }
-  if (policy.ruleSetId != null) return null
-  if (!policy.allow.length) return { message: '人员授权已开启，请至少添加一条允许规则：未命中允许规则的人员会被拒绝', target: 'allow-rules', access: true }
+  if (policy.ruleSetId == null && !policy.allow.length) {
+    return { message: '人员授权已开启，请引用授权规则集或至少添加一条允许规则：未命中允许规则的人员会被拒绝', target: 'allow-rules', access: true }
+  }
   for (const [group, label] of [['allow', '允许'], ['deny', '拒绝']] as const) {
     const index = policy[group].findIndex(rule => !filled(rule))
     if (index >= 0) return { message: `第 ${index + 1} 条${label}规则还没有填写条件`, target: `${group}-rules`, access: true }

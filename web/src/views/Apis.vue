@@ -203,7 +203,7 @@ async function published(api: Api, sample: string | null) {
         <el-table-column label="使用连接" min-width="170"><template #default="{ row }">
           <div>{{ row.authConnectionName || (row.auth === 'PUBLIC' ? '公开访问' : row.auth === 'API_KEY' ? 'API Key' : '未配置') }}</div>
           <el-tag v-if="row.auth === 'EXTERNAL'" :type="row.accessPolicy.enabled ? 'success' : 'warning'" size="small">{{ row.accessPolicy.enabled ? '人员授权已开启' : '未开启人员授权' }}</el-tag>
-          <div v-if="row.auth === 'EXTERNAL' && row.accessPolicy.enabled && row.accessPolicy.ruleSetId" class="muted">规则集「{{ ruleSetNames.get(row.accessPolicy.ruleSetId) ?? row.accessPolicy.ruleSetId }}」</div>
+          <div v-if="row.auth === 'EXTERNAL' && row.accessPolicy.enabled && row.accessPolicy.ruleSetId" class="muted">规则集「{{ ruleSetNames.get(row.accessPolicy.ruleSetId) ?? row.accessPolicy.ruleSetId }}」{{ row.accessPolicy.allow.length || row.accessPolicy.deny.length ? ' + 自定义规则' : '' }}</div>
           <div v-if="row.xingchenConnectionName" class="muted">{{ row.xingchenConnectionName }}</div>
         </template></el-table-column>
         <el-table-column label="负责人" min-width="110"><template #default="{ row }"><span v-if="row.owners.length" :title="row.owners.join('、')">{{ row.owners.slice(0, 2).join('、') }}<span v-if="row.owners.length > 2" class="muted"> 等 {{ row.owners.length }} 人</span></span><span v-else class="muted">未指定</span></template></el-table-column>

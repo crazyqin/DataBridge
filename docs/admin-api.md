@@ -146,7 +146,7 @@
 | POST | `/admin/directory/members/lookup` | 成员 | `{staffNos}`（最多 5000 个），按工号精确查询同一目录，返回其中存在的 `[{staffNo, name}]` |
 | GET | `/admin/directory/options` | 成员 | 部门、用工方式、岗位选项 |
 | GET | `/admin/directory/parameters` | 成员 | `{directory, parameters}`：当前有效的人员目录（`source` 为 `OWN` / `SHARED`、`name`、`configured`、`snapshotVersion`、`syncedAt`、`count`）及实时查询 SQL 可引用的参数 `[{name, label, column}]`（如 `_staff_post_1`）；`column` 为映射的结果列，使用共享目录时为 `null` |
-| POST | `/admin/access/preview` | 成员 | `{policy, staffNo}`，预览人员授权结果；`policy` 可只给 `{enabled: true, ruleSetId}`，结果另含 `ruleSet: {id, name, version}` |
+| POST | `/admin/access/preview` | 成员 | `{policy, staffNo}`，预览人员授权结果；`policy` 可以含 `ruleSetId`、`allow` 和 `deny`，合并判断；含 `ruleSetId` 时结果另有 `ruleSet: {id, name, version}` 和 `ruleSource`（命中的 `rule` 属于规则集 `RULE_SET` 还是接口自己的规则 `API`，没有命中时不返回） |
 | GET / POST | `/admin/access-rule-sets` | 成员 | 授权规则集列表（含规则、使用它的接口 `apis: [{id, name, mode, enabled}]` 、影响范围标识 `impact`，以及当前用户不能修改的原因 `locked`，可以修改时为 null）、新建 `{name, description, allow, deny}`（至少一条允许规则） |
 | GET / PUT / DELETE | `/admin/access-rule-sets/:id` | 成员 | 修改提交 `{name, description, allow, deny, version, impact}`，`version` 和 `impact` 取自确认前读取的规则集（未被使用时 `impact` 为空串）：版本已变返回 409（`code` 40912），使用它的接口已变返回 409（`code` 40911），需重新确认。仍有接口使用时删除返回 409。使用它的接口中有不由当前用户负责的接口或自助 SQL 接口时，只有租户管理员可以修改、恢复或删除 |
 | GET | `/admin/access-rule-sets/history` | 成员 | 本租户有过历史版本的全部规则集（含已删除的 `deleted: true`）：最新名称、版本、留存版本数、最近一次变更 |
@@ -161,7 +161,7 @@
 | --- | --- | --- | --- |
 | GET | `/admin/api-docs` | 成员 | 本租户已启用接口的 OpenAPI 3.0 文档 |
 | GET | `/admin/apis` | 成员 | 接口列表（不含连接配置）。`owners` 为负责人用户名，`editable` 为当前用户能否修改 |
-| GET / POST / PUT / DELETE | `/admin/apis[/:id]` | 成员；PUT、DELETE 要求负责人 | 接口配置。新建者成为负责人，保存不改变负责人。`code` 留空时按 `path` 生成，重复时加序号。`auth` 为 `EXTERNAL` 时必须提供 `authConnectionId`，星辰模式必须提供 `xingchenConnectionId`；不再接受内嵌的身份服务或平台地址。`accessPolicy.ruleSetId` 指向本租户的授权规则集时，按规则集当前的规则授权，`allow`、`deny` 保存为空；人员授权关闭时不保存 `ruleSetId`。`mode: "SQL"`（自助 SQL）只有租户管理员可以新建、修改、删除，需要 `auth: "EXTERNAL"`、开启的 `accessPolicy` 和 `datasourceId`，可选 `searchPath`；`timeoutSeconds` 1～300（默认 60），`maxRows` 1～10000（默认 1000） |
+| GET / POST / PUT / DELETE | `/admin/apis[/:id]` | 成员；PUT、DELETE 要求负责人 | 接口配置。新建者成为负责人，保存不改变负责人。`code` 留空时按 `path` 生成，重复时加序号。`auth` 为 `EXTERNAL` 时必须提供 `authConnectionId`，星辰模式必须提供 `xingchenConnectionId`；不再接受内嵌的身份服务或平台地址。`accessPolicy.ruleSetId` 指向本租户的授权规则集时，规则集当前的规则与 `allow`、`deny` 合并判断：命中任一方的拒绝规则即拒绝，否则命中任一方的允许规则即可调用；此时 `allow`、`deny` 可以为空。人员授权关闭时，带 `ruleSetId` 的策略不保存 `ruleSetId`、`allow` 和 `deny`。`mode: "SQL"`（自助 SQL）只有租户管理员可以新建、修改、删除，需要 `auth: "EXTERNAL"`、开启的 `accessPolicy` 和 `datasourceId`，可选 `searchPath`；`timeoutSeconds` 1～300（默认 60），`maxRows` 1～10000（默认 1000） |
 | POST | `/admin/apis/:id/enable` / `disable` / `sync` | 负责人 | 启用、停用、立即同步；自助 SQL 接口需要租户管理员 |
 | POST | `/admin/apis/:id/copy` | 成员 | 复制（201），副本由复制者负责；自助 SQL 接口需要租户管理员 |
 | GET | `/admin/api-owners` | 成员 | 可选的负责人，即本租户成员：`[{username, name}]`，`name` 为人员目录中的姓名，没有时为 null |

@@ -379,11 +379,13 @@ const accessSummary = computed((): { text: string; tone: 'normal' | 'warning' | 
   const parts = ['外部身份验证', selectedAuth.value ? connectionLabel(selectedAuth.value) : '未选择身份服务']
   const policy = api.accessPolicy
   if (!policy.enabled) parts.push('未开启人员授权')
-  else if (policy.ruleSetId != null) {
+  else if (policy.ruleSetId == null && !policy.allow.length) parts.push('尚未配置允许规则')
+  else {
     const set = ruleSets.value.find(item => item.id === policy.ruleSetId)
-    parts.push('人员授权已开启', set ? `规则集「${set.name}」` : '尚未选择授权规则集')
-  } else if (!policy.allow.length) parts.push('尚未配置允许规则')
-  else parts.push('人员授权已开启', `允许 ${policy.allow.length} 条`, ...(policy.deny.length ? [`拒绝 ${policy.deny.length} 条`] : []))
+    const own = [policy.allow.length && `允许 ${policy.allow.length} 条`, policy.deny.length && `拒绝 ${policy.deny.length} 条`].filter(part => part !== 0)
+    if (policy.ruleSetId == null) parts.push('人员授权已开启', ...own)
+    else parts.push('人员授权已开启', set ? `规则集「${set.name}」` : '规则集已不存在', ...(own.length ? [`自定义${own.join('、')}`] : []))
+  }
   return { text: parts.join(' · '), tone: accessComplete.value ? 'normal' : 'warning' }
 })
 

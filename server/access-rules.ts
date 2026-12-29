@@ -2,7 +2,7 @@ import { now, transaction, type Db } from './db.ts'
 import { bad, conflict, forbidden, HttpError, notFound } from './errors.ts'
 import { integer, text } from './input.ts'
 import type { JsonObject } from './json.ts'
-import { validateRules, type AccessPolicy, type AccessRule, type AccessRules } from './access.ts'
+import { validateRules, type AccessDecision, type AccessPolicy, type AccessRule, type AccessRules } from './access.ts'
 
 /** An API that uses a rule set, as shown before a change and kept with each version. */
 export interface RuleSetUser { id: number; name: string; mode: string; enabled: boolean }
@@ -217,14 +217,24 @@ export class AccessRuleSets {
   }
 
   /**
-   * The policy as it decides now: a policy that names a rule set takes the set's current rules, and the set is
-   * returned to be reported with the decision. A set that is gone lets nobody in.
+   * The policy as it decides now: a policy that names a rule set takes the set's current rules before its own.
+   * attribute completes a decision by that policy with the set and with whose rule it was, numbered as its owner shows
+   * it. A set that is gone lets nobody in.
    */
-  resolve(tenantId: number, policy: AccessPolicy): { policy: AccessPolicy; ruleSet?: { id: number; name: string; version: number } } {
-    if (!policy.enabled || policy.ruleSetId == null) return { policy }
+  resolve(tenantId: number, policy: AccessPolicy): { policy: AccessPolicy; attribute: (decision: AccessDecision) => AccessDecision } {
+    if (!policy.enabled || policy.ruleSetId == null) return { policy, attribute: decision => decision }
     const row = this.row(tenantId, policy.ruleSetId)
     if (!row) throw new HttpError(503, '接口使用的授权规则集已不存在，请在接口中重新选择')
     const rules = JSON.parse(row.rules) as AccessRules
-    return { policy: { ...policy, allow: rules.allow, deny: rules.deny }, ruleSet: { id: row.id, name: row.name, version: row.version } }
+    const ruleSet = { id: row.id, name: row.name, version: row.version }
+    return {
+      policy: { ...policy, allow: [...rules.allow, ...policy.allow], deny: [...rules.deny, ...policy.deny] },
+      attribute: decision => {
+        if (!decision.rule) return { ...decision, ruleSet }
+        const [group, number] = decision.rule.split(':') as ['allow' | 'deny', string]
+        const own = Number(number) - rules[group].length
+        return own > 0 ? { ...decision, rule: `${group}:${own}`, ruleSource: 'API', ruleSet } : { ...decision, ruleSource: 'RULE_SET', ruleSet }
+      },
+    }
   }
 }

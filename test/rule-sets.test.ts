@@ -209,6 +209,44 @@ test('a logged call leads to the version that decided it, after the set changed 
   } finally { await f.close() }
 })
 
+test('an API can use a set and rules of its own together: any allow rule lets in, any deny rule refuses first', async t => {
+  const f = fixture(t); f.seed()
+  try {
+    const save = (allow: JsonObject[], deny: JsonObject[], version: number, impact: string) =>
+      f.apis.ruleSets.save(DEFAULT_TENANT, set.id, { name: '运营部', allow, deny, version, impact }, admin)
+    const set = f.apis.ruleSets.save(DEFAULT_TENANT, undefined, { name: '运营部', allow: [rule({ posts: ['经理'] }), rule({ staffNos: ['0001'] })] }, admin)
+    const api = f.api('orders', { ruleSetId: set.id, allow: [rule({ posts: ['会计'] })] })
+    assert.deepEqual([api.accessPolicy.ruleSetId, api.accessPolicy.allow, api.accessPolicy.deny], [set.id, [rule({ posts: ['会计'] })], []])
+    /** The call, the preview of the same policy, and whose rule the log names. */
+    const decided = async (staffNo: string) => {
+      const status = await f.call(api.path, staffNo), logged = f.lastLog().request!.authorization!
+      const { accessPolicy } = f.apis.get(DEFAULT_TENANT, api.id)
+      const preview = (await f.browse('POST', '/admin/access/preview', { policy: accessPolicy, staffNo })).json
+      assert.deepEqual([preview.allowed, preview.rule, preview.ruleSource, preview.ruleSet], [logged.allowed, logged.rule, logged.ruleSource, logged.ruleSet])
+      return [status, logged.rule, logged.ruleSource]
+    }
+    // Rules are numbered as shown: the set's by the set, the API's own from 1.
+    assert.deepEqual(await decided('0001'), [200, 'allow:2', 'RULE_SET'])
+    assert.deepEqual(await decided('0003'), [200, 'allow:1', 'API'])
+    assert.deepEqual(await decided('0002'), [403, null, undefined])
+    assert.deepEqual(f.lastLog().request!.authorization!.ruleSet, { id: set.id, name: '运营部', version: 1 })
+
+    // The set's deny rules hold against the API's own allow rules, from the next call on.
+    save([rule({ staffNos: ['0001'] })], [rule({ staffNos: ['0003'] })], 1, `${api.id}:REALTIME:1`)
+    assert.deepEqual(await decided('0003'), [403, 'deny:1', 'RULE_SET'])
+    // And the API's own deny rules against the set's allow rules.
+    const change = (accessPolicy: JsonObject) => f.apis.save(DEFAULT_TENANT, api.id, { ...f.apis.get(DEFAULT_TENANT, api.id), accessPolicy } as unknown as JsonObject)
+    change({ enabled: true, staffBinding: '_auth_staff', ruleSetId: set.id, allow: [], deny: [rule({ posts: ['营业员'] })] })
+    assert.deepEqual(await decided('0001'), [403, 'deny:1', 'API'])
+
+    assert.throws(() => change({ enabled: true, staffBinding: '_auth_staff', ruleSetId: set.id, allow: [rule()], deny: [] }), /至少填写一个条件/)
+    assert.throws(() => f.apis.ruleSets.remove(DEFAULT_TENANT, set.id, admin), /仍被 1 个接口使用/)
+    // Switched off, neither part stays: the API's own rules alone would decide without the set's deny rules.
+    const off = change({ enabled: false, staffBinding: '_auth_staff', ruleSetId: set.id, allow: [rule({ posts: ['会计'] })], deny: [] })
+    assert.deepEqual(off.accessPolicy, { enabled: false, staffBinding: '_auth_staff', allow: [], deny: [] })
+  } finally { await f.close() }
+})
+
 test('staff numbers are looked up exactly, for a pasted list', async t => {
   const f = fixture(t); f.seed()
   try {
@@ -286,9 +324,9 @@ test('APIs refer to sets of their own tenant only while authorization is on; a s
     const set = f.apis.ruleSets.save(DEFAULT_TENANT, undefined, { name: '运营部', allow: [rule({ staffNos: ['0001'] })] }, member)
     assert.throws(() => f.apis.ruleSets.save(DEFAULT_TENANT, undefined, { name: '运营部', allow: [rule({ posts: ['x'] })] }, admin), /名称已存在/)
     assert.throws(() => f.apis.ruleSets.get(DEFAULT_TENANT + 1, set.id), /不存在/)
-    // The API's own rules are not kept beside the set's.
+    // The API's own rules are kept beside the set it refers to, not mixed with the set's.
     const api = f.api('orders', { allow: [rule({ staffNos: ['0002'] })], ruleSetId: set.id })
-    assert.deepEqual(api.accessPolicy, { enabled: true, staffBinding: '_auth_staff', allow: [], deny: [], ruleSetId: set.id })
+    assert.deepEqual(api.accessPolicy, { enabled: true, staffBinding: '_auth_staff', allow: [rule({ staffNos: ['0002'] })], deny: [], ruleSetId: set.id })
     assert.throws(() => f.api('missing', { ruleSetId: set.id + 100 }), /不存在/)
     assert.equal(f.api('off', { enabled: false, ruleSetId: set.id }, { enabled: false }).accessPolicy.ruleSetId, undefined, 'a policy that is off uses no set')
     assert.equal(f.apis.copy(DEFAULT_TENANT, api.id).accessPolicy.ruleSetId, set.id)

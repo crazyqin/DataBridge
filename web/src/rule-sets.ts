@@ -6,11 +6,11 @@ export interface Rules { allow: Rule[]; deny: Rule[] }
 export interface RuleSetUser { id: number; name: string; mode: string; enabled: boolean }
 
 /**
- * What a preview sends: a policy that uses a shared rule set names the set, so that the server decides by its rules as
- * they are now, as a call would; rules of the API's own (or of a set being edited) are sent as drafted.
+ * What a preview sends: rules of the API's own (or of a set being edited) as drafted; a shared rule set the policy uses
+ * is only named, so that the server decides by its rules as they are now, as a call would.
  */
 export function previewPolicy(ruleSetId: number | null | undefined, draft: Rules) {
-  return ruleSetId ? { enabled: true, ruleSetId } : { enabled: true, staffBinding: '', allow: draft.allow, deny: draft.deny }
+  return { enabled: true, staffBinding: '', allow: draft.allow, deny: draft.deny, ...(ruleSetId ? { ruleSetId } : {}) }
 }
 
 /** A set's rules as a copy of their own: editing it leaves the set, and the list it came from, unchanged. */
@@ -40,9 +40,10 @@ export const RULE_FIELDS = [
 type FieldKey = (typeof RULE_FIELDS)[number]['key']
 const values = (rule: Rule, key: FieldKey): string[] => key === 'departments' ? rule.departments.map(scopeLabel) : rule[key]
 
-/** One rule in a line, such as 部门 甲公司 / 运营部（含下级） · 岗位 营业员. */
-export function describeRule(rule: Rule): string {
-  return RULE_FIELDS.filter(field => values(rule, field.key).length).map(field => `${field.label} ${values(rule, field.key).join('、')}`).join(' · ')
+/** One rule in a line, such as 部门 甲公司 / 运营部（含下级） · 岗位 营业员. person: how a staff number is shown. */
+export function describeRule(rule: Rule, person: (staffNo: string) => string = staffNo => staffNo): string {
+  const shown = (key: FieldKey) => key === 'staffNos' ? rule.staffNos.map(person) : values(rule, key)
+  return RULE_FIELDS.filter(field => values(rule, field.key).length).map(field => `${field.label} ${shown(field.key).join('、')}`).join(' · ')
 }
 
 export interface FieldChange { key: FieldKey; label: string; added: string[]; removed: string[]; kept: string[] }

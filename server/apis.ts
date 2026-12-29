@@ -1041,14 +1041,14 @@ export class Apis {
    * The step after identity verification, the same for calls and the editor's tests: staff authorization, and for
    * realtime SQL that uses :_staff_ parameters, the caller's directory fields added to the identity, both from one
    * lookup of the caller in the tenant's directory. A policy that uses a shared rule set is decided by the set's rules
-   * as they are now. Returns the identity the query uses.
+   * as they are now together with its own. Returns the identity the query uses.
    */
   caller(api: Pick<Api, 'tenantId' | 'mode' | 'auth' | 'sql' | 'params' | 'accessPolicy'>, identity: QueryIdentity | undefined, version: number | null,
          diagnostic?: (decision: AccessDecision) => void): QueryIdentity | undefined {
     if (api.auth !== 'EXTERNAL') return identity
     const fields = api.mode === 'REALTIME' ? staffFieldsUsed(parseSql(api.sql!).names, api.params) : []
-    const { policy, ruleSet } = this.ruleSets.resolve(api.tenantId, api.accessPolicy)
-    const report = diagnostic && ruleSet ? (decision: AccessDecision) => diagnostic({ ...decision, ruleSet }) : diagnostic
+    const { policy, attribute } = this.ruleSets.resolve(api.tenantId, api.accessPolicy)
+    const report = diagnostic && ((decision: AccessDecision) => diagnostic(attribute(decision)))
     const values = this.directory.authorize(api.tenantId, policy, identity, version, report, fields)
     return fields.length ? { ...identity, ...Object.fromEntries(fields.map(field => [STAFF_PARAM_PREFIX + field, values[field]])) } : identity
   }

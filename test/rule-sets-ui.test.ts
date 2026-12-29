@@ -4,12 +4,11 @@ import { copyRules, describeRule, diffRules, impactSummary, missingLines, previe
 
 const rule = (values: Partial<Rule> = {}): Rule => ({ staffNos: [], departments: [], employmentUnified: [], employmentLocal: [], posts: [], ...values })
 
-test('the preview of a chosen set sends the set, so the server decides by its current rules; drafts are sent as they are', () => {
-  const shown = { allow: [rule({ staffNos: ['0001'] })], deny: [] }
-  // What the page shows is not what is sent: another editor may have changed the set since.
-  assert.deepEqual(previewPolicy(7, shown), { enabled: true, ruleSetId: 7 })
-  assert.deepEqual(previewPolicy(null, shown), { enabled: true, staffBinding: '', ...shown })
-  assert.deepEqual(previewPolicy(0, shown), { enabled: true, staffBinding: '', ...shown }, '0 is no set chosen yet')
+test('a preview sends the API\'s own rules as drafted and only names the set, so the server decides by its current rules', () => {
+  const own = { allow: [rule({ staffNos: ['0001'] })], deny: [] }
+  // Another editor may have changed the set since the page showed it.
+  assert.deepEqual(previewPolicy(7, own), { enabled: true, staffBinding: '', ...own, ruleSetId: 7 })
+  assert.deepEqual(previewPolicy(null, own), { enabled: true, staffBinding: '', ...own })
 })
 
 test('copied rules are independent of the set they came from', () => {
@@ -66,6 +65,7 @@ test('version differences show rules added, removed and changed, and within them
 
 test('rules and missing directory entries read as lines', () => {
   assert.equal(describeRule(rule({ departments: [{ path: ['甲公司', null, '服务组'], descendants: false }], posts: ['营业员', '会计'] })), '部门 甲公司 / 服务组（仅本部门） · 岗位 营业员、会计')
+  assert.equal(describeRule(rule({ staffNos: ['0001', '0002'], posts: ['0001'] }), staffNo => `测试（${staffNo}）`), '人员 测试（0001）、测试（0002） · 岗位 0001')
   assert.deepEqual(missingLines({ staffNos: ['9999'], departments: [['甲公司', '旧部门']], employmentUnified: [], employmentLocal: [], posts: ['旧岗位'] }),
     ['人员（工号）：9999', '部门：甲公司 / 旧部门', '岗位：旧岗位'])
 })

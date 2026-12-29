@@ -577,8 +577,8 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     if (typeof input.staffNo !== 'string' || !input.staffNo.trim() || input.staffNo.length > 300) throw bad('请填写工号')
     const draft = validatePolicy(input.policy, { ruleSets: true })
     if (draft.ruleSetId != null) apis.ruleSets.get(tenantOf(c), draft.ruleSetId)
-    const { policy, ruleSet } = apis.ruleSets.resolve(tenantOf(c), draft)
-    return admin(c, { ...apis.directory.decide(tenantOf(c), policy, input.staffNo.trim()), ...(ruleSet ? { ruleSet } : {}) })
+    const { policy, attribute } = apis.ruleSets.resolve(tenantOf(c), draft)
+    return admin(c, attribute(apis.directory.decide(tenantOf(c), policy, input.staffNo.trim())))
   })
   // Rule sets for the staff authorization of many APIs. Members edit them as they edit APIs' own rules: not those that
   // APIs use which they may not change (see AccessRuleSets.refusal); locked says why.

@@ -7,8 +7,9 @@ export interface AccessRule {
   staffNos: string[]; departments: DepartmentScope[]; employmentUnified: string[]; employmentLocal: string[]; posts: string[]
 }
 /**
- * An API's staff authorization. ruleSetId names one of the tenant's shared rule sets (see AccessRuleSets): its rules
- * decide, as they are when the call is made, and allow and deny stay empty; without it the API has rules of its own.
+ * An API's staff authorization. allow and deny are the API's own rules; ruleSetId names one of the tenant's shared rule
+ * sets (see AccessRuleSets), whose rules, as they are when the call is made, count together with them: any allow rule of
+ * either lets in, any deny rule of either refuses first.
  */
 export interface AccessPolicy { enabled: boolean; staffBinding: string; allow: AccessRule[]; deny: AccessRule[]; ruleSetId?: number | null }
 export interface AccessRules { allow: AccessRule[]; deny: AccessRule[] }
@@ -19,8 +20,13 @@ export interface StaffMember {
 }
 export interface AccessDecision {
   allowed: boolean; reason: string; staffNo: string | null; rule: string | null; directoryVersion: number; policyVersion: number | null
-  /** The shared rule set that decided, with the version of its rules then. */
+  /** The shared rule set the policy uses, with the version of its rules then. */
   ruleSet?: { id: number; name: string; version: number }
+  /**
+   * With a rule set: whether rule is one of the set's or of the API's own, each numbered by itself. Absent when no rule
+   * matched, and in older logs, from when a policy that used a set had no rules of its own.
+   */
+  ruleSource?: 'RULE_SET' | 'API'
 }
 export const disabledPolicy = (): AccessPolicy => ({ enabled: false, staffBinding: '', allow: [], deny: [] })
 
@@ -74,16 +80,18 @@ export function validateRules(input: JsonObject): AccessRules {
 
 /**
  * ruleSets: whether the policy may name a shared rule set, as an API's may; whether the rule set exists is for the
- * caller to check. A policy that is off names none.
+ * caller to check. A policy that is off names none, and then keeps no rules of its own either: switched on again, they
+ * would decide without the set's deny rules.
  */
 export function validatePolicy(value: Json | undefined, options: { ruleSets?: boolean } = {}): AccessPolicy {
   if (value === undefined) return disabledPolicy()
   const input = body(value)
   const enabled = flag(input, 'enabled', '人员授权', false)
   const staffBinding = text({ staffBinding: input.staffBinding || '' }, 'staffBinding', '工号映射', { max: 63, optional: true })
-  if (!options.ruleSets || input.ruleSetId == null) return { enabled, staffBinding, ...validateRules(input) }
+  const rules = validateRules(input)
+  if (!options.ruleSets || input.ruleSetId == null) return { enabled, staffBinding, ...rules }
   const ruleSetId = integer(input, 'ruleSetId', '授权规则集', 1, Number.MAX_SAFE_INTEGER)
-  return enabled ? { enabled, staffBinding, allow: [], deny: [], ruleSetId } : { enabled, staffBinding, allow: [], deny: [] }
+  return enabled ? { enabled, staffBinding, ...rules, ruleSetId } : { enabled, staffBinding, allow: [], deny: [] }
 }
 
 export function matchesRule(person: StaffMember, rule: AccessRule): boolean {

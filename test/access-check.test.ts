@@ -21,6 +21,11 @@ test('access settings are complete only with an identity service, a text staff b
   assert.deepEqual(target(accessProblem(api({ allow: [] }), bindings)), ['allow-rules', true])
   assert.match(accessProblem(api({ allow: [rule({ staffNos: ['0001'] }), rule()] }), bindings)!.message, /第 2 条允许规则/)
   assert.deepEqual(target(accessProblem(api({ deny: [rule()] }), bindings)), ['deny-rules', true])
+  // A shared rule set has allow rules, so the API's own are optional beside it; those it has must be filled.
+  assert.equal(accessProblem(api({ ruleSetId: 3, allow: [] }), bindings), null)
+  assert.equal(accessProblem(api({ ruleSetId: 3, deny: [rule({ posts: ['会计'] })] }), bindings), null)
+  assert.match(accessProblem(api({ ruleSetId: 3, allow: [rule()] }), bindings)!.message, /第 1 条允许规则/)
+  assert.deepEqual(target(accessProblem(api({ ruleSetId: null, allow: [], deny: [rule({ posts: ['会计'] })] }), bindings)), ['allow-rules', true])
   // The caller's staff number mapping is needed without staff authorization too, for Xingchen and directory fields.
   assert.equal(accessProblem(api({ enabled: false, staffBinding: '' }), bindings), null)
   assert.deepEqual(target(accessProblem(api({ enabled: false, staffBinding: '' }), bindings, 'forwarding')), ['staff-binding', true])

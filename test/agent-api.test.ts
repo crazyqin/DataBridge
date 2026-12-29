@@ -501,7 +501,7 @@ test('an agent says who may call a new API with rules that are understood in ful
       [{ enabled: true, allow: [{ departments: [{ path: ['总部'], children: false }] }] }, /部门条件中不支持的字段：children/],
       [{ enabled: true, users: ['a'] }, /accessPolicy 中不支持的字段：users/],
       [{ enabled: false, allow: [{ staffNos: ['1'] }] }, /规则不生效/],
-      [{ enabled: true, ruleSetId: 1, deny: [{ staffNos: ['1'] }] }, /不能同时使用/],
+      [{ enabled: false, ruleSetId: 1 }, /规则不生效/],
       [{ enabled: true, allow: [{}] }, /至少填写一个条件/]] as [unknown, RegExp][]) {
       const { status, json } = await call(policy)
       assert.equal(status, 400)
@@ -517,6 +517,12 @@ test('an agent says who may call a new API with rules that are understood in ful
     const { json } = await call(policy)
     assert.deepEqual([json.api.accessPolicy.staffBinding, json.api.accessPolicy.allow[0].departments], ['_auth_staff_code', [{ path: ['总部', '市场部'], descendants: true }]])
     assert.deepEqual(json.warnings, ['人员目录中没有：工号 00404；用工方式（统一） 外包。这些条件目前不会匹配任何人，请核对。'])
+    // A rule set and rules of the API's own together, of which none is dropped; only the API's own are checked against the directory.
+    const set = f.apis.ruleSets.save(1, undefined, { name: '共享', allow: [{ posts: ['不存在的岗位'] }] }, { username: 'admin', admin: true })
+    const both = (await call({ enabled: true, ruleSetId: set.id, allow: [{ staffNos: ['00404'] }] })).json
+    assert.deepEqual([both.api.accessPolicy.ruleSetId, both.api.accessPolicy.allow[0].staffNos], [set.id, ['00404']])
+    assert.deepEqual(both.warnings, ['人员目录中没有：工号 00404。这些条件目前不会匹配任何人，请核对。'])
+    assert.deepEqual((await call({ enabled: true, ruleSetId: set.id })).json.warnings, [])
 
     const found = async (search: string) => (await f.agent('00001', 'GET', `/directory?search=${encodeURIComponent(search)}`, undefined, 'default')).json
     assert.deepEqual(await found('市场'), { departments: [['总部', '市场部'], ['总部', '市场部', '一组']], employmentUnified: [], employmentLocal: [], posts: [], more: [] })

@@ -84,7 +84,6 @@ function policyInput(policy: JsonObject) {
     if (Array.isArray(departments)) for (const department of departments) known(body(department), ['path', 'descendants'], '部门条件中')
   }
   if (!policy.enabled && (rules.length || policy.ruleSetId != null)) throw bad('accessPolicy.enabled 为 false 时规则不生效，任何持有效令牌的员工都能调用；要使用规则请改为 true')
-  if (policy.ruleSetId != null && rules.length) throw bad('ruleSetId 与 allow、deny 不能同时使用')
 }
 
 /** A new API's configuration from an agent; always disabled. verifier: the identity service agents themselves come through. */
@@ -101,7 +100,7 @@ export function agentCreateInput(input: JsonObject, verifier: AgentVerifier): Js
   if (auth !== 'EXTERNAL') return { ...input, auth, enabled: false }
   if (!isObject(input.accessPolicy) || typeof input.accessPolicy.enabled !== 'boolean') {
     throw bad('请用 accessPolicy 写明谁能调用：{"enabled": false} 表示任何持有效令牌的员工都能调用；'
-      + '{"enabled": true, "ruleSetId": …} 或 {"enabled": true, "allow": […]} 表示只有规则允许的人员能调用')
+      + '{"enabled": true, "ruleSetId": …} 或 {"enabled": true, "allow": […]} 表示只有规则允许的人员能调用，两者可以同时使用')
   }
   policyInput(input.accessPolicy)
   const authConnectionId = input.authConnectionId ?? verifier.connectionId
@@ -218,9 +217,10 @@ export function warningsOf(before: Api | undefined, after: Api, given: JsonObjec
   return warnings
 }
 
-/** The people and departments a new API's rules name that the staff directory does not have. */
+/** The people and departments a new API's own rules name that the staff directory does not have; a rule set's are not its to correct. */
 export function unmatchedWarnings(directory: Directory, api: Api): string[] {
-  if (!api.accessPolicy.enabled || api.accessPolicy.ruleSetId != null) return []
+  const { enabled, ruleSetId, allow, deny } = api.accessPolicy
+  if (!enabled || ruleSetId != null && !allow.length && !deny.length) return []
   const { directoryVersion, staffNos, departments, employmentUnified, employmentLocal, posts } = directory.missing(api.tenantId, api.accessPolicy)
   if (!directoryVersion) return ['人员目录还没有同步：同步成功前不能启用这个接口。']
   const missing = [['工号', staffNos], ['部门', departments.map(path => path.map(part => part ?? '（空）').join('/'))], ['用工方式（统一）', employmentUnified], ['用工方式（本地）', employmentLocal],
