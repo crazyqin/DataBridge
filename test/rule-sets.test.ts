@@ -209,6 +209,20 @@ test('a logged call leads to the version that decided it, after the set changed 
   } finally { await f.close() }
 })
 
+test('staff numbers are looked up exactly, for a pasted list', async t => {
+  const f = fixture(t); f.seed()
+  try {
+    const lookup = (staffNos: unknown) => f.browse('POST', '/admin/directory/members/lookup', { staffNos })
+    const found = await lookup(['0002', '测试甲', '0001', '9999', '1', '000%', '0002'])
+    assert.equal(found.status, 200)
+    assert.deepEqual(found.json, [{ staffNo: '0001', name: '测试甲' }, { staffNo: '0002', name: '测试乙' }])
+    assert.deepEqual((await lookup([])).json, [])
+    assert.equal((await lookup([1])).status, 400)
+    assert.equal((await lookup('0001')).status, 400)
+    assert.equal((await lookup(Array.from({ length: 5001 }, (_, i) => String(i)))).status, 400)
+  } finally { await f.close() }
+})
+
 test('restoring warns of what the directory no longer has', async t => {
   const f = fixture(t); f.seed()
   try {

@@ -457,12 +457,15 @@ test('a platform administrator shares one staff directory; each tenant decides a
     const before = (await s('GET', '/admin/directory')).json
     assert.deepEqual([before.usingShared, before.sharedDirectory.name, before.sharedDirectory.count], [false, '默认空间', 1])
     assert.equal((await s('POST', '/admin/access/preview', allow0001)).json.reason, '工号不在当前有效人员目录')
+    const lookup = async () => (await s('POST', '/admin/directory/members/lookup', { staffNos: ['0001', '9001'] })).json.map((m: { staffNo: string }) => m.staffNo)
+    assert.deepEqual(await lookup(), ['9001'])
     const after = (await s('PUT', '/admin/directory/source', { useShared: true })).json
     assert.equal(after.usingShared, true)
     assert.equal(after.config.sql, 'SELECT * FROM sales_staff', 'its own settings are kept for switching back')
     assert.ok(!JSON.stringify(after).includes('hq_staff'), 'the shared directory\'s settings are not shown')
     assert.equal((await s('POST', '/admin/access/preview', allow0001)).json.allowed, true)
     assert.deepEqual((await s('GET', '/admin/directory/members')).json.items.map((m: { staffNo: string }) => m.staffNo), ['0001'])
+    assert.deepEqual(await lookup(), ['0001'])
     assert.deepEqual((await s('GET', '/admin/directory/options')).json.departments, [['总部']])
     assert.equal((await admin('GET', '/admin/directory')).json.usedByOtherTenants, 1)
 

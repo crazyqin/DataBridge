@@ -566,6 +566,7 @@ export function createApp({ config, db, auth, sources, apis, logs, audit = new A
     return admin(c, isMember(c) ? { ...page, items: page.items.map(item => ({ ...item, error: memberMessage(item.error) })) } : page)
   })
   app.get('/admin/directory/members', c => admin(c, apis.directory.members(tenantOf(c), (c.req.query('search') ?? '').slice(0, 200), paging(c.req.query(), 200, 50))))
+  app.post('/admin/directory/members/lookup', async c => admin(c, apis.directory.lookup(tenantOf(c), await readJson(c))))
   app.get('/admin/directory/options', c => admin(c, apis.directory.options(tenantOf(c))))
   app.get('/admin/directory/parameters', c => admin(c, apis.directory.parameters(tenantOf(c))))
   app.get('/admin/directory/history/:id/candidate', c => admin(c, apis.directory.candidate(tenantOf(c), id(c.req.param('id')), paging(c.req.query(), 200, 50))))

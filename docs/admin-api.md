@@ -143,6 +143,7 @@
 | GET | `/admin/directory/history/:id/candidate` | 成员 | 待覆盖批次的差异（页码分页，`pageSize` 默认 50，最大 200） |
 | POST | `/admin/directory/history/:id/force` | 管理员 | 强制覆盖；目录共享期间只有平台管理员可以执行（403） |
 | GET | `/admin/directory/members?search=` | 成员 | 授权依据的目录中的人员（页码分页，`pageSize` 默认 50，最大 200） |
+| POST | `/admin/directory/members/lookup` | 成员 | `{staffNos}`（最多 5000 个），按工号精确查询同一目录，返回其中存在的 `[{staffNo, name}]` |
 | GET | `/admin/directory/options` | 成员 | 部门、用工方式、岗位选项 |
 | GET | `/admin/directory/parameters` | 成员 | `{directory, parameters}`：当前有效的人员目录（`source` 为 `OWN` / `SHARED`、`name`、`configured`、`snapshotVersion`、`syncedAt`、`count`）及实时查询 SQL 可引用的参数 `[{name, label, column}]`（如 `_staff_post_1`）；`column` 为映射的结果列，使用共享目录时为 `null` |
 | POST | `/admin/access/preview` | 成员 | `{policy, staffNo}`，预览人员授权结果；`policy` 可只给 `{enabled: true, ruleSetId}`，结果另含 `ruleSet: {id, name, version}` |

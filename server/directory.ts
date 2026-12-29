@@ -389,6 +389,15 @@ export class Directory {
         .all(directory, pattern, pattern, pageSize, (page - 1) * pageSize).map(row => JSON.parse(String(row.data)) as StaffMember),
       total: Number(this.db.prepare(`SELECT count(*) AS n FROM staff_member WHERE ${where}`).get(directory, pattern, pattern)!.n), page, pageSize }
   }
+  /** Those of the staff numbers that the directory has, with their names; for a pasted list and for showing saved rules. */
+  lookup(tenantId: number, input: JsonObject): { staffNo: string; name: string }[] {
+    const staffNos = list(input, 'staffNos', '工号')
+    if (staffNos.length > 5000) throw bad('一次最多查询 5000 个工号')
+    if (staffNos.some(staffNo => typeof staffNo !== 'string')) throw bad('工号必须是文本')
+    return this.db.prepare(`SELECT staff_no AS staffNo, json_extract(data, '$.name') AS name FROM staff_member
+      WHERE tenant_id = ? AND staff_no IN (SELECT value FROM json_each(?)) ORDER BY staff_no`)
+      .all(this.source(tenantId), JSON.stringify(staffNos)) as { staffNo: string; name: string }[]
+  }
   /** What the rule editor offers, worked out once per version of the directory: it reads every person. */
   options(tenantId: number): DirectoryOptions {
     const directory = this.source(tenantId), version = this.state(directory)?.snapshot_version ?? 0

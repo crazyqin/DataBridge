@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, h, onMounted, reactive, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { decidingRule, request, RequestError, type AccessRule, type AccessDecision, type AccessRules, type StaffMember } from '../api'
 import { previewPolicy } from '../rule-sets.ts'
+import { matchPasted, parsePasted, type StaffName } from '../staff-paste.ts'
 // The allow and deny rules of an API's own policy or of a shared rule set. locked shows them without editing (a rule
 // set chosen by an API); readonly also leaves out the preview.
 // ruleSet: the shared set shown (with the version shown). Its preview is decided by the server from the set's rules as
@@ -29,8 +30,47 @@ watch(previewStaff, () => { decision.value = undefined })
 let sequence = 0
 async function search(query: string) {
   const current = ++sequence; searchBusy.value = true
-  try { const result = await request<{ items: StaffMember[] }>(`/admin/directory/members?search=${encodeURIComponent(query)}`); if (current === sequence) members.value = result.items }
+  try { const result = await request<{ items: StaffMember[] }>(`/admin/directory/members?search=${encodeURIComponent(query)}`); if (current === sequence) members.value = result.items; result.items.forEach(person => names.set(person.staffNo, person.name)) }
   finally { if (current === sequence) searchBusy.value = false }
+}
+// The names of the people the rules list, null for a number the directory does not have; not only of those found by
+// the last search, so that pasted and saved people are shown by name too.
+const LOOKUP_LIMIT = 5000
+const names = reactive(new Map<string, string | null>())
+const lookup = (staffNos: string[], silent = false) => request<StaffName[]>('/admin/directory/members/lookup', { method: 'POST', body: { staffNos }, silent })
+const unnamed = computed(() => [...new Set([...rules.value.allow, ...rules.value.deny].flatMap(rule => rule.staffNos))].filter(staffNo => !names.has(staffNo)))
+watch(unnamed, async staffNos => {
+  if (!staffNos.length) return
+  const asked = staffNos.slice(0, LOOKUP_LIMIT)
+  try {
+    const found = new Map((await lookup(asked, true)).map(person => [person.staffNo, person.name]))
+    asked.forEach(staffNo => names.set(staffNo, found.get(staffNo) ?? null))
+  } catch {} // The numbers are shown without names.
+}, { immediate: true })
+function personLabel(staffNo: string) {
+  const name = names.get(staffNo)
+  return name ? `${name}（${staffNo}）` : name === null ? `${staffNo}（目录中已不存在）` : staffNo
+}
+/** A pasted list is added at once: those the directory has, by number; the rest is named instead of being dropped. */
+async function paste(rule: AccessRule, event: ClipboardEvent) {
+  const entries = parsePasted(event.clipboardData?.getData('text') ?? '')
+  if (!entries) return
+  event.preventDefault()
+  const words = [...new Set(entries.flatMap(entry => entry.words))]
+  if (words.length > LOOKUP_LIMIT) return ElMessage.warning('粘贴的内容过多，请分批粘贴')
+  const people = await lookup(words)
+  people.forEach(person => names.set(person.staffNo, person.name))
+  const { staffNos, unknown, renamed } = matchPasted(entries, people)
+  const added = staffNos.filter(staffNo => !rule.staffNos.includes(staffNo))
+  if (added.length) rule.staffNos = [...rule.staffNos, ...added]
+  const summary = [`已添加 ${added.length} 人`, staffNos.length > added.length && `${staffNos.length - added.length} 人原本已在列表中`].filter(Boolean).join('，')
+  if (!unknown.length && !renamed.length) return ElMessage.success(summary)
+  const some = (items: string[]) => items.slice(0, 50).join('、') + (items.length > 50 ? ` 等 ${items.length} 项` : '')
+  void ElMessageBox.alert(h('div', [
+    h('p', `${summary}。`),
+    unknown.length ? h('p', `未添加，人员目录中没有对应的工号：${some(unknown)}`) : null,
+    renamed.length ? h('p', `已按工号添加，但姓名与目录不同，请核对：${some(renamed.map(item => `${item.text} 在目录中是「${item.name}」`))}`) : null,
+  ]), '请核对粘贴的人员', { type: 'warning', confirmButtonText: '知道了', customStyle: { maxWidth: 'min(560px, calc(100vw - 32px))' } }).catch(() => {})
 }
 type DepartmentNode = { value: string; label: string; children: DepartmentNode[] }
 const tree = computed(() => {
@@ -71,7 +111,7 @@ onMounted(async () => { await Promise.all([request<typeof options.value>('/admin
       <p v-if="!rules[group.key].length" class="muted">{{ group.key === 'allow' ? '尚无允许规则，开启授权后所有人均无法调用。' : '未配置拒绝规则。' }}</p>
       <div v-for="(rule, index) in rules[group.key]" :key="index" class="policy-rule">
         <div class="section-heading"><strong>规则 {{ index + 1 }}</strong><el-button v-if="editable" type="danger" text @click="rules[group.key].splice(index, 1)">删除规则</el-button></div>
-        <el-form-item label="指定人员"><el-select v-model="rule.staffNos" :disabled="disabled" multiple filterable remote :remote-method="search" :loading="searchBusy" placeholder="搜索工号或姓名；留空不限人员"><el-option v-for="person in members" :key="person.staffNo" :value="person.staffNo" :label="`${person.name}（${person.staffNo}）`" /></el-select></el-form-item>
+        <el-form-item label="指定人员" @paste="paste(rule, $event)"><el-select v-model="rule.staffNos" :disabled="disabled" multiple filterable remote :remote-method="search" :loading="searchBusy" placeholder="搜索工号或姓名，可粘贴多人，如 张三(1001),李四(1002)；留空不限人员"><template #label="{ value }">{{ personLabel(value) }}</template><el-option v-for="person in members" :key="person.staffNo" :value="person.staffNo" :label="`${person.name}（${person.staffNo}）`" /></el-select></el-form-item>
         <el-form-item label="部门"><el-tree-select :model-value="rule.departments.map(scope => JSON.stringify(scope.path))" :disabled="disabled" :data="tree" multiple filterable check-strictly show-checkbox placeholder="选择部门；留空不限部门" @update:model-value="setDepartments(rule, $event)" /></el-form-item>
         <div v-for="scope in rule.departments" :key="JSON.stringify(scope.path)" class="department-scope"><span>{{ scope.path.filter(Boolean).join(' / ') }}</span><el-checkbox v-model="scope.descendants" :disabled="disabled">包含下级</el-checkbox><el-tag v-if="!options.departments.some(path => JSON.stringify(path) === JSON.stringify(scope.path))" type="warning">目录中已不存在</el-tag></div>
         <el-form-item v-for="field in fields" :key="field.key" :label="field.label"><el-select v-model="rule[field.key]" :disabled="disabled" multiple filterable placeholder="请选择；留空不限"><el-option v-for="value in [...new Set([...options[field.key], ...rule[field.key]])]" :key="value" :value="value" :label="options[field.key].includes(value) ? value : `${value}（目录中已不存在）`" /></el-select></el-form-item>
